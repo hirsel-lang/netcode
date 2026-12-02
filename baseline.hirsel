@@ -244,8 +244,9 @@ pub fn process_ack_window(mut b: ServerBaselines, world: WorldSnapshotRing, view
     for bit in 0u64 .. 32u64 {
         let shift: u32 = int.truncate(bit)
         let mask: u32 = 1u32 << shift
-        if (ack_bits & mask) != 0u32 && ack >= shift {
-            total += on_packet_acked(mut b, world, viewer, current_server_tick, ack - shift)
+        if (ack_bits & mask) != 0u32 {
+            total += on_packet_acked(mut b, world, viewer, current_server_tick, int.wrapping_sub(
+                ack, shift))
         }
     }
     total

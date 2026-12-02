@@ -414,8 +414,8 @@ pub fn record_received_seq(mut tr: SequenceAckTracker, seq: u32, now_ns: u64) no
         tr.recv_bits = 1u32
         return
     }
-    if seq > tr.highest_recv {
-        let shift = seq - tr.highest_recv
+    let shift = int.wrapping_sub(seq, tr.highest_recv)
+    if shift != 0u32 && shift < 0x8000_0000u32 {
         if shift >= 32u32 {
             tr.recv_bits = 1u32
         } else {
@@ -423,7 +423,7 @@ pub fn record_received_seq(mut tr: SequenceAckTracker, seq: u32, now_ns: u64) no
         }
         tr.highest_recv = seq
     } else {
-        let diff = tr.highest_recv - seq
+        let diff = int.wrapping_sub(tr.highest_recv, seq)
         if diff < 32u32 {
             tr.recv_bits = tr.recv_bits | (1u32 << diff)
         }
@@ -446,7 +446,8 @@ pub fn build_ack_header(tr: SequenceAckTracker, now_ns: u64) -> types.AckHeader 
 
 pub fn write_ack_header(mut w: bitpack.Writer, pkt_seq: u32, ack: types.AckHeader) -> Result[(),
     types.WireError] {
-    let seq_delta_fits = pkt_seq >= ack.ack && (pkt_seq - ack.ack) <= 255u32
+    let delta = int.wrapping_sub(pkt_seq, ack.ack)
+    let seq_delta_fits = delta <= 255u32
     let b0: u8 = int.truncate(ack.ack_bits & 255u32)
     let b1: u8 = int.truncate((ack.ack_bits >> 8u32) & 255u32)
     let b2: u8 = int.truncate((ack.ack_bits >> 16u32) & 255u32)
@@ -469,7 +470,7 @@ pub fn write_ack_header(mut w: bitpack.Writer, pkt_seq: u32, ack: types.AckHeade
     }
     write_sym(mut w, prefix, m_u8(types.MODEL_ACK_PREFIX))?
     if seq_delta_fits {
-        write_sym(mut w, int.widen(pkt_seq - ack.ack), m_u8(types.MODEL_ACK_SEQ_DELTA))?
+        write_sym(mut w, int.widen(delta), m_u8(types.MODEL_ACK_SEQ_DELTA))?
     } else {
         write_sym(mut w, int.widen(ack.ack), m_u32(types.MODEL_ACK_SEQ_FULL))?
     }
@@ -1084,23 +1085,23 @@ pub fn ingest_block_fragment(mut re: BlockReassembler, frag: types.BlockFragment
         re.total_bytes = 0u32
         re.complete = false
     }
+    if frag.frag_count != re.expected_frags {
+        return false
+    }
     let fi64: u64 = int.widen(frag.frag_idx)
-    let off: u64 = fi64 * types.CH1_FRAG_MAX_BYTES
+    let off = fi64 * types.CH1_FRAG_MAX_BYTES
     let plen: u64 = int.widen(frag.payload_len)
-    if off + plen > 4096u64 {
+    let bit = 1u64 << fi64
+    if (re.received_mask & bit) != 0u64 || plen > types.CH1_FRAG_MAX_BYTES {
         return false
     }
     for i in 0u64 .. plen {
         re.buf[off + i] = frag.payload[i]
     }
-    let bit: u64 = 1u64 << fi64
-    if (re.received_mask & bit) == 0u64 {
-        re.received_mask = re.received_mask | bit
-        let plen32: u32 = int.widen(frag.payload_len)
-        re.total_bytes += plen32
-    }
+    re.received_mask = re.received_mask | bit
+    re.total_bytes += int.widen(frag.payload_len)
     let exp64: u64 = int.widen(re.expected_frags)
-    let full_mask: u64 = (1u64 << exp64) - 1u64
-    re.complete = (re.received_mask & full_mask) == full_mask
+    let full_mask = (1u64 << exp64) - 1u64
+    re.complete = re.received_mask == full_mask
     re.complete
 }

@@ -1266,7 +1266,7 @@ fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
         return Ok(none)
     }
     let max_bits = (wire_cap - types.OUTER_HEADER_BYTES - types.AEAD_TAG_BYTES) * 8u64
-    let seq = r.peers[local].next_send_seq
+    let seq: u32 = int.truncate(r.peers[local].next_send_seq)
     let ack_hdr = wire.build_ack_header(r.peers[local].ack_tracker, now_ns)
     let (avg_q4, starved_bits, _) = clock.queue_telemetry(r.peers[local].queue_mon)
     let vis_empty: List[u64] = list.new()
@@ -1379,7 +1379,8 @@ fn law_single_pass_snapshot_matches_reference_greedy() -> Result[(), ()] {
         }
         if tick > 4u32 && std.rand.below(mut pcg, 2u64) == 0u64 {
             let back: u32 = int.truncate(std.rand.below(mut pcg, 3u64) + 1u64)
-            let ack = int.wrapping_sub(srv.peers[0].next_send_seq, back)
+            let next_seq: u32 = int.truncate(srv.peers[0].next_send_seq)
+            let ack = int.wrapping_sub(next_seq, back)
             let bits: u32 = int.truncate(std.rand.next(mut pcg))
             let _ = baseline.process_ack_window(mut srv.baselines, srv.world_ring, 0u16, tick, ack,
                 bits)
@@ -1845,4 +1846,189 @@ fn law_external_predictor_runs_once_per_tick() -> Result[(), ()] {
     }
     holds(list.len(stepped) == 40u64 && predicted == stepped && applied > 0u64 && reconciles ==
         applied && bad_auth == 0u64)
+}
+
+// Yojimbo 62a27ef21c8c8d224e5044ddcc62d49a84ac5cfb, test.cpp,
+// test_connection_reliable_idle_channel_packet_sequence_wrap. Hirsel uses 32-bit wire sequences and a 64-bit
+// sealing counter. A missing packet leaves a hole until it arrives late.
+@test
+fn law_yojimbo_authenticated_wrap() -> Result[(), ()] {
+    let mut cfg = test_config_254()
+    cfg.max_entities = 4u64
+    let mut srv = full_server(cfg, 23u64, 24u64)
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let peer = Addr(ip: net.LOCALHOST_V4, port: 55000u16)
+    transport.activate_peer(mut srv, 0u16, 1u16, peer)
+    srv.peers[0].next_send_seq = 0xffff_fffeu64
+    cli.next_send_seq = 0xffff_ffffu64
+    let (take c_key, take c_open, take s_key, take s_open) = result.unwrap(
+        wire.make_token_crypto_pair(b"yojimbo-wrap"))
+    let mut c_seal = take c_key
+    let mut s_seal = take s_key
+    let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+    let mut packets: List[Bytes] = list.with_capacity(4)
+    for tick in 1u32 ..= 4u32 {
+        srv.server_tick = tick
+        baseline.begin_world_tick(mut srv.world_ring, tick)
+        let ks = make_bot_kinematics(cfg.max_entities, 4u64, tick)
+        for e in 0u64 .. 4u64 {
+            baseline.set_world_entity(mut srv.world_ring, tick, int.truncate(e),
+                entity_state_from_kin(ks[e], tick))
+        }
+        let tick64: u64 = int.widen(tick)
+        let now_ns = tick64 * 16666667u64
+        let (seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16, now_ns,
+            types.empty_own_player_state(), ks, list.new(), false, 4u64))
+        let found = transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq)
+        if let Error(_) = found {
+            fail("snapshot failed to seal across wire sequence wrap")
+        }
+        list.push(mut packets, clone(srv.scratch.sealed))
+    }
+    for (i, counter, want_ack, want_bits) in[
+        (0u64, 4294967294u64, 0xffff_fffeu32, 0b0001u32),
+        (2u64, 4294967296u64, 0u32, 0b0101u32),
+        (1u64, 4294967295u64, 0u32, 0b0111u32),
+        (3u64, 4294967297u64, 1u32, 0b1111u32),
+    ] {
+        let now_ns = 90000000u64 + i * 32000u64
+        let (outer, expanded) = result.unwrap(wire.open_packet(c_open, mut cli.replay,
+            cfg.max_datagram_bytes, packets[i], b"", mut plain))
+        assert(expanded == counter)
+        let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, outer.pkt_seq,
+            now_ns, plain, no_reconcile))
+        let (input_seq, _) = result.unwrap(transport.client_step_and_build_input(mut cli, now_ns,
+            types.empty_input_cmd(1u32), 0u8, 0u8, no_predict))
+        let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, input_seq))
+        let (opened, _) = result.unwrap(wire.open_packet(s_open, mut srv.peers[0].replay,
+            cfg.max_datagram_bytes, cli.scratch.sealed, b"", mut plain))
+        let mut reader = bitpack.reader(plain)
+        let ack = result.unwrap(wire.read_ack_header(mut reader, opened.pkt_seq))
+        assert(ack.ack == want_ack && ack.ack_bits == want_bits)
+        let _ = result.unwrap(transport.server_handle_input_payload(mut srv, 0u16, opened.pkt_seq,
+            peer, now_ns, plain))
+    }
+    match wire.open_packet(c_open, mut cli.replay, cfg.max_datagram_bytes, packets[1], b"",
+        mut plain) {
+        Error(ReplayRejected) => Ok(()),
+        _ => Error(()),
+    }
+}
+
+// Yojimbo test_connection_reliable_ordered_blocks_fragment_count. Use
+// Hirsel's fragment width and deliver a final one-byte fragment before
+// its predecessors. The caller arranges retransmissions for Ch 1.
+@test
+fn law_yojimbo_authenticated_block() -> Result[(), ()] {
+    let mut cfg = test_config_254()
+    cfg.max_entities = 4u64
+    let mut srv = full_server(cfg, 23u64, 24u64)
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    transport.activate_peer(mut srv, 0u16, 1u16, Addr(ip: net.LOCALHOST_V4, port: 55000u16))
+    let (_, take c_open, take s_key, _) = result.unwrap(wire.make_token_crypto_pair(
+        b"yojimbo-block"))
+    let mut s_seal = take s_key
+    let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+    let width = types.CH1_FRAG_MAX_BYTES
+    let mut tick = 0u32
+    for (index, completions) in[(2u8, 0u64), (0u8, 0u64), (0u8, 0u64), (1u8, 1u64), (2u8, 1u64)] {
+        let frag_index: u64 = int.widen(index)
+        let start = frag_index * width
+        let size = if index == 2u8 {
+            1u64
+        } else {
+            width
+        }
+        let mut f = types.empty_block_fragment()
+        f.block_id = 17u16
+        f.frag_count = 3u8
+        f.frag_idx = index
+        f.payload_len = int.truncate(size)
+        for j in 0u64 .. size {
+            f.payload[j] = if index == 2u8 {
+                0x5au8
+            } else {
+                int.truncate((start + j) * 31u64)
+            }
+        }
+        result.unwrap(transport.queue_block_fragment(mut srv, 0u16, f))
+        tick += 1u32
+        srv.server_tick = tick
+        baseline.begin_world_tick(mut srv.world_ring, tick)
+        let ks = make_bot_kinematics(cfg.max_entities, 4u64, tick)
+        let tick64: u64 = int.widen(tick)
+        let now_ns = tick64 * 16666667u64
+        let (seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16, now_ns,
+            types.empty_own_player_state(), ks, list.new(), false, 4u64))
+        let _ = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq))
+        let (outer, _) = result.unwrap(wire.open_packet(c_open, mut cli.replay,
+            cfg.max_datagram_bytes, srv.scratch.sealed, b"", mut plain))
+        let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, outer.pkt_seq,
+            now_ns, plain, no_reconcile))
+        assert(cli.ch1_completed == completions)
+    }
+    assert(cli.reassembler.complete && cli.reassembler.total_bytes == int.truncate(2u64 * width +
+        1u64))
+    for j in 0u64 .. 2u64 * width {
+        assert(cli.reassembler.buf[j] == int.truncate(j * 31u64))
+    }
+    assert(cli.reassembler.buf[2u64 * width] == 0x5au8)
+    Ok(())
+}
+
+// GGPO 7ddadef8546a7d99ff0b3530c6056bc8ee4b9c0a,
+// src/lib/ggpo/backends/synctest.cpp::IncrementFrame. Verify every
+// resimulated frame after a delayed authority update. The oracle is
+// the checkpoint position plus 6 m/s at 60 ticks/s on the X axis.
+@test
+fn law_ggpo_delayed_checkpoint() -> Result[(), ()] {
+    let mut cfg = test_config_254()
+    cfg.max_entities = 4u64
+    let mut srv = full_server(cfg, 23u64, 24u64)
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    transport.activate_peer(mut srv, 0u16, 1u16, Addr(ip: net.LOCALHOST_V4, port: 55000u16))
+    let (_, take c_open, take s_key, _) = result.unwrap(wire.make_token_crypto_pair(b"ggpo-sync"))
+    let mut s_seal = take s_key
+    let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+    let mut predictor = predict.new_client_predictor(cfg.tick_hz)
+    for t in 1u32 ..= 12u32 {
+        let mut cmd = types.empty_input_cmd(t)
+        cmd.move_y = 127i8
+        let tick64: u64 = int.widen(t)
+        let now_ns = tick64 * 16666667u64
+        let _ = result.unwrap(transport.client_step_and_build_input(mut cli, now_ns, cmd, 0u8, 0u8,
+            scoped fn(input: types.InputCmd) {
+            let _ = predict.predict_tick(mut predictor, input)
+        }))
+    }
+    let mut checkpoint = types.empty_own_player_state()
+    checkpoint.ack_input_tick = 5u32
+    checkpoint.pos_x_mm = 3000i32
+    let ks = make_bot_kinematics(cfg.max_entities, 4u64, 5u32)
+    srv.server_tick = 5u32
+    baseline.begin_world_tick(mut srv.world_ring, 5u32)
+    let (seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16,
+        83333335u64, checkpoint, ks, list.new(), false, 4u64))
+    let _ = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq))
+    let (outer, _) = result.unwrap(wire.open_packet(c_open, mut cli.replay, cfg.max_datagram_bytes,
+        srv.scratch.sealed, b"", mut plain))
+    let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, outer.pkt_seq,
+        200000004u64, plain, scoped fn(auth: types.OwnPlayerState, inputs: input.ClientInputRing) {
+        assert(predict.reconcile_authoritative(mut predictor, auth, inputs, 1.0f32))
+    }))
+    for t in 5u32 ..= 12u32 {
+        let tick: u64 = int.widen(t)
+        let slot = tick & types.RING_MASK
+        let s = predictor.history[slot]
+        let elapsed: f32 = float.from_int(t - 5u32)
+        assert(s.tick == t && float.lt(float.abs(s.pos_x - (3.0f32 + elapsed * 0.1f32)),
+            0.00001f32))
+        assert(float.eq(s.pos_z, 0.0f32))
+    }
+    assert(predictor.rollback_count == 1u64 && predictor.replayed_ticks == 7u64)
+    match wire.open_packet(c_open, mut cli.replay, cfg.max_datagram_bytes, srv.scratch.sealed, b"",
+        mut plain) {
+        Error(ReplayRejected) => Ok(()),
+        _ => Error(()),
+    }
 }

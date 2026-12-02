@@ -7,7 +7,7 @@ pub type ServerPeer: send + cross {
     client_id: u16,
     conn_id: u16,
     peer_addr: Addr,
-    next_send_seq: u32,
+    next_send_seq: u64,
     replay: wire.ReplayProtector,
     ack_tracker: wire.SequenceAckTracker,
     input_ring: input.ServerInputRing,
@@ -24,7 +24,7 @@ pub type ServerPeer: send + cross {
 
 pub fn empty_server_peer(client_id: u16) -> ServerPeer noalloc {
     ServerPeer(active: false, client_id, conn_id: client_id + 1u16, peer_addr: Addr(
-        ip: net.LOCALHOST_V4, port: 0u16), next_send_seq: 1u32, replay: wire.new_replay_protector(),
+        ip: net.LOCALHOST_V4, port: 0u16), next_send_seq: 1u64, replay: wire.new_replay_protector(),
         ack_tracker: wire.new_seq_ack_tracker(), input_ring: input.new_server_input_ring(),
         queue_mon: clock.new_server_queue_monitor(), srtt_ns: 60000000u64,
         ch0_queue: [types.empty_control_event(); 8], ch0_count: 0u8, ch1_head: 0u64, ch1_len: 0u64,
@@ -264,8 +264,8 @@ pub fn server_build_snapshot_plain(mut srv: NetServer, client_id: u16, now_ns: u
         return Ok((0u32, 0u64, 0u64))
     }
     let max_plain: u64 = wire_cap - types.OUTER_HEADER_BYTES - types.AEAD_TAG_BYTES
-    let seq = srv.peers[local].next_send_seq
-    srv.peers[local].next_send_seq = int.wrapping_add(seq, 1u32)
+    let seq: u32 = int.truncate(srv.peers[local].next_send_seq)
+    srv.peers[local].next_send_seq += 1u64
     let ack_hdr = wire.build_ack_header(srv.peers[local].ack_tracker, now_ns)
     let (avg_q4, starved_bits, _) = clock.queue_telemetry(srv.peers[local].queue_mon)
     let (sel_len, duel_len) = priority.schedule_viewer_tick(mut srv.scheduler, client_id,
@@ -313,8 +313,13 @@ pub fn server_seal_snapshot(mut srv: NetServer, mut sealer: packet.Sealer, clien
     }
     let hdr = types.PacketOuterHeader(pkt_type: types.PKT_SNAPSHOT,
         conn_id: srv.peers[local].conn_id, pkt_seq)
-    wire.seal_packet(mut sealer, hdr, int.widen(pkt_seq), srv.config.max_datagram_bytes,
-        srv.scratch.plain, srv.scratch.empty_extra, mut srv.scratch.sealed)
+    let counter = srv.peers[local].next_send_seq - 1u64
+    let wire_seq: u32 = int.truncate(counter)
+    if counter == 0u64 || wire_seq != pkt_seq {
+        return Error(InvalidValue)
+    }
+    wire.seal_packet(mut sealer, hdr, counter, srv.config.max_datagram_bytes, srv.scratch.plain,
+        srv.scratch.empty_extra, mut srv.scratch.sealed)
 }
 
 /// Client-side preallocated replication engine sized from caller `NetConfig`.
@@ -323,9 +328,9 @@ pub type NetClient: send {
     client_id: u16,
     conn_id: u16,
     client_tick: u32,
-    next_send_seq: u32,
+    next_send_seq: u64,
     sent_times_ns: Inline[u64, 64],
-    sent_seqs: Inline[u32, 64],
+    sent_seqs: Inline[u64, 64],
     replay: wire.ReplayProtector,
     ack_tracker: wire.SequenceAckTracker,
     clock_ctrl: clock.ClockController,
@@ -347,8 +352,8 @@ pub fn new_net_client(cfg: types.NetConfig, client_id: u16, conn_id: u16) -> Net
     list.fill(mut remotes, cfg.max_entities, predict.empty_remote_interp_buffer())
     let mut control_ring: List[types.ControlEvent] = list.with_capacity(cfg.control_ring_capacity)
     list.fill(mut control_ring, cfg.control_ring_capacity, types.empty_control_event())
-    NetClient(config: cfg, client_id, conn_id, client_tick: 0u32, next_send_seq: 1u32,
-        sent_times_ns: [0u64; 64], sent_seqs: [0u32; 64], replay: wire.new_replay_protector(),
+    NetClient(config: cfg, client_id, conn_id, client_tick: 0u32, next_send_seq: 1u64,
+        sent_times_ns: [0u64; 64], sent_seqs: [0u64; 64], replay: wire.new_replay_protector(),
         ack_tracker: wire.new_seq_ack_tracker(), clock_ctrl: clock.new_clock_controller(
         cfg.tick_hz), input_ring: input.new_client_input_ring(),
         baselines: baseline.new_client_baselines(cfg.max_entities), remotes: take remotes,
@@ -387,11 +392,11 @@ pub fn client_step_and_build_input(mut cli: NetClient, now_ns: u64, raw_cmd: typ
             cli.remotes[i] = rb
         }
     }
-    let seq = cli.next_send_seq
-    cli.next_send_seq = int.wrapping_add(seq, 1u32)
-    let s64: u64 = int.widen(seq)
-    let slot = s64 & types.RING_MASK
-    cli.sent_seqs[slot] = seq
+    let counter = cli.next_send_seq
+    let seq: u32 = int.truncate(counter)
+    cli.next_send_seq += 1u64
+    let slot = counter & types.RING_MASK
+    cli.sent_seqs[slot] = counter
     cli.sent_times_ns[slot] = now_ns
     let ack_hdr = wire.build_ack_header(cli.ack_tracker, now_ns)
     let (ncount, nids) = baseline.collect_nacks(cli.baselines)
@@ -411,8 +416,13 @@ pub fn client_step_and_build_input(mut cli: NetClient, now_ns: u64, raw_cmd: typ
 pub fn client_seal_input(mut cli: NetClient, mut sealer: packet.Sealer, pkt_seq: u32) -> Result[u64,
     types.WireError] {
     let hdr = types.PacketOuterHeader(pkt_type: types.PKT_INPUT, conn_id: cli.conn_id, pkt_seq)
-    wire.seal_packet(mut sealer, hdr, int.widen(pkt_seq), cli.config.max_datagram_bytes,
-        cli.scratch.plain, cli.scratch.empty_extra, mut cli.scratch.sealed)
+    let counter = cli.next_send_seq - 1u64
+    let wire_seq: u32 = int.truncate(counter)
+    if counter == 0u64 || wire_seq != pkt_seq {
+        return Error(InvalidValue)
+    }
+    wire.seal_packet(mut sealer, hdr, counter, cli.config.max_datagram_bytes, cli.scratch.plain,
+        cli.scratch.empty_extra, mut cli.scratch.sealed)
 }
 
 /// Apply one opened snapshot payload. Each Ch 0 control event goes to the client's control
@@ -467,9 +477,10 @@ pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: 
     }
     input.note_server_ack_input(mut cli.input_ring, own.ack_input_tick)
     reconcile(own, cli.input_ring)
-    let ack64: u64 = int.widen(ack_hdr.ack)
-    let ack_slot = ack64 & types.RING_MASK
-    let has_send_t = cli.sent_seqs[ack_slot] == ack_hdr.ack && ack_hdr.ack != 0u32
+    let ack_counter = wire.expand_seq_u32(cli.next_send_seq - 1u64, ack_hdr.ack)
+    let ack_slot = ack_counter & types.RING_MASK
+    let has_send_t = (ack_hdr.ack_bits & 1u32) != 0u32 && ack_counter != 0u64 &&
+        cli.sent_seqs[ack_slot] == ack_counter
     let send_ns = if has_send_t {
         cli.sent_times_ns[ack_slot]
     } else {
