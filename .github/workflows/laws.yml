@@ -1,7 +1,6 @@
 name: Package laws
 on:
-  schedule:
-    - cron: '41 5 * * *'
+  pull_request:
   push:
     branches: [main]
     tags: ['v*']
