@@ -30,8 +30,8 @@ edges = ["hirsel.ai/netcode@1", "std@1"]
 [[package]]
 id = "hirsel.ai/voxel@1"
 version = "1.0.0"
-root = "sha256:8829c01d72a55197f84fa664ccdbf4623231dee23b236b2b98e626bd9bb7ddec"
-source = "git:https://github.com/hirsel-lang/voxel.git#b2c69e9f4972700f939f039102d41422d7306a4c"
+root = "sha256:46ee4c23c57f00ac0180499770f625ddbff1cb93a9f279f1cc5eba46abc93175"
+source = "git:https://github.com/hirsel-lang/voxel.git#7f0d124ee897a27c891ea616432623e5c002abd6"
 edges = ["hirsel.ai/math3d@1", "std@1"]
 
 [[package]]
