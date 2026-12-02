@@ -1,16 +1,19 @@
-// UDP send helper for hirsel.ai/netcode: sends one sealed datagram built by
-// `netcode.transport` through `host.udp_send`, refusing anything over the configured
-// datagram size.
-/// Sends `data` to `to` as one datagram. Refuses `data` longer than `max_datagram_bytes`
-/// with `Oversize` before touching the socket. `tx_scratch` is cleared and reused, so a
-/// caller that keeps it across calls sends without allocating.
-pub fn udp_send_one(mut sock: UdpSocket, to: Addr, max_datagram_bytes: u64, data: Bytes,
-    mut tx_scratch: List[UdpTx]) -> Result[u64, NetError] waits {
-    if list.len(data) > max_datagram_bytes {
-        return Error(Oversize(max: int.truncate(max_datagram_bytes)))
+/// Sends one datagram with the caller's ECN and DSCP markings.
+/// Refuses an oversized datagram or full transmit scratch before touching the socket.
+pub fn udp_send_one(mut sock: UdpSocket, to: Addr, max_datagram_bytes: u64, data: Bytes, ecn: u8,
+    dscp: u8, mut tx_scratch: List[UdpTx]) -> Result[u64, NetError] waits {
+    let len = list.len(data)
+    if len > max_datagram_bytes {
+        let narrow: Option[u32] = int.try_narrow(max_datagram_bytes)
+        let max = match narrow {
+            Some(limit) => limit,
+            None => 0xffffffffu32,
+        }
+        return Error(Oversize(max))
     }
     list.clear(mut tx_scratch)
-    let _ = list.push_within(mut tx_scratch, UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8,
-        dscp: 0u8))
+    if !list.push_within(mut tx_scratch, UdpTx(to, at: 0, len, ecn, dscp)) {
+        return Error(Exhausted)
+    }
     host.udp_send(mut sock, data, tx_scratch, Never)
 }

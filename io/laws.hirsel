@@ -62,3 +62,36 @@ fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
         Error(())
     }
 }
+
+@test
+fn law_udp_send_marks_and_refuses_before_sending(network: Net, clock: Clock) -> Result[(),
+    ()] waits {
+    let options = UdpOptions(slots: 4, slot_bytes: 1536, recv_bytes: 4096, send_bytes: 4096)
+    let (take socket, addr) = result.unwrap(host.udp_bind(network, net.localhost(0), options))
+    let mut receiver = take socket
+    let mut sender = result.unwrap(host.udp_open(network, false, options))
+    let mut tx: List[UdpTx] = list.with_capacity(1)
+    let mut absent: List[UdpTx] = list.new()
+    let mut packets: List[UdpPacket] = list.with_capacity(4)
+    let mut received: Bytes = list.with_capacity(16)
+    let message = string.as_bytes("abc")
+    let Error(Oversize(max: 2)) = udp.udp_send_one(mut sender, addr, 2, message, 2, 46,
+        mut tx) else {
+        return Error(())
+    }
+    let Error(Exhausted) = udp.udp_send_one(mut sender, addr, 3, message, 2, 46, mut absent) else {
+        return Error(())
+    }
+    let Error(Denied) = udp.udp_send_one(mut sender, addr, 3, message, 2, 64, mut tx) else {
+        return Error(())
+    }
+    assert(result.unwrap(host.udp_try_recv(mut receiver, mut received, mut packets)) == 0)
+    assert(result.unwrap(udp.udp_send_one(mut sender, addr, 3, message, 2, 46, mut tx)) == 1)
+    let until = At(clock, host.mono_ns(clock) + 5000000000)
+    assert(result.unwrap(host.udp_recv(mut receiver, mut received, mut packets, until)) == 1)
+    let UdpPacket(truncated, at, len, ecn, ..) = packets[0]
+    assert(!truncated && at == 0 && len == 3 && ecn == 2)
+    assert(received == message)
+    assert(result.unwrap(host.udp_try_recv(mut receiver, mut received, mut packets)) == 0)
+    Ok(())
+}

@@ -4,14 +4,14 @@ version = 2
 [[package]]
 id = "hirsel.ai/bitpack@1"
 version = "1.0.0"
-root = "sha256:e3ec4698b2fcebb47c19c67ceef1eef2776ac9554f5811cbae9770ff1a6f036a"
-source = "git:https://github.com/hirsel-lang/bitpack.git#214dc08711824d4455bae0e6035a83872f83219c"
+root = "sha256:0494bb84f7cb423b7b565c4552444b4c172a82cf2403ec17a58aadc9b8c69aa2"
+source = "git:https://github.com/hirsel-lang/bitpack.git#d091cc2815b487d2dd6f4c298ec783703b9f99cd"
 edges = ["std@1"]
 
 [[package]]
 id = "hirsel.ai/math3d@1"
 version = "1.0.0"
-root = "sha256:d43d319113f93924b1dea9b8eede6f45c82c7d839e5b1454c7469b2d54d593d1"
+root = "sha256:ce0b1fa72f5ac4ca8fe4d39c47cb15dc090b562eb2d14783adcd2dee587d23bf"
 source = "via:hirsel.ai/voxel@1"
 edges = ["std@1"]
 
@@ -30,8 +30,8 @@ edges = ["hirsel.ai/netcode@1", "std@1"]
 [[package]]
 id = "hirsel.ai/voxel@1"
 version = "1.0.0"
-root = "sha256:d1868bcf682abf0495c3f1fd24030b5a42c9236984312ce8c27684b1aca379d4"
-source = "git:https://github.com/hirsel-lang/voxel.git#99c745eb5d7f082e4285a4c02bd13830c09af5d1"
+root = "sha256:83d28288615f440597bda58bd86ba15802cc6ca861d8ae51d7a8881db2f175a6"
+source = "git:https://github.com/hirsel-lang/voxel.git#16eff833172bdc83bebd3f2314138813b21ea1fc"
 edges = ["hirsel.ai/math3d@1", "std@1"]
 
 [[package]]

@@ -2,7 +2,7 @@ pkg_v1.Package(
     name: "hirsel.ai/netcode_io",
     version: "1.0.0",
     min_hirsel: "0.4.4",
-    description: Some("Socket and worker-unit glue for hirsel.ai/netcode: one-datagram UDP send and a separate-unit Fog of War worker over Latest snapshots."),
+    description: Some("Socket and worker-unit glue for hirsel.ai/netcode: one-datagram UDP send with ECN and DSCP and a separate-unit Fog of War worker over Latest snapshots."),
     charge: ChargeV1,
     sources: [
         ("udp.hirsel", "udp"),
@@ -15,7 +15,12 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [("laws.hirsel", "laws")],
         root_limit: Some(536870912),
-        grants: [Tasks, Clock],
+        grants: [
+            Tasks,
+            Clock,
+            Net(UdpBind(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(UdpSend(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+        ],
         runs: [],
     )),
 )

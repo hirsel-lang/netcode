@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
-archive="$RUNNER_TEMP/$HIRSEL_TARGET_ARCHIVE"
+
 prefix="$RUNNER_TEMP/hirsel"
-curl --proto '=https' --tlsv1.2 -fsSL \
-    "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$HIRSEL_TARGET_ARCHIVE" \
-    -o "$archive"
-printf '%s  %s\n' "$HIRSEL_TARGET_ARCHIVE_SHA256" "$archive" | sha256sum --check --strict -
-mkdir "$prefix"
-tar -xzf "$archive" -C "$prefix"
+if [[ ! -x "$prefix/hirsel" ]]; then
+    pin=$(tr -d '[:space:]' < HIRSEL-PIN)
+    src="$RUNNER_TEMP/hirsel-src"
+    rm -rf "$src"
+    git init -q "$src"
+    git -C "$src" fetch -q --depth 1 https://github.com/hirsel-lang/hirsel "$pin"
+    git -C "$src" checkout -q FETCH_HEAD
+    (
+        cd "$src"
+        rustup toolchain install --no-self-update
+        tools/install-cargo-toolchain.sh --prefix "$prefix"
+    )
+    rm -rf "$src"
+fi
+
 test -x "$prefix/hirsel"
-echo "$prefix" >> "$GITHUB_PATH"
+printf 'HIRSEL=%s\n' "$prefix/hirsel" >> "$GITHUB_ENV"
+printf '%s\n' "$prefix" >> "$GITHUB_PATH"

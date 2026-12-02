@@ -617,7 +617,8 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
         list.clear(mut rx_buf)
         list.clear(mut rx_pkts)
         if let Ok(got) = host.udp_recv(mut srv_sock, mut rx_buf, mut rx_pkts, At(clock, next_ns)) {
-            for i in 0u64 .. got {
+            let queued = result.unwrap(host.udp_try_recv(mut srv_sock, mut rx_buf, mut rx_pkts))
+            for i in 0u64 .. got + queued {
                 let UdpPacket(peer: p_peer, at: p_at, len: p_len, ..) = rx_pkts[i]
                 let pkt_bytes = list.slice(rx_buf, p_at, p_at + p_len)
                 if let Ok((hdr, _)) = wire.open_packet(s_open_r, mut srv.peers[0].replay,
@@ -649,7 +650,8 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
         list.clear(mut rx_pkts)
         if let Ok(got) = host.udp_recv(mut cli_sock, mut rx_buf, mut rx_pkts, At(clock,
             host.mono_ns(clock) + 1000000u64)) {
-            for i in 0u64 .. got {
+            let queued = result.unwrap(host.udp_try_recv(mut cli_sock, mut rx_buf, mut rx_pkts))
+            for i in 0u64 .. got + queued {
                 let UdpPacket(at: p_at, len: p_len, ..) = rx_pkts[i]
                 let pkt_bytes = list.slice(rx_buf, p_at, p_at + p_len)
                 if let Ok((hdr, _)) = wire.open_packet(c_open_r, mut cli.replay,

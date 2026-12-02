@@ -9,9 +9,10 @@ The repository is a workspace of two packages:
 - `hirsel.ai/netcode` (root) performs no effects. It builds and parses packets in
   caller-owned buffers, so its callers grant it no authority.
 - `hirsel.ai/netcode_io` (`io/`) holds the effectful glue: `udp.udp_send_one`
-  over `host.udp_send`, and the separate-unit Fog of War worker
-  (`fow_unit.spawn_fow_unit` over `task.spawn_unit`, reading
-  `Latest[FowWorldSnapshot]` and publishing `Latest[VisMatrix]`). Its callers
+  sends a caller-marked ECN/DSCP datagram over `host.udp_send`. A receive loop
+  can drain queued packets with `host.udp_try_recv` without arming readiness.
+  `fow_unit.spawn_fow_unit` starts a Fog of War worker in a separate unit that reads
+  `Latest[FowWorldSnapshot]` and publishes `Latest[VisMatrix]`. Callers
   grant it `Net` and `Tasks`.
 
 ## Architecture
