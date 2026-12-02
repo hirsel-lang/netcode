@@ -29,6 +29,10 @@ fn all_viewers(cfg: types.NetConfig) -> types.ViewerSlice {
     types.ViewerSlice(start: 0u64, end: cfg.max_entities)
 }
 
+fn no_predict(cmd: types.InputCmd) {}
+
+fn no_reconcile(own: types.OwnPlayerState, inputs: input.ClientInputRing) {}
+
 fn full_server(cfg: types.NetConfig, k0: u64, k1: u64) -> transport.NetServer {
     result.unwrap(transport.new_net_server(cfg, all_viewers(cfg), k0, k1))
 }
@@ -463,7 +467,7 @@ fn law_zero_starvation_and_p3_duel_set() -> Result[(), ()] {
         }
         if !dropped {
             let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, pkt_seq,
-                now_ns + 35000000u64, 0.0f32, srv.scratch.plain))
+                now_ns + 35000000u64, srv.scratch.plain, no_reconcile))
             let ack = wire.build_ack_header(cli.ack_tracker, now_ns + 35000000u64)
             let _ = baseline.process_ack_window(mut srv.baselines, srv.world_ring, 0u16, tick,
                 ack.ack, ack.ack_bits)
@@ -580,7 +584,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
     let init_cmd = types.InputCmd(tick: 1u32, yaw_q16: 100u16, pitch_q16: 0i16, move_x: 0i8,
         move_y: 127i8, buttons: 0u16, weapon_slot: 0u8, subtick_fire: 0u8)
     let (s0, _) = result.unwrap(transport.client_step_and_build_input(mut cli, 0u64, init_cmd, 0u8,
-        0u8))
+        0u8, no_predict))
     let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, s0))
     let _ = result.unwrap(send_one(mut cli_sock, srv_addr, cli.scratch.sealed, mut tx_scratch))
     let cli_addr = Addr(ip: net.LOCALHOST_V4, port: result.unwrap(host.udp_local_addr(
@@ -604,7 +608,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
             50u32) & 65535u32), pitch_q16: 0i16, move_x: 0i8, move_y: 100i8, buttons: 0u16,
             weapon_slot: 0u8, subtick_fire: 0u8)
         let (cseq, _) = result.unwrap(transport.client_step_and_build_input(mut cli, now_ns, cmd,
-            2u8, 0u8))
+            2u8, 0u8, no_predict))
         let cw = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, cseq))
         assert(cw <= cfg.max_datagram_bytes)
         let _ = result.unwrap(send_one(mut cli_sock, srv_addr, cli.scratch.sealed, mut tx_scratch))
@@ -650,7 +654,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
                 if let Ok((hdr, _)) = wire.open_packet(c_open_r, mut cli.replay,
                     cfg.max_datagram_bytes, pkt_bytes, empty_extra, mut open_plain) {
                     let _ = transport.client_handle_snapshot_payload(mut cli, hdr.pkt_seq,
-                        host.mono_ns(clock), 0.0f32, open_plain)
+                        host.mono_ns(clock), open_plain, no_reconcile)
                 }
             }
         }
@@ -900,6 +904,7 @@ fn law_zero_alloc_hot_loop() -> Result[(), ()] {
     let mut cli_open_plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
     let empty_extra: Bytes = list.with_capacity(0u64)
     let dt_ns: u64 = 16666667u64
+    let mut own_pred = predict.new_client_predictor(cfg.tick_hz)
     let zero_alloc_ok = bound bytes 0 {
         for tick in 1u32 ..= 200u32 {
             srv.server_tick = tick
@@ -909,7 +914,9 @@ fn law_zero_alloc_hot_loop() -> Result[(), ()] {
                 pitch_q16: 0i16, move_x: 0i8, move_y: 127i8, buttons: 0u16, weapon_slot: 0u8,
                 subtick_fire: 0u8)
             let (cseq, _) = result.unwrap(transport.client_step_and_build_input(mut cli, now_ns,
-                cmd, 2u8, 64u8))
+                cmd, 2u8, 64u8, scoped fn(c: types.InputCmd) {
+                let _ = predict.predict_tick(mut own_pred, c)
+            }))
             let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, cseq))
             let (chdr, _) = result.unwrap(wire.open_packet(s_open_r, mut srv.peers[0].replay,
                 cfg.max_datagram_bytes, cli.scratch.sealed, empty_extra, mut srv_open_plain))
@@ -929,7 +936,10 @@ fn law_zero_alloc_hot_loop() -> Result[(), ()] {
                 let (shdr, _) = result.unwrap(wire.open_packet(c_open_r, mut cli.replay,
                     cfg.max_datagram_bytes, srv.scratch.sealed, empty_extra, mut cli_open_plain))
                 let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli,
-                    shdr.pkt_seq, now_ns + 20000000u64, 0.5f32, cli_open_plain))
+                    shdr.pkt_seq, now_ns + 20000000u64, cli_open_plain, scoped fn(
+                    own_auth: types.OwnPlayerState, ring: input.ClientInputRing) {
+                    let _ = predict.reconcile_authoritative(mut own_pred, own_auth, ring, 0.5f32)
+                }))
             }
         }
         true
@@ -1467,7 +1477,7 @@ fn law_hard_age_bound_under_max_boost() -> Result[(), ()] {
             }
             if !dropped {
                 let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, pkt_seq,
-                    now_ns + 35000000u64, 0.0f32, srv.scratch.plain))
+                    now_ns + 35000000u64, srv.scratch.plain, no_reconcile))
                 let ack = wire.build_ack_header(cli.ack_tracker, now_ns + 35000000u64)
                 let _ = baseline.process_ack_window(mut srv.baselines, srv.world_ring, 0u16, tick,
                     ack.ack, ack.ack_bits)
@@ -1724,8 +1734,8 @@ fn law_control_events_drained_once_in_order() -> Result[(), ()] {
             }
         }
         if plain_len > 0u64 {
-            match transport.client_handle_snapshot_payload(mut cli, seq, now_ns, 0.0f32,
-                srv.scratch.plain) {
+            match transport.client_handle_snapshot_payload(mut cli, seq, now_ns, srv.scratch.plain,
+                no_reconcile) {
                 Ok(_) => {},
                 Error(CapacityRefused) => {
                     refusals += 1u64
@@ -1733,7 +1743,7 @@ fn law_control_events_drained_once_in_order() -> Result[(), ()] {
                         list.push(mut drained, ev.seq)
                     }
                     let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, seq,
-                        now_ns, 0.0f32, srv.scratch.plain))
+                        now_ns, srv.scratch.plain, no_reconcile))
                 },
                 Error(_) => return Error(())
             }
@@ -1783,4 +1793,53 @@ fn law_fow_step_zero_alloc() -> Result[(), ()] {
         Ok(t) => holds(t > 0u64),
         Error(_) => Error(())
     }
+}
+
+/// Prediction-hook law: a client given an external predictor runs no built-in predictor (the
+/// client holds none) and calls the external one exactly once per tick with that tick's input,
+/// and its reconcile hook exactly once per applied snapshot with the server's own-player state.
+/// Catches: a client that also steps its own predictor (double prediction per tick), skipped
+/// or repeated hook calls, and a reconcile hook fed something other than the snapshot's state.
+@test
+fn law_external_predictor_runs_once_per_tick() -> Result[(), ()] {
+    let cfg = test_config_254()
+    let mut srv = full_server(cfg, 31u64, 32u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, Addr(ip: net.LOCALHOST_V4, port: 56001u16))
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let vis_empty: List[u64] = list.new()
+    let mut predicted: List[u32] = list.new()
+    let mut stepped: List[u32] = list.new()
+    let mut reconciles: u64 = 0u64
+    let mut applied: u64 = 0u64
+    let mut bad_auth: u64 = 0u64
+    let mut own = types.empty_own_player_state()
+    own.health = 77u8
+    for t in 1u32 ..= 40u32 {
+        let t64: u64 = int.widen(t)
+        let now_ns = t64 * 16666667u64
+        let cmd = types.empty_input_cmd(cli.client_tick + 1u32)
+        let _ = result.unwrap(transport.client_step_and_build_input(mut cli, now_ns, cmd, 0u8, 0u8,
+            scoped fn(c: types.InputCmd) {
+            list.push(mut predicted, c.tick)
+        }))
+        list.push(mut stepped, cli.client_tick)
+        srv.server_tick = t
+        baseline.begin_world_tick(mut srv.world_ring, t)
+        let ks = make_bot_kinematics(cfg.max_entities, 2u64, t)
+        let (seq, plain_len, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16,
+            now_ns, own, ks, vis_empty, false, 2u64))
+        if plain_len > 0u64 {
+            applied += 1u64
+            let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, seq, now_ns,
+                srv.scratch.plain, scoped fn(auth: types.OwnPlayerState,
+                inputs: input.ClientInputRing) {
+                reconciles += 1u64
+                if auth.health != 77u8 {
+                    bad_auth += 1u64
+                }
+            }))
+        }
+    }
+    holds(list.len(stepped) == 40u64 && predicted == stepped && applied > 0u64 && reconciles ==
+        applied && bad_auth == 0u64)
 }

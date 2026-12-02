@@ -243,8 +243,17 @@ pub fn max_entities_per_packet(cfg: NetConfig) -> u64 noalloc {
     }
 }
 
-pub type WireError: key + send + cross = Truncated | Overflow | InvalidValue | InvalidPacketType
-    | ReplayRejected | AuthFailed | Oversize | BadCookie | LookaheadRejected | CapacityRefused
+pub type WireError: key + send + cross =
+    Truncated
+    | Overflow
+    | InvalidValue
+    | InvalidPacketType
+    | ReplayRejected
+    | AuthFailed
+    | Oversize
+    | BadCookie
+    | LookaheadRejected
+    | CapacityRefused
 
 /// Fixed-tick player input command.
 pub type InputCmd: key + send + cross {

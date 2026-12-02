@@ -54,7 +54,11 @@ same per-viewer snapshots as one full-range server.
 - **Prediction & Rollback (`predict`)**: deterministic fixed-tick entity and
   vehicle simulation, 64-tick rollback history, camera-safe exponential visual
   correction, 3-role vehicle seat/turret reconciliation with timeline switch
-  blending, and per-entity schedule-derived remote interpolation.
+  blending, and per-entity schedule-derived remote interpolation. The client
+  runs no predictor of its own: `client_step_and_build_input` and
+  `client_handle_snapshot_payload` take the caller's predict and reconcile
+  hooks, which may drive this built-in `ClientPredictor`, the caller's own
+  physics, or nothing.
 - **Lag-Compensation Policy (`lagcomp`)**: per-target rewind tick calculation
   from each viewer's send schedule, configurable maximum rewind ceiling,
   server-measured RTT plausibility clamping, and hybrid ballistic catch-up

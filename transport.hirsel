@@ -331,7 +331,6 @@ pub type NetClient: send {
     clock_ctrl: clock.ClockController,
     input_ring: input.ClientInputRing,
     baselines: baseline.ClientBaselines,
-    predictor: predict.ClientPredictor,
     remotes: List[predict.RemoteInterpBuffer],
     reassembler: wire.BlockReassembler,
     last_server_tick: u32,
@@ -352,8 +351,7 @@ pub fn new_net_client(cfg: types.NetConfig, client_id: u16, conn_id: u16) -> Net
         sent_times_ns: [0u64; 64], sent_seqs: [0u32; 64], replay: wire.new_replay_protector(),
         ack_tracker: wire.new_seq_ack_tracker(), clock_ctrl: clock.new_clock_controller(
         cfg.tick_hz), input_ring: input.new_client_input_ring(),
-        baselines: baseline.new_client_baselines(cfg.max_entities),
-        predictor: predict.new_client_predictor(cfg.tick_hz), remotes: take remotes,
+        baselines: baseline.new_client_baselines(cfg.max_entities), remotes: take remotes,
         reassembler: wire.new_block_reassembler(), last_server_tick: 0u32,
         scratch: new_packet_scratch(cfg), control_ring: take control_ring, control_head: 0u64,
         control_len: 0u64, ch1_completed: 0u64, nack_triggers: 0u64)
@@ -370,13 +368,18 @@ pub fn client_next_control_event(mut cli: NetClient) -> Option[types.ControlEven
     Some(ev)
 }
 
+/// Advance one client tick and build its input payload. `predict_own` is the caller's own-player
+/// predictor and runs exactly once with this tick's merged input; the client runs no predictor of
+/// its own. Pass `predict.predict_tick` on a caller-held `predict.ClientPredictor` for the built-in
+/// one, the caller's physics step for an external one, or a no-op to predict nothing.
 pub fn client_step_and_build_input(mut cli: NetClient, now_ns: u64, raw_cmd: types.InputCmd,
-    interp_tick_offset: u8, interp_frac: u8) -> Result[(u32, u64), types.WireError] {
+    interp_tick_offset: u8, interp_frac: u8, predict_own: scoped fn(types.InputCmd)) -> Result[(u32,
+    u64), types.WireError] {
     cli.client_tick = int.wrapping_add(cli.client_tick, 1u32)
     let mut cmd = raw_cmd
     cmd.tick = cli.client_tick
     let merged = input.push_client_cmd(mut cli.input_ring, cmd)
-    let _ = predict.predict_tick(mut cli.predictor, merged)
+    predict_own(merged)
     for i in 0u64 .. cli.config.max_entities {
         if cli.remotes[i].count > 0u8 {
             let mut rb = cli.remotes[i]
@@ -415,10 +418,12 @@ pub fn client_seal_input(mut cli: NetClient, mut sealer: packet.Sealer, pkt_seq:
 /// Apply one opened snapshot payload. Each Ch 0 control event goes to the client's control
 /// ring for `client_next_control_event`. When the ring lacks room for this payload's events the
 /// call refuses with `CapacityRefused` and applies nothing; drain the ring and call again with
-/// the same payload.
-pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: u64,
-    render_alpha: f32, plain: Bytes) -> Result[(types.SnapshotHeader, clock.ClockAction),
-    types.WireError] {
+/// the same payload. `reconcile` receives the authoritative own-player state with the client's
+/// input ring once per applied payload; pass the counterpart of `client_step_and_build_input`'s
+/// predictor (for the built-in one, `predict.reconcile_authoritative`).
+pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: u64, plain: Bytes,
+    reconcile: scoped fn(types.OwnPlayerState, input.ClientInputRing)) -> Result[(
+    types.SnapshotHeader, clock.ClockAction), types.WireError] {
     let mut r = bitpack.reader(plain)
     let ack_hdr = wire.read_ack_header(mut r, pkt_seq)?
     let snap_hdr = wire.read_snapshot_header(mut r)?
@@ -461,7 +466,7 @@ pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: 
         }
     }
     input.note_server_ack_input(mut cli.input_ring, own.ack_input_tick)
-    let _ = predict.reconcile_authoritative(mut cli.predictor, own, cli.input_ring, render_alpha)
+    reconcile(own, cli.input_ring)
     let ack64: u64 = int.widen(ack_hdr.ack)
     let ack_slot = ack64 & types.RING_MASK
     let has_send_t = cli.sent_seqs[ack_slot] == ack_hdr.ack && ack_hdr.ack != 0u32
