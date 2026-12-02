@@ -10,6 +10,7 @@ pub fn udp_send_one(mut sock: UdpSocket, to: Addr, max_datagram_bytes: u64, data
         return Error(Oversize(max: int.truncate(max_datagram_bytes)))
     }
     list.clear(mut tx_scratch)
-    let _ = list.push_within(mut tx_scratch, UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8))
+    let _ = list.push_within(mut tx_scratch, UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8,
+        dscp: 0u8))
     host.udp_send(mut sock, data, tx_scratch, Never)
 }

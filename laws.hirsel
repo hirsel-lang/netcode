@@ -41,7 +41,8 @@ fn full_server(cfg: types.NetConfig, k0: u64, k1: u64) -> transport.NetServer {
 fn send_one(mut sock: UdpSocket, to: Addr, data: Bytes, mut tx_scratch: List[UdpTx]) -> Result[u64,
     NetError] waits {
     list.clear(mut tx_scratch)
-    let _ = list.push_within(mut tx_scratch, UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8))
+    let _ = list.push_within(mut tx_scratch, UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8,
+        dscp: 0u8))
     host.udp_send(mut sock, data, tx_scratch, Never)
 }
 
@@ -320,7 +321,7 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
     let udp_srv = std.sim.udp.Server(config: std.sim.udp.defaults(), plan: std.sim.world.plan(
         422502u64), world: take world, clock, tasks, port: take port, captures: list.new())
     let driver = task.spawn(tasks, bytes 8388608, take udp_srv, std.sim.udp.serve)
-    let opts = UdpOptions(slots: 128, slot_bytes: 1536)
+    let opts = UdpOptions(slots: 128, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
     let (take srv_sock_r, srv_addr) = result.unwrap(host.udp_bind(network, Addr(
         ip: net.LOCALHOST_V4, port: 42250u16), opts))
     let mut srv_sock = take srv_sock_r
@@ -562,7 +563,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
     let udp_srv = std.sim.udp.Server(config: udp_cfg, plan: std.sim.world.plan(422504u64),
         world: take world, clock, tasks, port: take port, captures: list.new())
     let driver = task.spawn(tasks, bytes 8388608, take udp_srv, std.sim.udp.serve)
-    let opts = UdpOptions(slots: 128, slot_bytes: 1536)
+    let opts = UdpOptions(slots: 128, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
     let srv_ip = net.LOCALHOST_V4
     let (take srv_sock_r, srv_addr) = result.unwrap(host.udp_bind(network, Addr(ip: srv_ip,
         port: 42254u16), opts))

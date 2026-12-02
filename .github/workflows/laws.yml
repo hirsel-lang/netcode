@@ -30,6 +30,7 @@ jobs:
       - name: Check the format, the package and its authority
         run: |
           hirsel fmt --check .
+          hirsel fetch . --locked
           hirsel check . --frozen
           hirsel check io --frozen
           hirsel audit . --frozen
