@@ -23,12 +23,13 @@ pub type ServerPeer: send + cross {
 }
 
 pub fn empty_server_peer(client_id: u16) -> ServerPeer noalloc {
-    ServerPeer(active: false, client_id, conn_id: client_id + 1u16, peer_addr: Addr(
-        ip: net.LOCALHOST_V4, port: 0u16), next_send_seq: 1u64, replay: wire.new_replay_protector(),
-        ack_tracker: wire.new_seq_ack_tracker(), input_ring: input.new_server_input_ring(),
-        queue_mon: clock.new_server_queue_monitor(), srtt_ns: 60000000u64,
-        ch0_queue: [types.empty_control_event(); 8], ch0_count: 0u8, ch1_head: 0u64, ch1_len: 0u64,
-        bytes_sent_total: 0u64, packets_sent_total: 0u64, packets_recv_total: 0u64)
+    ServerPeer(active: false, client_id, conn_id: client_id + 1u16,
+        peer_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16), next_send_seq: 1u64,
+        replay: wire.new_replay_protector(), ack_tracker: wire.new_seq_ack_tracker(),
+        input_ring: input.new_server_input_ring(), queue_mon: clock.new_server_queue_monitor(),
+        srtt_ns: 60000000u64, ch0_queue: [types.empty_control_event(); 8], ch0_count: 0u8,
+        ch1_head: 0u64, ch1_len: 0u64, bytes_sent_total: 0u64, packets_sent_total: 0u64,
+        packets_recv_total: 0u64)
 }
 
 /// Bytes reserved past the datagram limit so an entity record that overflows the budget is
@@ -280,8 +281,8 @@ pub fn server_build_snapshot_plain(mut srv: NetServer, client_id: u16, now_ns: u
         starved_bits, sel_len, duel_len, ch0_count, ch1_active, max_plain * 8u64)
     srv.scratch.plain = bitpack.finish(take w)
     let (chosen_count, header_end_bit) = res?
-    wire.patch_snapshot_entity_count(mut srv.scratch.plain, header_end_bit, int.truncate(
-        chosen_count))
+    wire.patch_snapshot_entity_count(mut srv.scratch.plain, header_end_bit,
+        int.truncate(chosen_count))
     if ch0_count > 0u64 {
         let rem = pending_ch0 - ch0_count
         for i in 0u64 .. rem {

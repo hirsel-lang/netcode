@@ -41,8 +41,8 @@ fn full_server(cfg: types.NetConfig, k0: u64, k1: u64) -> transport.NetServer {
 fn send_one(mut sock: UdpSocket, to: Addr, data: Bytes, mut tx_scratch: List[UdpTx]) -> Result[u64,
     NetError] waits {
     list.clear(mut tx_scratch)
-    let _ = list.push_within(mut tx_scratch, UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8,
-        dscp: 0u8))
+    let _ = list.push_within(mut tx_scratch,
+        UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8, dscp: 0u8))
     host.udp_send(mut sock, data, tx_scratch, Never)
 }
 
@@ -108,8 +108,8 @@ fn f32_to_i32_mm(v: f32) -> i32 {
 }
 
 fn f32_to_i16_cms(v: f32) -> i16 {
-    let r: Result[i16, FloatError] = float.to_int(float.clamp(float.round(float.widen(v) * 100.0),
-        -32767.0, 32767.0))
+    let r: Result[i16, FloatError] = float.to_int(
+        float.clamp(float.round(float.widen(v) * 100.0), -32767.0, 32767.0))
     match r {
         Ok(x) => x,
         Error(_) => 0i16
@@ -140,8 +140,9 @@ fn law_codec_byte_exact_roundtrip() -> Result[(), ()] {
         } else {
             int.truncate(std.rand.below(mut pcg, 5000u64) + 300u64)
         }
-        let ack = types.AckHeader(ack: int.wrapping_sub(seq, ack_delta), ack_bits: int.truncate(
-            std.rand.next(mut pcg)), ack_hold_32us: int.truncate(std.rand.below(mut pcg, 65536u64)))
+        let ack = types.AckHeader(ack: int.wrapping_sub(seq, ack_delta),
+            ack_bits: int.truncate(std.rand.next(mut pcg)),
+            ack_hold_32us: int.truncate(std.rand.below(mut pcg, 65536u64)))
         let count: u8 = int.truncate((trial % 16u64) + 1u64)
         let mut bundle = types.empty_input_bundle()
         bundle.end_tick = 500u32 + int.truncate(trial * 3u64)
@@ -223,8 +224,8 @@ fn law_codec_byte_exact_roundtrip() -> Result[(), ()] {
     for mode in 0u8 .. 4u8 {
         list.clear(mut buf)
         let mut w = bitpack.writer_on(take buf)
-        assert(is_ok(wire.write_entity_record(mut w, cfg.max_entities, 7u16, mode, 42u8, cur_st,
-            base_st)))
+        assert(is_ok(
+            wire.write_entity_record(mut w, cfg.max_entities, 7u16, mode, 42u8, cur_st, base_st)))
         buf = bitpack.finish(take w)
         let mut r = bitpack.reader(buf)
         let (rec, found) = result.unwrap(wire.read_entity_record(mut r, cbase))
@@ -278,8 +279,8 @@ fn law_codec_byte_exact_roundtrip() -> Result[(), ()] {
     let slen = result.unwrap(wire.seal_packet(mut c_seal, hdr, 100u64, cfg.max_datagram_bytes,
         plain, empty_extra, mut sealed))
     assert(slen == types.OUTER_HEADER_BYTES + list.len(plain) + types.AEAD_TAG_BYTES)
-    let (ohdr, oseq) = result.unwrap(wire.open_packet(s_open_r, mut rp, cfg.max_datagram_bytes,
-        sealed, empty_extra, mut opened))
+    let (ohdr, oseq) = result.unwrap(
+        wire.open_packet(s_open_r, mut rp, cfg.max_datagram_bytes, sealed, empty_extra, mut opened))
     assert(ohdr == hdr && oseq == 100u64 && opened == plain)
     let dup_rejected = match wire.open_packet(s_open_r, mut rp, cfg.max_datagram_bytes, sealed,
         empty_extra, mut opened) {
@@ -318,30 +319,31 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
     let cfg = test_config_254()
     let (network, take port) = provide.net(bytes 4194304)
     let (take world, clock) = std.sim.world.new(422502u64, 0u64, 0u64)
-    let udp_srv = std.sim.udp.Server(config: std.sim.udp.defaults(), plan: std.sim.world.plan(
-        422502u64), world: take world, clock, tasks, port: take port, captures: list.new())
+    let udp_srv = std.sim.udp.Server(config: std.sim.udp.defaults(),
+        plan: std.sim.world.plan(422502u64), world: take world, clock, tasks, port: take port,
+        captures: list.new())
     let driver = task.spawn(tasks, bytes 8388608, take udp_srv, std.sim.udp.serve)
     let opts = UdpOptions(slots: 128, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
-    let (take srv_sock_r, srv_addr) = result.unwrap(host.udp_bind(network, Addr(
-        ip: net.LOCALHOST_V4, port: 42250u16), opts))
+    let (take srv_sock_r, srv_addr) = result.unwrap(
+        host.udp_bind(network, Addr(ip: net.LOCALHOST_V4, port: 42250u16), opts))
     let mut srv_sock = take srv_sock_r
     let mut cli_sock = result.unwrap(host.udp_open(network, false, opts))
     let mut tx_scratch: List[UdpTx] = list.with_capacity(1)
     let ping_msg = string.as_bytes("init")
     assert(result.unwrap(send_one(mut cli_sock, srv_addr, ping_msg, mut tx_scratch)) == 1u64)
-    let cli_addr = Addr(ip: net.LOCALHOST_V4, port: result.unwrap(host.udp_local_addr(
-        cli_sock)).port)
+    let cli_addr = Addr(ip: net.LOCALHOST_V4,
+        port: result.unwrap(host.udp_local_addr(cli_sock)).port)
     let mut srv = full_server(cfg, 1u64, 2u64)
     for c in 0u64 .. cfg.max_entities {
         transport.activate_peer(mut srv, int.truncate(c), int.truncate(c + 1u64), cli_addr)
     }
     let token = string.as_bytes("netcode-mtu-cap")
-    let (take _cs, take _co, take s_seal_r, take _so) = result.unwrap(wire.make_token_crypto_pair(
-        token))
+    let (take _cs, take _co, take s_seal_r, take _so) = result.unwrap(
+        wire.make_token_crypto_pair(token))
     let mut s_seal = take s_seal_r
     let vis_empty: List[u64] = list.new()
     let dt_ns: u64 = 16666667u64
-    let mut window_bytes: Inline[u64, 60] =[0u64; 60]
+    let mut window_bytes: Inline[u64, 60] = [0u64; 60]
     let mut max_rolling_1s: u64 = 0u64
     let mut max_datagram: u64 = 0u64
     for tick in 1u32 ..= 180u32 {
@@ -370,14 +372,14 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
             0u16, now_ns, own, ks, vis_empty, false, cfg.max_entities))
         let mut sent_this_tick: u64 = 0u64
         if plain_len > 0u64 {
-            let wlen = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16,
-                pkt_seq))
+            let wlen = result.unwrap(
+                transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, pkt_seq))
             assert(wlen <= cfg.max_datagram_bytes)
             if wlen > max_datagram {
                 max_datagram = wlen
             }
-            let ok_sent = result.unwrap(send_one(mut srv_sock, cli_addr, srv.scratch.sealed,
-                mut tx_scratch))
+            let ok_sent = result.unwrap(
+                send_one(mut srv_sock, cli_addr, srv.scratch.sealed, mut tx_scratch))
             assert(ok_sent == 1u64)
             sent_this_tick = wlen
         }
@@ -565,8 +567,8 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
     let driver = task.spawn(tasks, bytes 8388608, take udp_srv, std.sim.udp.serve)
     let opts = UdpOptions(slots: 128, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
     let srv_ip = net.LOCALHOST_V4
-    let (take srv_sock_r, srv_addr) = result.unwrap(host.udp_bind(network, Addr(ip: srv_ip,
-        port: 42254u16), opts))
+    let (take srv_sock_r, srv_addr) = result.unwrap(
+        host.udp_bind(network, Addr(ip: srv_ip, port: 42254u16), opts))
     let mut srv_sock = take srv_sock_r
     let mut cli_sock = result.unwrap(host.udp_open(network, false, opts))
     let mut srv = full_server(cfg, 5u64, 6u64)
@@ -584,12 +586,12 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
     let vis_empty: List[u64] = list.new()
     let init_cmd = types.InputCmd(tick: 1u32, yaw_q16: 100u16, pitch_q16: 0i16, move_x: 0i8,
         move_y: 127i8, buttons: 0u16, weapon_slot: 0u8, subtick_fire: 0u8)
-    let (s0, _) = result.unwrap(transport.client_step_and_build_input(mut cli, 0u64, init_cmd, 0u8,
-        0u8, no_predict))
+    let (s0, _) = result.unwrap(
+        transport.client_step_and_build_input(mut cli, 0u64, init_cmd, 0u8, 0u8, no_predict))
     let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, s0))
     let _ = result.unwrap(send_one(mut cli_sock, srv_addr, cli.scratch.sealed, mut tx_scratch))
-    let cli_addr = Addr(ip: net.LOCALHOST_V4, port: result.unwrap(host.udp_local_addr(
-        cli_sock)).port)
+    let cli_addr = Addr(ip: net.LOCALHOST_V4,
+        port: result.unwrap(host.udp_local_addr(cli_sock)).port)
     transport.activate_peer(mut srv, 0u16, 1u16, cli_addr)
     let entity_count: u64 = 32
     let dt_ns: u64 = 16666667u64
@@ -608,8 +610,8 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
         let cmd = types.InputCmd(tick: cli.client_tick + 1u32, yaw_q16: int.truncate((tick *
             50u32) & 65535u32), pitch_q16: 0i16, move_x: 0i8, move_y: 100i8, buttons: 0u16,
             weapon_slot: 0u8, subtick_fire: 0u8)
-        let (cseq, _) = result.unwrap(transport.client_step_and_build_input(mut cli, now_ns, cmd,
-            2u8, 0u8, no_predict))
+        let (cseq, _) = result.unwrap(
+            transport.client_step_and_build_input(mut cli, now_ns, cmd, 2u8, 0u8, no_predict))
         let cw = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, cseq))
         assert(cw <= cfg.max_datagram_bytes)
         let _ = result.unwrap(send_one(mut cli_sock, srv_addr, cli.scratch.sealed, mut tx_scratch))
@@ -643,13 +645,13 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
                 max_wire = sw
             }
             assert(sw <= cfg.max_datagram_bytes)
-            let _ = result.unwrap(send_one(mut srv_sock, srv.peers[0].peer_addr, srv.scratch.sealed,
-                mut tx_scratch))
+            let _ = result.unwrap(
+                send_one(mut srv_sock, srv.peers[0].peer_addr, srv.scratch.sealed, mut tx_scratch))
         }
         list.clear(mut rx_buf)
         list.clear(mut rx_pkts)
-        if let Ok(got) = host.udp_recv(mut cli_sock, mut rx_buf, mut rx_pkts, At(clock,
-            host.mono_ns(clock) + 1000000u64)) {
+        if let Ok(got) = host.udp_recv(mut cli_sock, mut rx_buf, mut rx_pkts,
+            At(clock, host.mono_ns(clock) + 1000000u64)) {
             let queued = result.unwrap(host.udp_try_recv(mut cli_sock, mut rx_buf, mut rx_pkts))
             for i in 0u64 .. got + queued {
                 let UdpPacket(at: p_at, len: p_len, ..) = rx_pkts[i]
@@ -664,7 +666,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
     }
     let mut cr = input.new_client_input_ring()
     let mut sr = input.new_server_input_ring()
-    let empty_nacks: Inline[u16, 16] =[0u16; 16]
+    let empty_nacks: Inline[u16, 16] = [0u16; 16]
     for t in 1u32 ..= 30u32 {
         let mut c = types.empty_input_cmd(t)
         c.yaw_q16 = int.truncate(t * 17u32)
@@ -855,17 +857,17 @@ fn law_lag_comp_rewind_policy_and_prediction() -> Result[(), ()] {
     assert(lagcomp.max_rewind_ticks_for_config(180u64, 120u32) == 21u32)
     // Hand-computed oracle checks on pure `rewind_tick_for_target(tick, target_interp_delay, cap)`:
     // 1) Duel-set target (delay 2.0 ticks < cap 10): 200 - 2.0 = 198.0
-    assert(float.lt(float.abs(lagcomp.rewind_tick_for_target(200u32, 2.0, 10u32) - 198.0),
-        0.000001))
+    assert(
+        float.lt(float.abs(lagcomp.rewind_tick_for_target(200u32, 2.0, 10u32) - 198.0), 0.000001))
     // 2) Accumulator target (delay 6.25 ticks < cap 21 @ 120 Hz): 500 - 6.25 = 493.75
-    assert(float.lt(float.abs(lagcomp.rewind_tick_for_target(500u32, 6.25, 21u32) - 493.75),
-        0.000001))
+    assert(
+        float.lt(float.abs(lagcomp.rewind_tick_for_target(500u32, 6.25, 21u32) - 493.75), 0.000001))
     // 3) Over-cap target (delay 18.5 ticks > cap 10): clamped to 200 - 10 = 190.0
-    assert(float.lt(float.abs(lagcomp.rewind_tick_for_target(200u32, 18.5, 10u32) - 190.0),
-        0.000001))
+    assert(
+        float.lt(float.abs(lagcomp.rewind_tick_for_target(200u32, 18.5, 10u32) - 190.0), 0.000001))
     // 4) Negative delay clamped to 0 (no future rewind): 200.0
-    assert(float.lt(float.abs(lagcomp.rewind_tick_for_target(200u32, -3.0, 10u32) - 200.0),
-        0.000001))
+    assert(
+        float.lt(float.abs(lagcomp.rewind_tick_for_target(200u32, -3.0, 10u32) - 200.0), 0.000001))
     // 5) Underflow near tick 0 clamped to 0.0: max(0, 4 - 10) = 0.0
     assert(float.lt(float.abs(lagcomp.rewind_tick_for_target(4u32, 8.0, 10u32) - 0.0), 0.000001))
     let s_tick: u32 = 200u32
@@ -934,8 +936,8 @@ fn law_zero_alloc_hot_loop() -> Result[(), ()] {
             let (sseq, plen, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16,
                 now_ns, own, ks, vis_empty, false, cfg.max_entities))
             if plen > 0u64 {
-                let _ = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16,
-                    sseq))
+                let _ = result.unwrap(
+                    transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, sseq))
                 let (shdr, _) = result.unwrap(wire.open_packet(c_open_r, mut cli.replay,
                     cfg.max_datagram_bytes, srv.scratch.sealed, empty_extra, mut cli_open_plain))
                 let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli,
@@ -1312,8 +1314,8 @@ fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
         ch1_active, int.truncate(chosen))?
     for i in 0u64 .. chosen {
         let cand = kept[i]
-        let cur = option.unwrap(baseline.get_world_entity(r.world_ring, r.server_tick,
-            cand.entity_id))
+        let cur = option.unwrap(
+            baseline.get_world_entity(r.world_ring, r.server_tick, cand.entity_id))
         let (mode, tag, base) = ref_record_mode(r, client_id, cand)
         wire.write_entity_record(mut w, r.config.max_entities, cand.entity_id, mode, tag, cur,
             base)?
@@ -1556,8 +1558,8 @@ fn law_viewer_slices_match_full_range() -> Result[(), ()] {
     let mut full = full_server(cfg, 21u64, 22u64)
     let mut parts: List[transport.NetServer] = list.new()
     for k in 0u64 .. 8u64 {
-        list.push(mut parts, result.unwrap(transport.new_net_server(cfg, types.ViewerSlice(
-            start: k * 8u64, end: k * 8u64 + 8u64), 21u64, 22u64)))
+        list.push(mut parts, result.unwrap(transport.new_net_server(cfg,
+            types.ViewerSlice(start: k * 8u64, end: k * 8u64 + 8u64), 21u64, 22u64)))
     }
     for v in 0u64 .. n {
         let addr = Addr(ip: net.LOCALHOST_V4, port: int.truncate(54000u64 + v))
@@ -1885,7 +1887,7 @@ fn law_yojimbo_authenticated_wrap() -> Result[(), ()] {
         }
         list.push(mut packets, clone(srv.scratch.sealed))
     }
-    for (i, counter, want_ack, want_bits) in[
+    for (i, counter, want_ack, want_bits) in [
         (0u64, 4294967294u64, 0xffff_fffeu32, 0b0001u32),
         (2u64, 4294967296u64, 0u32, 0b0101u32),
         (1u64, 4294967295u64, 0u32, 0b0111u32),
@@ -1925,13 +1927,13 @@ fn law_yojimbo_authenticated_block() -> Result[(), ()] {
     let mut srv = full_server(cfg, 23u64, 24u64)
     let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
     transport.activate_peer(mut srv, 0u16, 1u16, Addr(ip: net.LOCALHOST_V4, port: 55000u16))
-    let (_, take c_open, take s_key, _) = result.unwrap(wire.make_token_crypto_pair(
-        b"yojimbo-block"))
+    let (_, take c_open, take s_key, _) = result.unwrap(
+        wire.make_token_crypto_pair(b"yojimbo-block"))
     let mut s_seal = take s_key
     let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
     let width = types.CH1_FRAG_MAX_BYTES
     let mut tick = 0u32
-    for (index, completions) in[(2u8, 0u64), (0u8, 0u64), (0u8, 0u64), (1u8, 1u64), (2u8, 1u64)] {
+    for (index, completions) in [(2u8, 0u64), (0u8, 0u64), (0u8, 0u64), (1u8, 1u64), (2u8, 1u64)] {
         let frag_index: u64 = int.widen(index)
         let start = frag_index * width
         let size = if index == 2u8 {
@@ -1982,7 +1984,7 @@ fn law_yojimbo_authenticated_block() -> Result[(), ()] {
 // the checkpoint position plus 6 m/s at 60 ticks/s on the X axis.
 @test
 fn law_ggpo_delayed_checkpoint() -> Result[(), ()] {
-    for seed in[29u64, 193u64] {
+    for seed in [29u64, 193u64] {
         ggpo_delayed_checkpoint(seed)
     }
     Ok(())
@@ -2017,7 +2019,7 @@ fn ggpo_delayed_checkpoint(seed: u64) {
     let lost = std.rand.below(mut random, 8u64)
     let duplicate = (lost + 3u64) % 8u64
     let mut packets: List[Bytes] = list.with_capacity(8)
-    let mut arrival: Inline[u64, 8] =[0u64; 8]
+    let mut arrival: Inline[u64, 8] = [0u64; 8]
     for i in 0u64 .. 8u64 {
         let tick: u32 = int.truncate(5u64 + i)
         let ks = make_bot_kinematics(cfg.max_entities, 4u64, tick)
@@ -2066,8 +2068,8 @@ fn ggpo_delayed_checkpoint(seed: u64) {
         let slot = tick & types.RING_MASK
         let s = predictor.history[slot]
         let elapsed: f32 = float.from_int(t - 5u32)
-        assert(s.tick == t && float.lt(float.abs(s.pos_x - (3.0f32 + elapsed * 0.1f32)),
-            0.00001f32))
+        assert(
+            s.tick == t && float.lt(float.abs(s.pos_x - (3.0f32 + elapsed * 0.1f32)), 0.00001f32))
         assert(float.eq(s.pos_z, 0.0f32))
     }
     assert(predictor.rollback_count == 1u64 && predictor.replayed_ticks == 7u64)

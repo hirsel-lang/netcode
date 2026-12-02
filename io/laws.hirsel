@@ -45,8 +45,8 @@ fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
         // Deactivate and reactivate entities between slices so persistence state matters.
         let flip = (s * 7u64) % n
         entities[flip].active = !entities[flip].active
-        latest.publish(world_latest, arc.new(fow_unit.FowWorldSnapshot(world: shared.new(clone(
-            flat)), entities: clone(entities), now_ms)))
+        latest.publish(world_latest, arc.new(fow_unit.FowWorldSnapshot(
+            world: shared.new(clone(flat)), entities: clone(entities), now_ms)))
         let stamp = result.unwrap(fow_unit.pump_fow_unit_once(handle))
         let _ = netcode.fow.step_fow_slice(mut inline, flat, entities, now_ms)
         let published = latest.read(vis_latest)

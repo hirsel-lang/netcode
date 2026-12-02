@@ -74,8 +74,8 @@ pub fn spawn_fow_unit(tasks: Tasks, cfg: netcode.fow.FowConfig, world_latest: La
     let Ok(take job_tx) = conn.receive(ready_rx) else {
         return Error(Capacity(requested: 0u64, available: 0u64))
     }
-    Ok(FowUnitHandle(job_tx: take job_tx, unit_task: take unit_task, world_latest: latest.handle(
-        world_latest), vis_latest: latest.handle(vis_latest)))
+    Ok(FowUnitHandle(job_tx: take job_tx, unit_task: take unit_task,
+        world_latest: latest.handle(world_latest), vis_latest: latest.handle(vis_latest)))
 }
 
 /// Read the latest world snapshot from `Latest[FowWorldSnapshot]`, dispatch one staggered

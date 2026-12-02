@@ -363,11 +363,11 @@ pub fn flat_has_air_path(fw: FlatVoxelWorld, src: voxel.ChunkCoord, dst: voxel.C
     if rx * ry * rz > 512u64 {
         return true
     }
-    let mut visited: Inline[u8, 512] =[0u8; 512]
-    let mut qx: Inline[i32, 512] =[0i32; 512]
-    let mut qy: Inline[i32, 512] =[0i32; 512]
-    let mut qz: Inline[i32, 512] =[0i32; 512]
-    let mut qin: Inline[u8, 512] =[255u8; 512]
+    let mut visited: Inline[u8, 512] = [0u8; 512]
+    let mut qx: Inline[i32, 512] = [0i32; 512]
+    let mut qy: Inline[i32, 512] = [0i32; 512]
+    let mut qz: Inline[i32, 512] = [0i32; 512]
+    let mut qin: Inline[u8, 512] = [255u8; 512]
     let mut head: u64 = 0u64
     let mut tail: u64 = 1u64
     qx[0] = src.x
@@ -566,8 +566,8 @@ pub fn test_pair_bitlane_bundle(fw: FlatVoxelWorld, a: FowEntity, b: FowEntity, 
     let hi_y = order.max(box_a.max_y - ay0, box_b.max_y - by0) + 1i32
     let lo_z = order.min(box_a.min_z - az0, box_b.min_z - bz0) - 1i32
     let hi_z = order.max(box_a.max_z - az0, box_b.max_z - bz0) + 1i32
-    let mut off_u: Inline[i32, 8] =[0i32; 8]
-    let mut off_v: Inline[i32, 8] =[0i32; 8]
+    let mut off_u: Inline[i32, 8] = [0i32; 8]
+    let mut off_v: Inline[i32, 8] = [0i32; 8]
     if dom == 0u8 {
         for i in 0u64 .. 8u64 {
             off_u[i] = lerp_i32(lo_y, hi_y, i, 7u64)
@@ -883,12 +883,12 @@ pub fn test_pair_16_rays_boxes(fw: FlatVoxelWorld, box_a: VoxelBox, box_b: Voxel
     // 4 XZ corners of A x 4 XZ corners of B = 16 independent rays.
     let ay_top = bsa.max_y
     let by_top = bsb.max_y
-    let sx: Inline[i32, 4] =[bsa.min_x, bsa.max_x, bsa.min_x, bsa.max_x]
-    let sy: Inline[i32, 4] =[ay_top, ay_top, ay_top, ay_top]
-    let sz: Inline[i32, 4] =[bsa.min_z, bsa.min_z, bsa.max_z, bsa.max_z]
-    let tx: Inline[i32, 4] =[bsb.min_x, bsb.max_x, bsb.min_x, bsb.max_x]
-    let ty: Inline[i32, 4] =[by_top, by_top, by_top, by_top]
-    let tz: Inline[i32, 4] =[bsb.min_z, bsb.min_z, bsb.max_z, bsb.max_z]
+    let sx: Inline[i32, 4] = [bsa.min_x, bsa.max_x, bsa.min_x, bsa.max_x]
+    let sy: Inline[i32, 4] = [ay_top, ay_top, ay_top, ay_top]
+    let sz: Inline[i32, 4] = [bsa.min_z, bsa.min_z, bsa.max_z, bsa.max_z]
+    let tx: Inline[i32, 4] = [bsb.min_x, bsb.max_x, bsb.min_x, bsb.max_x]
+    let ty: Inline[i32, 4] = [by_top, by_top, by_top, by_top]
+    let tz: Inline[i32, 4] = [bsb.min_z, bsb.min_z, bsb.max_z, bsb.max_z]
     for i in 0u64 .. 4u64 {
         for j in 0u64 .. 4u64 {
             if ray_segment_clear_a1(fw, sx[i], sy[i], sz[i], tx[j], ty[j], tz[j]) {
@@ -979,8 +979,8 @@ fn l0_segment_clear(fw: FlatVoxelWorld, x0: i32, y0: i32, z0: i32, x1: i32, y1: 
         px += dx_fp
         py += dy_fp
         pz += dz_fp
-        if flat_is_solid(fw, int.truncate(px >> 16i64), int.truncate(py >> 16i64), int.truncate(
-            pz >> 16i64)) {
+        if flat_is_solid(fw, int.truncate(px >> 16i64), int.truncate(py >> 16i64),
+            int.truncate(pz >> 16i64)) {
             return false
         }
     }

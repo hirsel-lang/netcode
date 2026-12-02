@@ -545,10 +545,10 @@ pub fn write_input_bundle(mut w: bitpack.Writer, max_entities: u64, b: types.Inp
     let c0 = b.cmds[0]
     write_sym(mut w, int.widen(c0.yaw_q16), m_u16(types.MODEL_YAW_U16))?
     write_sym_i32(mut w, int.widen(c0.pitch_q16), 16u32, m_u16(types.MODEL_PITCH_I16))?
-    write_sym_i32(mut w, int.widen(types.clamp_move_axis(c0.move_x)), 8u32, m_u8(
-        types.MODEL_MOVE_AXIS))?
-    write_sym_i32(mut w, int.widen(types.clamp_move_axis(c0.move_y)), 8u32, m_u8(
-        types.MODEL_MOVE_AXIS))?
+    write_sym_i32(mut w, int.widen(types.clamp_move_axis(c0.move_x)), 8u32,
+        m_u8(types.MODEL_MOVE_AXIS))?
+    write_sym_i32(mut w, int.widen(types.clamp_move_axis(c0.move_y)), 8u32,
+        m_u8(types.MODEL_MOVE_AXIS))?
     write_sym(mut w, int.widen(c0.buttons), m_u16(types.MODEL_BUTTONS_U16))?
     write_sym(mut w, int.widen(c0.weapon_slot), m_u8(types.MODEL_WEAPON_SLOT))?
     let has_sub0 = c0.subtick_fire != 0u8
@@ -616,10 +616,10 @@ pub fn write_input_bundle(mut w: bitpack.Writer, max_entities: u64, b: types.Inp
                 write_sym_i32(mut w, int.widen(cur.pitch_q16), 16u32, m_u16(types.MODEL_PITCH_I16))?
             }
             if (m & 16u64) != 0u64 {
-                write_sym_i32(mut w, int.widen(types.clamp_move_axis(cur.move_x)), 8u32, m_u8(
-                    types.MODEL_MOVE_AXIS))?
-                write_sym_i32(mut w, int.widen(types.clamp_move_axis(cur.move_y)), 8u32, m_u8(
-                    types.MODEL_MOVE_AXIS))?
+                write_sym_i32(mut w, int.widen(types.clamp_move_axis(cur.move_x)), 8u32,
+                    m_u8(types.MODEL_MOVE_AXIS))?
+                write_sym_i32(mut w, int.widen(types.clamp_move_axis(cur.move_y)), 8u32,
+                    m_u8(types.MODEL_MOVE_AXIS))?
             }
             if (m & 32u64) != 0u64 {
                 write_sym(mut w, int.widen(cur.buttons), m_u16(types.MODEL_BUTTONS_U16))?
@@ -654,10 +654,10 @@ pub fn read_input_bundle(mut r: bitpack.Reader, max_entities: u64) -> Result[typ
     let mut c0 = types.empty_input_cmd(b.end_tick)
     c0.yaw_q16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_U16))?)
     c0.pitch_q16 = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_PITCH_I16))?)
-    c0.move_x = types.clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(
-        types.MODEL_MOVE_AXIS))?))
-    c0.move_y = types.clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(
-        types.MODEL_MOVE_AXIS))?))
+    c0.move_x = types.clamp_move_axis(
+        int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
+    c0.move_y = types.clamp_move_axis(
+        int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
     c0.buttons = int.truncate(read_sym(mut r, m_u16(types.MODEL_BUTTONS_U16))?)
     c0.weapon_slot = int.truncate(read_sym(mut r, m_u8(types.MODEL_WEAPON_SLOT))?)
     if read_sym(mut r, m_u1(types.MODEL_BOOL_FLAG))? != 0u64 {
@@ -684,14 +684,14 @@ pub fn read_input_bundle(mut r: bitpack.Reader, max_entities: u64) -> Result[typ
                 let pp: i32 = int.widen(prev.pitch_q16)
                 cur.pitch_q16 = int.truncate(pp + d)
             } else if (m & 8u64) != 0u64 {
-                cur.pitch_q16 = int.truncate(read_sym_i32(mut r, 16u32, m_u16(
-                    types.MODEL_PITCH_I16))?)
+                cur.pitch_q16 = int.truncate(
+                    read_sym_i32(mut r, 16u32, m_u16(types.MODEL_PITCH_I16))?)
             }
             if (m & 16u64) != 0u64 {
-                cur.move_x = types.clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(
-                    types.MODEL_MOVE_AXIS))?))
-                cur.move_y = types.clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(
-                    types.MODEL_MOVE_AXIS))?))
+                cur.move_x = types.clamp_move_axis(
+                    int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
+                cur.move_y = types.clamp_move_axis(
+                    int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
             }
             if (m & 32u64) != 0u64 {
                 cur.buttons = int.truncate(read_sym(mut r, m_u16(types.MODEL_BUTTONS_U16))?)
@@ -912,8 +912,8 @@ pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBasel
             st.vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
         }
         st.yaw_pitch = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_PITCH_PACKED))?)
-        st.anim_stance_health = int.truncate(read_sym(mut r, m_u16(
-            types.MODEL_ANIM_STANCE_HEALTH))?)
+        st.anim_stance_health = int.truncate(
+            read_sym(mut r, m_u16(types.MODEL_ANIM_STANCE_HEALTH))?)
         if (flags & 2u64) != 0u64 {
             st.vehicle_seat = int.truncate(read_sym(mut r, m_u16(types.MODEL_VEHICLE_SEAT))?)
         }
@@ -951,8 +951,8 @@ pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBasel
         st.yaw_pitch = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_PITCH_PACKED))?)
     }
     if (mask & 16u64) != 0u64 {
-        st.anim_stance_health = int.truncate(read_sym(mut r, m_u16(
-            types.MODEL_ANIM_STANCE_HEALTH))?)
+        st.anim_stance_health = int.truncate(
+            read_sym(mut r, m_u16(types.MODEL_ANIM_STANCE_HEALTH))?)
     }
     if (mask & 32u64) != 0u64 {
         st.vehicle_seat = int.truncate(read_sym(mut r, m_u16(types.MODEL_VEHICLE_SEAT))?)

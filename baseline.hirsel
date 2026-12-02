@@ -245,8 +245,8 @@ pub fn process_ack_window(mut b: ServerBaselines, world: WorldSnapshotRing, view
         let shift: u32 = int.truncate(bit)
         let mask: u32 = 1u32 << shift
         if (ack_bits & mask) != 0u32 {
-            total += on_packet_acked(mut b, world, viewer, current_server_tick, int.wrapping_sub(
-                ack, shift))
+            total += on_packet_acked(mut b, world, viewer, current_server_tick,
+                int.wrapping_sub(ack, shift))
         }
     }
     total
@@ -323,7 +323,7 @@ pub fn clear_nack(mut c: ClientBaselines, entity_id: u16) noalloc {
 
 /// Collect up to 16 pending NACK entity IDs to attach to the next outgoing input bundle.
 pub fn collect_nacks(c: ClientBaselines) -> (u8, Inline[u16, 16]) noalloc {
-    let mut ids: Inline[u16, 16] =[0u16; 16]
+    let mut ids: Inline[u16, 16] = [0u16; 16]
     let mut count: u64 = 0
     for e in 0u64 .. c.max_entities {
         if c.nack_pending[e] != 0u8 {

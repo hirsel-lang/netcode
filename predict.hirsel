@@ -133,8 +133,8 @@ fn i32_mm_from_f32(v: f32) -> i32 noalloc {
 }
 
 fn i16_cms_from_f32(v: f32) -> i16 {
-    let r: Result[i16, FloatError] = float.to_int(float.clamp(float.round(float.widen(v) * 100.0),
-        -32767.0, 32767.0))
+    let r: Result[i16, FloatError] = float.to_int(
+        float.clamp(float.round(float.widen(v) * 100.0), -32767.0, 32767.0))
     match r {
         Ok(x) => x,
         Error(_) => 0i16
@@ -578,8 +578,8 @@ pub fn sample_remote_entity(buf: RemoteInterpBuffer, server_est_tick: f64) -> Op
         Error(_) => 0u32
     }
     let frac_f = render_t - float.floor(render_t)
-    let r_frac: Result[u8, FloatError] = float.to_int(float.clamp(float.round(frac_f * 255.0), 0.0,
-        255.0))
+    let r_frac: Result[u8, FloatError] = float.to_int(
+        float.clamp(float.round(frac_f * 255.0), 0.0, 255.0))
     let frac_u8: u8 = match r_frac {
         Ok(v) => v,
         Error(_) => 0u8
