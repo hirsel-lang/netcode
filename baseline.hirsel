@@ -1,7 +1,8 @@
 // Mechanism 4: Global 64-tick world snapshot ring, per-(viewer, entity) acknowledged
 // baselines, 64-packet sent-manifest ring, burst-loss safe ACK processing, and client-side
 // 4-slot baseline ring with targeted NACK FullState recovery.
-// All capacities derive from caller NetConfig.max_entities and max_entities_per_packet.
+// All capacities derive from caller NetConfig.max_entities, max_entities_per_packet, and the
+// server's viewer slice.
 /// One sent packet manifest header (entity IDs live in flat `ServerBaselines.manifest_ids`).
 pub type SentManifestMeta: key + send + cross {
     seq: u32,
@@ -68,10 +69,12 @@ pub fn get_world_entity(ring: WorldSnapshotRing, tick: u32, entity_id: u16) -> O
     columns.get(ring.states, world_ring_index(ring.max_entities, tick, entity_id))
 }
 
-/// Per-viewer acknowledged baseline state + 64-packet sent manifest ring on the server.
+/// Per-viewer acknowledged baseline state + 64-packet sent manifest ring on the server,
+/// allocated only for the viewers in `viewers`.
 pub type ServerBaselines: send {
     max_entities: u64,
     max_per_pkt: u64,
+    viewers: types.ViewerSlice,
     acked_states: Columns[types.NetEntityState],
     acked_ticks: List[u32],
     has_acked: List[u8],
@@ -80,10 +83,13 @@ pub type ServerBaselines: send {
     manifest_ids: List[u16]
 }
 
-pub fn new_server_baselines(cfg: types.NetConfig) -> ServerBaselines {
+/// Allocate baselines for the viewers in `viewers` (`0..cfg.max_entities` for every viewer).
+pub fn new_server_baselines(cfg: types.NetConfig, viewers: types.ViewerSlice) -> Result[
+    ServerBaselines, types.WireError] {
+    types.check_slice(cfg, viewers)?
     let n = cfg.max_entities
     let per_pkt = types.max_entities_per_packet(cfg)
-    let pairs = n * n
+    let pairs = types.slice_len(viewers) * n
     let mut acked_states: Columns[types.NetEntityState] = columns.with_capacity(pairs)
     columns.fill(mut acked_states, pairs, types.empty_entity_state())
     let mut acked_ticks: List[u32] = list.with_capacity(pairs)
@@ -92,49 +98,58 @@ pub fn new_server_baselines(cfg: types.NetConfig) -> ServerBaselines {
     list.fill(mut has_acked, pairs, 0u8)
     let mut force_full: List[u8] = list.with_capacity(pairs)
     list.fill(mut force_full, pairs, 0u8)
-    let man_total = n * types.RING_SIZE
+    let man_total = types.slice_len(viewers) * types.RING_SIZE
     let mut manifests: List[SentManifestMeta] = list.with_capacity(man_total)
     list.fill(mut manifests, man_total, empty_sent_manifest_meta())
     let ids_total = man_total * per_pkt
     let mut manifest_ids: List[u16] = list.with_capacity(ids_total)
     list.fill(mut manifest_ids, ids_total, 0u16)
-    ServerBaselines(max_entities: n, max_per_pkt: per_pkt, acked_states: take acked_states,
-        acked_ticks: take acked_ticks, has_acked: take has_acked, force_full: take force_full,
-        manifests: take manifests, manifest_ids: take manifest_ids)
+    Ok(ServerBaselines(max_entities: n, max_per_pkt: per_pkt, viewers,
+        acked_states: take acked_states, acked_ticks: take acked_ticks, has_acked: take has_acked,
+        force_full: take force_full, manifests: take manifests, manifest_ids: take manifest_ids))
 }
 
-pub fn pair_index(max_entities: u64, viewer: u16, entity: u16) -> u64 noalloc {
-    let v64: u64 = int.widen(viewer)
+/// Flat index of `(local viewer, entity)` in per-pair state, where `local` is slice-local.
+pub fn pair_index(max_entities: u64, local: u64, entity: u16) -> u64 noalloc {
     let e64: u64 = int.widen(entity)
-    v64 * max_entities + e64
+    local * max_entities + e64
 }
 
-pub fn manifest_index(viewer: u16, seq: u32) -> u64 noalloc {
-    let v64: u64 = int.widen(viewer)
+/// Manifest slot for `viewer`'s packet `seq`, or `None` when `viewer` lies outside the slice.
+pub fn manifest_index(b: ServerBaselines, viewer: u16, seq: u32) -> Option[u64] noalloc {
+    let local = types.slice_local(b.viewers, viewer)?
     let s64: u64 = int.widen(seq)
-    v64 * types.RING_SIZE + (s64 & types.RING_MASK)
+    Some(local * types.RING_SIZE + (s64 & types.RING_MASK))
 }
 
 pub fn reset_viewer_baselines(mut b: ServerBaselines, viewer: u16) noalloc {
-    let v64: u64 = int.widen(viewer)
-    if v64 >= b.max_entities {
-        return
+    let local = match types.slice_local(b.viewers, viewer) {
+        Some(l) => l,
+        None => return
     }
-    let base = v64 * b.max_entities
+    let base = local * b.max_entities
     for e in 0u64 .. b.max_entities {
         let idx = base + e
         b.acked_ticks[idx] = 0u32
         b.has_acked[idx] = 0u8
         b.force_full[idx] = 0u8
     }
-    let mbase = v64 * types.RING_SIZE
+    let mbase = local * types.RING_SIZE
     for s in 0u64 .. types.RING_SIZE {
         b.manifests[mbase + s] = empty_sent_manifest_meta()
     }
 }
 
 pub fn clear_viewer_entity_baseline(mut b: ServerBaselines, viewer: u16, entity: u16) noalloc {
-    let idx = pair_index(b.max_entities, viewer, entity)
+    let local = match types.slice_local(b.viewers, viewer) {
+        Some(l) => l,
+        None => return
+    }
+    let e64: u64 = int.widen(entity)
+    if e64 >= b.max_entities {
+        return
+    }
+    let idx = pair_index(b.max_entities, local, entity)
     b.acked_ticks[idx] = 0u32
     b.has_acked[idx] = 0u8
     b.force_full[idx] = 0u8
@@ -143,11 +158,11 @@ pub fn clear_viewer_entity_baseline(mut b: ServerBaselines, viewer: u16, entity:
 /// Apply targeted NACK entity IDs requesting FullState resyncs for specific entities.
 pub fn apply_nack_ids(mut b: ServerBaselines, viewer: u16, nack_count: u8, nack_ids: Inline[u16,
     16]) noalloc {
-    let v64: u64 = int.widen(viewer)
-    if v64 >= b.max_entities {
-        return
+    let local = match types.slice_local(b.viewers, viewer) {
+        Some(l) => l,
+        None => return
     }
-    let base = v64 * b.max_entities
+    let base = local * b.max_entities
     let n: u64 = int.widen(nack_count)
     let capped: u64 = if n > types.MAX_NACKS_PER_PACKET {
         types.MAX_NACKS_PER_PACKET
@@ -163,12 +178,17 @@ pub fn apply_nack_ids(mut b: ServerBaselines, viewer: u16, nack_count: u8, nack_
 }
 
 pub fn begin_sent_manifest(mut b: ServerBaselines, viewer: u16, seq: u32, sent_tick: u32) noalloc {
-    let mi = manifest_index(viewer, seq)
-    b.manifests[mi] = SentManifestMeta(seq, sent_tick, acked: false, valid: true, entity_count: 0)
+    if let Some(mi) = manifest_index(b, viewer, seq) {
+        b.manifests[mi] = SentManifestMeta(seq, sent_tick, acked: false, valid: true,
+            entity_count: 0)
+    }
 }
 
 pub fn record_sent_entity(mut b: ServerBaselines, viewer: u16, seq: u32, entity: u16) noalloc {
-    let mi = manifest_index(viewer, seq)
+    let mi = match manifest_index(b, viewer, seq) {
+        Some(m) => m,
+        None => return
+    }
     let c: u64 = int.widen(b.manifests[mi].entity_count)
     if c < b.max_per_pkt {
         b.manifest_ids[mi * b.max_per_pkt + c] = entity
@@ -184,7 +204,12 @@ pub fn manifest_entity_id(b: ServerBaselines, mi: u64, i: u64) -> u16 noalloc {
 /// Process an ACK for packet `seq` received from `viewer` (safe under burst-loss eviction).
 pub fn on_packet_acked(mut b: ServerBaselines, world: WorldSnapshotRing, viewer: u16,
     current_server_tick: u32, seq: u32) -> u64 {
-    let mi = manifest_index(viewer, seq)
+    let local = match types.slice_local(b.viewers, viewer) {
+        Some(l) => l,
+        None => return 0u64
+    }
+    let s64: u64 = int.widen(seq)
+    let mi = local * types.RING_SIZE + (s64 & types.RING_MASK)
     if !b.manifests[mi].valid || b.manifests[mi].seq != seq || b.manifests[mi].acked {
         return 0u64
     }
@@ -198,7 +223,7 @@ pub fn on_packet_acked(mut b: ServerBaselines, world: WorldSnapshotRing, viewer:
     let mut updated: u64 = 0
     for i in 0u64 .. count {
         let e = b.manifest_ids[id_base + i]
-        let pi = pair_index(b.max_entities, viewer, e)
+        let pi = pair_index(b.max_entities, local, e)
         if b.has_acked[pi] == 0u8 || sent_tick > b.acked_ticks[pi] {
             if let Some(st) = get_world_entity(world, sent_tick, e) {
                 let _ = columns.set(mut b.acked_states, pi, st)
@@ -226,10 +251,19 @@ pub fn process_ack_window(mut b: ServerBaselines, world: WorldSnapshotRing, view
     total
 }
 
-/// Select baseline for `(viewer, entity)`. Returns `(is_full, base_tick_tag, baseline_state)`.
+/// Select baseline for `(viewer, entity)`. Returns `(is_full, base_tick_tag, baseline_state)`;
+/// a viewer outside the slice or an out-of-range entity always gets a full state.
 pub fn select_baseline(b: ServerBaselines, viewer: u16, entity: u16) -> (bool, u8,
     types.NetEntityState) {
-    let pi = pair_index(b.max_entities, viewer, entity)
+    let e64: u64 = int.widen(entity)
+    let local = match types.slice_local(b.viewers, viewer) {
+        Some(l) => l,
+        None => return (true, 0u8, types.empty_entity_state())
+    }
+    if e64 >= b.max_entities {
+        return (true, 0u8, types.empty_entity_state())
+    }
+    let pi = pair_index(b.max_entities, local, entity)
     if b.has_acked[pi] == 0u8 || b.force_full[pi] != 0u8 {
         (true, 0u8, types.empty_entity_state())
     } else {

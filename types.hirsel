@@ -1,7 +1,7 @@
 // Shared caller configuration, wire protocol framing structures, and per-field
 // bitpack model IDs for hirsel.ai/netcode.
 // All scale, rate, MTU, downlink, duel-set, rewind, and FoW parameters live in NetConfig.
-// Structural protocol constants (wire format & ring mechanics, not game policy).
+// Structural protocol constants (wire format & ring mechanics, not caller policy).
 pub const RING_SIZE: u64 = 64
 
 pub const RING_MASK: u64 = 63
@@ -185,7 +185,45 @@ pub type NetConfig: key + send + cross {
     duel_set_max: u64,
     max_rewind_ms: u64,
     fow_hz: u32,
-    fow_persist_ms: u64
+    fow_persist_ms: u64,
+    /// Hard send-age bound in ticks: an in-scope entity unsent for this many ticks goes into
+    /// the next snapshot ahead of every boosted and duel-set entity.
+    max_age_ticks: u32,
+    /// Server-side Ch 1 fragment queue capacity per viewer.
+    ch1_queue_capacity: u64,
+    /// Client-side ring capacity for decoded Ch 0 control events awaiting the caller.
+    control_ring_capacity: u64
+}
+
+/// Half-open range `start..end` of viewer ids whose per-viewer state one server instance
+/// owns. A single server for every viewer uses `0..max_entities`.
+pub type ViewerSlice: key + send + cross {
+    start: u64,
+    end: u64
+}
+
+/// Number of viewers in `s`.
+pub fn slice_len(s: ViewerSlice) -> u64 noalloc {
+    s.end - s.start
+}
+
+/// Slice-local index of `viewer`, or `None` when `viewer` lies outside `s`.
+pub fn slice_local(s: ViewerSlice, viewer: u16) -> Option[u64] noalloc {
+    let v: u64 = int.widen(viewer)
+    if v >= s.start && v < s.end {
+        Some(v - s.start)
+    } else {
+        None
+    }
+}
+
+/// Refuse a slice that is reversed or reaches past `cfg.max_entities`.
+pub fn check_slice(cfg: NetConfig, s: ViewerSlice) -> Result[(), WireError] noalloc {
+    if s.start > s.end || s.end > cfg.max_entities {
+        Error(InvalidValue)
+    } else {
+        Ok(())
+    }
 }
 
 /// Validate a caller NetConfig and compute max entities packable per single datagram.

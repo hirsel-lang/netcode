@@ -4,8 +4,8 @@ version = 2
 [[package]]
 id = "hirsel.ai/bitpack@1"
 version = "1.0.0"
-root = "sha256:c15a3ee5d495387bdc37d07334f2b7b774398262a12eaf069b9cd87e9131e52b"
-source = "git:https://github.com/hirsel-lang/bitpack.git#ac3460203515c5b200cd227d213c0d74e43de0ff"
+root = "sha256:fdea5eea4d87648dce1f079bb72671aa80df9c6e4364e23a3a86a79802f4e0a9"
+source = "git:https://github.com/hirsel-lang/bitpack.git#214dc08711824d4455bae0e6035a83872f83219c"
 edges = ["std@1"]
 
 [[package]]
@@ -20,6 +20,12 @@ id = "hirsel.ai/netcode@1"
 version = "1.0.0"
 source = "member:."
 edges = ["hirsel.ai/bitpack@1", "hirsel.ai/voxel@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/netcode_io@1"
+version = "1.0.0"
+source = "member:io"
+edges = ["hirsel.ai/netcode@1", "std@1"]
 
 [[package]]
 id = "hirsel.ai/voxel@1"

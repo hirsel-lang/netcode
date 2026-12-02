@@ -29,6 +29,7 @@ pub const DELAY_SLEW_STEP_Q8: u16 = 64
 /// Per-(viewer, entity) scheduler slot stored in Columns.
 pub type ViewerEntitySlot: send + cross {
     accum_prio: u32,
+    // Last send tick, or the scope-entry tick while `last_sent_valid` is 0.
     last_sent_tick: u32,
     last_sent_valid: u8,
     flags: u8,
@@ -115,11 +116,14 @@ pub type RankedEntity: key + send + cross {
     is_duel: bool
 }
 
-/// Server-wide priority accumulator, duel sets, and token buckets sized from caller NetConfig.
+/// Priority accumulators, duel sets, and token buckets for the viewers in `viewers`, sized from
+/// caller NetConfig.
 pub type PriorityScheduler: send {
     max_entities: u64,
     duel_set_max: u64,
     max_per_pkt: u64,
+    max_age_ticks: u32,
+    viewers: types.ViewerSlice,
     slots: Columns[ViewerEntitySlot],
     buckets: List[TokenBucket],
     duel_sets: List[u16],
@@ -127,29 +131,36 @@ pub type PriorityScheduler: send {
     scratch_duel: List[RankedEntity],
     scratch_accum: List[RankedEntity],
     scratch_selected: List[RankedEntity],
+    scratch_aged: List[RankedEntity],
     scratch_duel_marks: List[u8]
 }
 
-pub fn new_priority_scheduler(cfg: types.NetConfig) -> PriorityScheduler {
+/// Allocate scheduler state for the viewers in `viewers` (`0..cfg.max_entities` for every
+/// viewer). Per-viewer state scales with the slice length, per-call scratch with
+/// `cfg.max_entities`.
+pub fn new_priority_scheduler(cfg: types.NetConfig, viewers: types.ViewerSlice) -> Result[
+    PriorityScheduler, types.WireError] {
+    types.check_slice(cfg, viewers)?
     let n = cfg.max_entities
+    let nv = types.slice_len(viewers)
     let dmax = cfg.duel_set_max
     let per_pkt = types.max_entities_per_packet(cfg)
-    let pairs = n * n
+    let pairs = nv * n
     let mut slots: Columns[ViewerEntitySlot] = columns.with_capacity(pairs)
     columns.fill(mut slots, pairs, empty_viewer_entity_slot())
-    let mut buckets: List[TokenBucket] = list.with_capacity(n)
-    for _ in 0u64 .. n {
+    let mut buckets: List[TokenBucket] = list.with_capacity(nv)
+    for _ in 0u64 .. nv {
         list.push(mut buckets, new_token_bucket(cfg.downlink_bps, cfg.burst_cap_bytes))
     }
-    let duel_total = n * (if dmax == 0u64 {
+    let duel_total = nv * (if dmax == 0u64 {
         1u64
     } else {
         dmax
     })
     let mut duel_sets: List[u16] = list.with_capacity(duel_total)
     list.fill(mut duel_sets, duel_total, 0u16)
-    let mut duel_counts: List[u16] = list.with_capacity(n)
-    list.fill(mut duel_counts, n, 0u16)
+    let mut duel_counts: List[u16] = list.with_capacity(nv)
+    list.fill(mut duel_counts, nv, 0u16)
     let zero_rank = RankedEntity(score: 0, entity_id: 0, is_duel: false)
     let dcap = if dmax == 0u64 {
         1u64
@@ -162,12 +173,15 @@ pub fn new_priority_scheduler(cfg: types.NetConfig) -> PriorityScheduler {
     list.fill(mut scratch_accum, n, zero_rank)
     let mut scratch_selected: List[RankedEntity] = list.with_capacity(per_pkt)
     list.fill(mut scratch_selected, per_pkt, zero_rank)
+    let mut scratch_aged: List[RankedEntity] = list.with_capacity(n)
+    list.fill(mut scratch_aged, n, zero_rank)
     let mut scratch_duel_marks: List[u8] = list.with_capacity(n)
     list.fill(mut scratch_duel_marks, n, 0u8)
-    PriorityScheduler(max_entities: n, duel_set_max: dmax, max_per_pkt: per_pkt, slots: take slots,
-        buckets: take buckets, duel_sets: take duel_sets, duel_counts: take duel_counts,
-        scratch_duel: take scratch_duel, scratch_accum: take scratch_accum,
-        scratch_selected: take scratch_selected, scratch_duel_marks: take scratch_duel_marks)
+    Ok(PriorityScheduler(max_entities: n, duel_set_max: dmax, max_per_pkt: per_pkt,
+        max_age_ticks: cfg.max_age_ticks, viewers, slots: take slots, buckets: take buckets,
+        duel_sets: take duel_sets, duel_counts: take duel_counts, scratch_duel: take scratch_duel,
+        scratch_accum: take scratch_accum, scratch_selected: take scratch_selected,
+        scratch_aged: take scratch_aged, scratch_duel_marks: take scratch_duel_marks))
 }
 
 fn to_u32_or(x: f64, fallback: u32) -> u32 noalloc {
@@ -332,12 +346,18 @@ pub fn vis_matrix_get(matrix: List[u64], max_entities: u64, viewer: u16, target:
 }
 
 /// Advance priority accumulators, recompute the duel set, and select ordered candidates
-/// for `viewer` on `server_tick`. Zero heap allocation under `bound bytes 0`.
+/// for `viewer` on `server_tick`: first every in-scope entity whose send age reached
+/// `max_age_ticks` (oldest first), then the duel set, then the top accumulators.
+/// Returns `(0, 0)` for a viewer outside the slice. Zero heap allocation under `bound bytes 0`.
 pub fn schedule_viewer_tick(mut sched: PriorityScheduler, viewer: u16, server_tick: u32,
     kinematics: List[EntityKinematics], vis_matrix: List[u64], use_fow: bool, entity_count: u64) ->
     (u64, u64) {
     let v_idx: u64 = int.widen(viewer)
-    if v_idx >= sched.max_entities || v_idx >= list.len(kinematics) {
+    let local = match types.slice_local(sched.viewers, viewer) {
+        Some(l) => l,
+        None => return (0u64, 0u64)
+    }
+    if v_idx >= list.len(kinematics) {
         return (0u64, 0u64)
     }
     let v_kin = kinematics[v_idx]
@@ -397,22 +417,24 @@ pub fn schedule_viewer_tick(mut sched: PriorityScheduler, viewer: u16, server_ti
     } else {
         dmax
     }
-    let d_base = v_idx * stride
+    let d_base = local * stride
     for i in 0u64 .. duel_len {
         let eid = sched.scratch_duel[i].entity_id
         sched.duel_sets[d_base + i] = eid
         let e64: u64 = int.widen(eid)
         sched.scratch_duel_marks[e64] = 1u8
     }
-    sched.duel_counts[v_idx] = int.truncate(duel_len)
-    // Step 2: Advance accumulators & slew per-entity interpolation delays.
+    sched.duel_counts[local] = int.truncate(duel_len)
+    // Step 2: Advance accumulators & slew per-entity interpolation delays; entities at the age
+    // bound go to the aged tier instead of the duel or accumulator tiers.
     let mut accum_len: u64 = 0
+    let mut aged_len: u64 = 0
     for e in 0u64 .. n {
         if e == v_idx {
             continue
         }
         let e16: u16 = int.truncate(e)
-        let pi = baseline.pair_index(sched.max_entities, viewer, e16)
+        let pi = baseline.pair_index(sched.max_entities, local, e16)
         let mut slot = match columns.get(sched.slots, pi) {
             Some(s) => s,
             None => empty_viewer_entity_slot()
@@ -453,30 +475,70 @@ pub fn schedule_viewer_tick(mut sched: PriorityScheduler, viewer: u16, server_ti
             slot.target_delay_q8 = int.truncate(order.clamp(cad64 * 2u64, dmin64, dmax64))
         }
         slot.interp_delay_q8 = slew_delay_q8(slot.interp_delay_q8, slot.target_delay_q8)
+        // A never-sent entity ages from the tick it entered scope (stored in `last_sent_tick`
+        // until its first send), starting at 16 so a new entity ranks as overdue.
+        if entering && slot.last_sent_valid == 0u8 {
+            slot.last_sent_tick = server_tick
+        }
+        let since: u32 = if server_tick >= slot.last_sent_tick {
+            server_tick - slot.last_sent_tick
+        } else {
+            0u32
+        }
+        let age: u32 = if slot.last_sent_valid != 0u8 {
+            since
+        } else {
+            order.max(since, 16u32)
+        }
+        let aged = age >= sched.max_age_ticks
+        if aged {
+            sched.scratch_aged[aged_len] = RankedEntity(score: age, entity_id: e16,
+                is_duel: in_duel)
+            aged_len += 1u64
+            if in_duel {
+                sched.scratch_duel_marks[e] = 2u8
+            }
+        }
         if in_duel {
             slot.accum_prio = MAX_DELTA_PRIO
             let _ = columns.set(mut sched.slots, pi, slot)
             continue
-        }
-        let age: u32 = if slot.last_sent_valid != 0u8 && server_tick >= slot.last_sent_tick {
-            server_tick - slot.last_sent_tick
-        } else {
-            16u32
         }
         let (dist, cos_theta, speed) = viewer_to_entity_geom(v_kin, e_kin)
         let dp = compute_delta_priority(dist, cos_theta, speed, age, same_squad, same_veh,
             e_kin.fired_or_damaged, e_kin.vehicle_changed, entering)
         slot.accum_prio = int.saturating_add(slot.accum_prio, dp)
         let _ = columns.set(mut sched.slots, pi, slot)
-        sched.scratch_accum[accum_len] = RankedEntity(score: slot.accum_prio, entity_id: e16,
-            is_duel: false)
-        accum_len += 1u64
+        if !aged {
+            sched.scratch_accum[accum_len] = RankedEntity(score: slot.accum_prio, entity_id: e16,
+                is_duel: false)
+            accum_len += 1u64
+        }
     }
-    // Step 3: Populate scratch_selected: duel set first, then top-K accumulator entities.
+    // Step 3: Populate scratch_selected: aged tier (oldest first), then the duel set, then the
+    // top accumulator entities.
     let mut sel_len: u64 = 0
+    let take_aged = order.min(sched.max_per_pkt, aged_len)
+    for i in 0u64 .. take_aged {
+        let mut best_j = i
+        for j in (i + 1u64) .. aged_len {
+            if rank_better(sched.scratch_aged[j], sched.scratch_aged[best_j]) {
+                best_j = j
+            }
+        }
+        if best_j != i {
+            let tmp = sched.scratch_aged[i]
+            sched.scratch_aged[i] = sched.scratch_aged[best_j]
+            sched.scratch_aged[best_j] = tmp
+        }
+        sched.scratch_selected[sel_len] = sched.scratch_aged[i]
+        sel_len += 1u64
+    }
     for i in 0u64 .. duel_len {
-        if sel_len < sched.max_per_pkt {
-            sched.scratch_selected[sel_len] = sched.scratch_duel[i]
+        let d = sched.scratch_duel[i]
+        let d64: u64 = int.widen(d.entity_id)
+        if sel_len < sched.max_per_pkt && sched.scratch_duel_marks[d64] == 1u8 {
+            sched.scratch_selected[sel_len] = d
             sel_len += 1u64
         }
     }
@@ -500,8 +562,21 @@ pub fn schedule_viewer_tick(mut sched: PriorityScheduler, viewer: u16, server_ti
     (sel_len, duel_len)
 }
 
+/// Slice-local pair index for `(viewer, entity)`, or `None` when either is out of range.
+fn sched_pair(sched: PriorityScheduler, viewer: u16, entity: u16) -> Option[u64] noalloc {
+    let local = types.slice_local(sched.viewers, viewer)?
+    let e64: u64 = int.widen(entity)
+    if e64 >= sched.max_entities {
+        return None
+    }
+    Some(baseline.pair_index(sched.max_entities, local, entity))
+}
+
 pub fn mark_entity_sent(mut sched: PriorityScheduler, viewer: u16, entity: u16, server_tick: u32) {
-    let pi = baseline.pair_index(sched.max_entities, viewer, entity)
+    let pi = match sched_pair(sched, viewer, entity) {
+        Some(p) => p,
+        None => return
+    }
     let mut slot = match columns.get(sched.slots, pi) {
         Some(s) => s,
         None => empty_viewer_entity_slot()
@@ -522,7 +597,10 @@ pub fn mark_entity_sent(mut sched: PriorityScheduler, viewer: u16, entity: u16, 
 /// Query the exact P3 schedule-derived interpolation delay (in ticks, f64) that `viewer` uses
 /// for `target`, so lag compensation rewinds each target by the exact delay.
 pub fn viewer_target_interp_delay_ticks(sched: PriorityScheduler, viewer: u16, target: u16) -> f64 {
-    let pi = baseline.pair_index(sched.max_entities, viewer, target)
+    let pi = match sched_pair(sched, viewer, target) {
+        Some(p) => p,
+        None => return 2.0
+    }
     match columns.get(sched.slots, pi) {
         Some(slot) => {
             let q8: f64 = float.from_int(slot.interp_delay_q8)
@@ -533,20 +611,32 @@ pub fn viewer_target_interp_delay_ticks(sched: PriorityScheduler, viewer: u16, t
 }
 
 pub fn is_in_duel_set(sched: PriorityScheduler, viewer: u16, target: u16) -> bool {
-    let pi = baseline.pair_index(sched.max_entities, viewer, target)
+    let pi = match sched_pair(sched, viewer, target) {
+        Some(p) => p,
+        None => return false
+    }
     match columns.get(sched.slots, pi) {
         Some(slot) => (slot.flags & types.SLOT_IN_DUEL) != 0u8,
         None => false
     }
 }
 
-/// Read the `i`-th entity ID in `viewer`'s current duel set.
+/// Number of entities in `viewer`'s current duel set (0 outside the slice).
+pub fn duel_set_len(sched: PriorityScheduler, viewer: u16) -> u64 noalloc {
+    match types.slice_local(sched.viewers, viewer) {
+        Some(l) => int.widen(sched.duel_counts[l]),
+        None => 0u64
+    }
+}
+
+/// Read the `i`-th entity ID in `viewer`'s current duel set; `viewer` must lie in the slice.
 pub fn duel_set_entry(sched: PriorityScheduler, viewer: u16, i: u64) -> u16 noalloc {
     let v_idx: u64 = int.widen(viewer)
+    let local = v_idx - sched.viewers.start
     let stride = if sched.duel_set_max == 0u64 {
         1u64
     } else {
         sched.duel_set_max
     }
-    sched.duel_sets[v_idx * stride + i]
+    sched.duel_sets[local * stride + i]
 }

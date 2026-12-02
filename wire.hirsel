@@ -877,6 +877,16 @@ pub fn write_entity_record(mut w: bitpack.Writer, max_entities: u64, entity_id: 
     Ok(())
 }
 
+/// Fewest bits any non-removal entity record takes: id, mode, base tag, and an empty change
+/// mask (an unchanged delta).
+pub fn min_entity_record_bits(max_entities: u64) -> u64 noalloc {
+    let id_bits: u64 = int.widen(bitpack.model_width(m_entity_id(max_entities)))
+    let mode_bits: u64 = int.widen(bitpack.model_width(m_u2(types.MODEL_DELTA_MODE)))
+    let tag_bits: u64 = int.widen(bitpack.model_width(m_u8(types.MODEL_BASE_TICK_TAG)))
+    let mask_bits: u64 = int.widen(bitpack.model_width(m_u7(types.MODEL_ENTITY_MASK)))
+    id_bits + mode_bits + tag_bits + mask_bits
+}
+
 pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBaselines) -> Result[(
     types.SnapshotEntityRecord, bool), types.WireError] noalloc {
     let eid64 = read_sym(mut r, m_entity_id(baselines.max_entities))?
@@ -1016,6 +1026,25 @@ pub fn write_snapshot_header(mut w: bitpack.Writer, hdr: types.SnapshotHeader) -
     write_sym(mut w, int.widen(hdr.input_starved_bits & 31u8), m_u5(types.MODEL_STARVED_BITS))?
     write_sym(mut w, int.widen(hdr.duel_count), m_u8(types.MODEL_DUEL_RANK))?
     write_sym(mut w, int.widen(hdr.entity_count), m_u8(types.MODEL_CH_COUNT))
+}
+
+/// Overwrite the entity count of a snapshot header already written into `plain`, where the
+/// header ends at bit `header_end_bit` (the count is its last field).
+pub fn patch_snapshot_entity_count(mut plain: Bytes, header_end_bit: u64, count: u8) noalloc {
+    let width: u64 = int.widen(bitpack.model_width(m_u8(types.MODEL_CH_COUNT)))
+    let at = header_end_bit - width
+    let c: u64 = int.widen(count)
+    for i in 0u64 .. width {
+        let bit = at + i
+        let byte = bit >> 3u64
+        let sh: u8 = int.truncate(bit & 7u64)
+        let mask: u8 = 1u8 << sh
+        if ((c >> i) & 1u64) != 0u64 {
+            plain[byte] = plain[byte] | mask
+        } else {
+            plain[byte] = plain[byte] & ~mask
+        }
+    }
 }
 
 pub fn read_snapshot_header(mut r: bitpack.Reader) -> Result[types.SnapshotHeader,

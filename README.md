@@ -1,16 +1,31 @@
 # hirsel.ai/netcode
 
-Pure-Hirsel realtime multiplayer UDP transport, priority-accumulated delta
-replication, duel-set scheduling, lag-compensation policy, and visibility
-gating over `host.udp_*`, `packet.Sealer`/`packet.Opener`, `hirsel.ai/bitpack`,
-and `hirsel.ai/voxel`.
+Realtime multiplayer packet transport, priority-accumulated delta replication,
+duel-set scheduling, lag-compensation policy, and visibility gating over
+`packet.Sealer`/`packet.Opener`, `hirsel.ai/bitpack`, and `hirsel.ai/voxel`.
+
+The repository is a workspace of two packages:
+
+- `hirsel.ai/netcode` (root) performs no effects. It builds and parses packets in
+  caller-owned buffers, so its callers grant it no authority.
+- `hirsel.ai/netcode_io` (`io/`) holds the effectful glue: `udp.udp_send_one`
+  over `host.udp_send`, and the separate-unit Fog of War worker
+  (`fow_unit.spawn_fow_unit` over `task.spawn_unit`, reading
+  `Latest[FowWorldSnapshot]` and publishing `Latest[VisMatrix]`). Its callers
+  grant it `Net` and `Tasks`.
 
 ## Architecture
 
 All scale and budget parameters — entity capacity, tick rate, maximum UDP
 datagram size, per-client downlink rate and burst cap, per-channel budgets,
-duel-set size, maximum lag-compensation rewind window, and Fog of War cadence
-and persistence — are supplied by the caller via `types.NetConfig`.
+duel-set size, maximum lag-compensation rewind window, maximum entity age,
+Ch1 queue and client control-event ring capacities, and Fog of War cadence and
+persistence — are supplied by the caller via `types.NetConfig`.
+
+A server owns a `types.ViewerSlice` `start..end` of the viewers and allocates
+per-viewer state only for that range; `0..max_entities` serves every viewer.
+Several servers with disjoint slices, each fed the same world ring, produce the
+same per-viewer snapshots as one full-range server.
 
 - **Wire & Security (`wire`)**: cleartext 7-byte AAD header + AEAD sealing via
   `packet.Sealer`/`packet.Opener`, stateless SipHash-2-4 anti-spoof challenge
@@ -28,7 +43,9 @@ and persistence — are supplied by the caller via `types.NetConfig`.
 - **Priority Accumulator & Duel Set (`priority`)**: caller-sized per-viewer
   duel set sent every tick ahead of a priority accumulator with piecewise-linear
   distance weighting, aim-cone and velocity multipliers, combat/event boosts,
-  quadratic anti-starvation escalation, schedule-derived per-entity
+  quadratic anti-starvation escalation, a hard age bound (an entity at
+  `max_age_ticks` since its last send, or since it entered scope, is sent ahead
+  of every boosted, duel and full-state candidate), schedule-derived per-entity
   interpolation delay with smooth class slewing, and a token-bucket pacer.
 - **Per-Entity Baselines (`baseline`)**: shared 64-tick world ring,
   per-(viewer, entity) acknowledged baselines, 64-packet sent manifests with
@@ -43,10 +60,19 @@ and persistence — are supplied by the caller via `types.NetConfig`.
   server-measured RTT plausibility clamping, and hybrid ballistic catch-up
   bounds (delegating hitbox pose storage and ray queries to `hirsel.ai/physics`).
 - **Transport (`transport`)**: preallocated zero-allocation hot-loop server and
-  client replication engines over batched `host.udp_send` / `host.udp_recv`.
-- **Fog of War (`fow`)**: separate-unit (`task.spawn_unit`) staggered-schedule
-  symmetric enemy-only visibility engine reading `Latest[FowWorldSnapshot]`
-  (`Shared[FlatVoxelWorld]` over `hirsel.ai/voxel` A1 OR/AND pyramids and A3
+  client replication engines. A snapshot is encoded in one pass: each chosen
+  entity is written straight into the payload and rolled back when it overflows
+  the datagram or token-bucket budget, and the scan stops once the remaining
+  bits cannot hold the smallest entity record. Ch1 fragments wait in a
+  per-viewer FIFO of `ch1_queue_capacity` that refuses a fragment when full.
+  Decoded Ch0 control events go to a client ring of `control_ring_capacity`
+  that the caller drains with `client_next_control_event`; a payload whose
+  events do not fit is refused whole with `CapacityRefused`, to be retried
+  after a drain.
+- **Fog of War (`fow`)**: staggered-schedule symmetric enemy-only visibility
+  engine over a `FlatVoxelWorld` (`hirsel.ai/voxel` A1 OR/AND pyramids and A3
   15-bit face-pair air connectivity), using 16 independent A1+A3 rays per pair
   with air-safe velocity look-ahead and configurable visibility persistence,
-  publishing `Latest[VisMatrix]` to gate replication.
+  producing the `VisMatrix` that gates replication. `step_fow_slice` reuses
+  scratch held on the engine and allocates nothing per call; the worker unit
+  lives in `netcode_io`.

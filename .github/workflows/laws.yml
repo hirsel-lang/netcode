@@ -28,6 +28,8 @@ jobs:
         run: |
           hirsel fmt --check .
           hirsel check . --frozen
+          hirsel check io --frozen
           hirsel audit . --frozen
+          hirsel audit io --frozen
       - name: Run the package laws
-        run: hirsel test . --locked --rerun --test-timeout 300 -j 2
+        run: hirsel test --workspace . --locked --rerun --test-timeout 300 -j 2

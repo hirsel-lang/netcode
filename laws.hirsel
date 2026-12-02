@@ -21,7 +21,24 @@ fn test_config_254() -> types.NetConfig {
     types.NetConfig(max_entities: 254u64, tick_hz: 60u32, max_datagram_bytes: 1200u64,
         downlink_bps: 72000u64, burst_cap_bytes: 2400u64, ch0_budget_bytes: 192u64,
         ch1_budget_bytes: 256u64, duel_set_max: 16u64, max_rewind_ms: 180u64, fow_hz: 30u32,
-        fow_persist_ms: 200u64)
+        fow_persist_ms: 200u64, max_age_ticks: 30u32, ch1_queue_capacity: 8u64,
+        control_ring_capacity: 16u64)
+}
+
+fn all_viewers(cfg: types.NetConfig) -> types.ViewerSlice {
+    types.ViewerSlice(start: 0u64, end: cfg.max_entities)
+}
+
+fn full_server(cfg: types.NetConfig, k0: u64, k1: u64) -> transport.NetServer {
+    result.unwrap(transport.new_net_server(cfg, all_viewers(cfg), k0, k1))
+}
+
+/// Sends `data` as one datagram, the way a caller of hirsel.ai/netcode_io does.
+fn send_one(mut sock: UdpSocket, to: Addr, data: Bytes, mut tx_scratch: List[UdpTx]) -> Result[u64,
+    NetError] waits {
+    list.clear(mut tx_scratch)
+    let _ = list.push_within(mut tx_scratch, UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8))
+    host.udp_send(mut sock, data, tx_scratch, Never)
 }
 
 fn ge_15pct_loss() -> std.sim.udp.Loss {
@@ -306,11 +323,10 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
     let mut cli_sock = result.unwrap(host.udp_open(network, false, opts))
     let mut tx_scratch: List[UdpTx] = list.with_capacity(1)
     let ping_msg = string.as_bytes("init")
-    assert(result.unwrap(transport.udp_send_one(mut cli_sock, srv_addr, cfg.max_datagram_bytes,
-        ping_msg, mut tx_scratch)) == 1u64)
+    assert(result.unwrap(send_one(mut cli_sock, srv_addr, ping_msg, mut tx_scratch)) == 1u64)
     let cli_addr = Addr(ip: net.LOCALHOST_V4, port: result.unwrap(host.udp_local_addr(
         cli_sock)).port)
-    let mut srv = transport.new_net_server(cfg, 1u64, 2u64)
+    let mut srv = full_server(cfg, 1u64, 2u64)
     for c in 0u64 .. cfg.max_entities {
         transport.activate_peer(mut srv, int.truncate(c), int.truncate(c + 1u64), cli_addr)
     }
@@ -342,7 +358,7 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
             frag.frag_idx = 0u8
             frag.frag_count = 1u8
             frag.payload_len = 120u16
-            transport.queue_block_fragment(mut srv, 0u16, frag)
+            assert(is_ok(transport.queue_block_fragment(mut srv, 0u16, frag)))
         }
         let own = types.empty_own_player_state()
         let (pkt_seq, plain_len, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv,
@@ -355,8 +371,8 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
             if wlen > max_datagram {
                 max_datagram = wlen
             }
-            let ok_sent = result.unwrap(transport.udp_send_one(mut srv_sock, cli_addr,
-                cfg.max_datagram_bytes, srv.scratch.sealed, mut tx_scratch))
+            let ok_sent = result.unwrap(send_one(mut srv_sock, cli_addr, srv.scratch.sealed,
+                mut tx_scratch))
             assert(ok_sent == 1u64)
             sent_this_tick = wlen
         }
@@ -392,7 +408,7 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
 @test
 fn law_zero_starvation_and_p3_duel_set() -> Result[(), ()] {
     let cfg = test_config_254()
-    let mut srv = transport.new_net_server(cfg, 3u64, 4u64)
+    let mut srv = full_server(cfg, 3u64, 4u64)
     let cli_addr = Addr(ip: net.LOCALHOST_V4, port: 50000u16)
     transport.activate_peer(mut srv, 0u16, 1u16, cli_addr)
     let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
@@ -422,7 +438,7 @@ fn law_zero_starvation_and_p3_duel_set() -> Result[(), ()] {
         let (pkt_seq, plain_len, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv,
             0u16, now_ns, own, ks, vis_empty, false, cfg.max_entities))
         assert(plain_len > 0u64)
-        let mi = baseline.manifest_index(0u16, pkt_seq)
+        let mi = option.unwrap(baseline.manifest_index(srv.baselines, 0u16, pkt_seq))
         let m_cnt: u64 = int.widen(srv.baselines.manifests[mi].entity_count)
         for j in 0u64 .. m_cnt {
             let eid: u64 = int.widen(baseline.manifest_entity_id(srv.baselines, mi, j))
@@ -464,7 +480,7 @@ fn law_zero_starvation_and_p3_duel_set() -> Result[(), ()] {
             }
         }
         if tick > 50u32 {
-            let dcnt: u64 = int.widen(srv.scheduler.duel_counts[0])
+            let dcnt = priority.duel_set_len(srv.scheduler, 0u16)
             for di in 0u64 .. dcnt {
                 let eid16 = priority.duel_set_entry(srv.scheduler, 0u16, di)
                 let eid: u64 = int.widen(eid16)
@@ -548,7 +564,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
         port: 42254u16), opts))
     let mut srv_sock = take srv_sock_r
     let mut cli_sock = result.unwrap(host.udp_open(network, false, opts))
-    let mut srv = transport.new_net_server(cfg, 5u64, 6u64)
+    let mut srv = full_server(cfg, 5u64, 6u64)
     let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
     let token = string.as_bytes("netcode-burst-04")
     let (take c_seal_r, take c_open_r, take s_seal_r, take s_open_r) = result.unwrap(
@@ -566,8 +582,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
     let (s0, _) = result.unwrap(transport.client_step_and_build_input(mut cli, 0u64, init_cmd, 0u8,
         0u8))
     let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, s0))
-    let _ = result.unwrap(transport.udp_send_one(mut cli_sock, srv_addr, cfg.max_datagram_bytes,
-        cli.scratch.sealed, mut tx_scratch))
+    let _ = result.unwrap(send_one(mut cli_sock, srv_addr, cli.scratch.sealed, mut tx_scratch))
     let cli_addr = Addr(ip: net.LOCALHOST_V4, port: result.unwrap(host.udp_local_addr(
         cli_sock)).port)
     transport.activate_peer(mut srv, 0u16, 1u16, cli_addr)
@@ -592,8 +607,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
             2u8, 0u8))
         let cw = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, cseq))
         assert(cw <= cfg.max_datagram_bytes)
-        let _ = result.unwrap(transport.udp_send_one(mut cli_sock, srv_addr, cfg.max_datagram_bytes,
-            cli.scratch.sealed, mut tx_scratch))
+        let _ = result.unwrap(send_one(mut cli_sock, srv_addr, cli.scratch.sealed, mut tx_scratch))
         let next_ns = now_ns + dt_ns
         list.clear(mut rx_buf)
         list.clear(mut rx_pkts)
@@ -623,8 +637,8 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
                 max_wire = sw
             }
             assert(sw <= cfg.max_datagram_bytes)
-            let _ = result.unwrap(transport.udp_send_one(mut srv_sock, srv.peers[0].peer_addr,
-                cfg.max_datagram_bytes, srv.scratch.sealed, mut tx_scratch))
+            let _ = result.unwrap(send_one(mut srv_sock, srv.peers[0].peer_addr, srv.scratch.sealed,
+                mut tx_scratch))
         }
         list.clear(mut rx_buf)
         list.clear(mut rx_pkts)
@@ -829,7 +843,7 @@ fn law_lag_comp_rewind_policy_and_prediction() -> Result[(), ()] {
     let _ = predict.reconcile_authoritative(mut pred, mount_gunner, cring, 0.5f32)
     assert(pred.visual.active_switch == ToInterpolated)
     assert(float.gt(pred.visual.blend_remaining_s, 0.14))
-    let sched = priority.new_priority_scheduler(cfg)
+    let sched = result.unwrap(priority.new_priority_scheduler(cfg, all_viewers(cfg)))
     assert(lagcomp.max_rewind_ticks_for_config(180u64, 60u32) == 10u32)
     assert(lagcomp.max_rewind_ticks_for_config(180u64, 120u32) == 21u32)
     // Hand-computed oracle checks on pure `rewind_tick_for_target(tick, target_interp_delay, cap)`:
@@ -871,7 +885,7 @@ fn law_lag_comp_rewind_policy_and_prediction() -> Result[(), ()] {
 @test
 fn law_zero_alloc_hot_loop() -> Result[(), ()] {
     let cfg = test_config_254()
-    let mut srv = transport.new_net_server(cfg, 9u64, 10u64)
+    let mut srv = full_server(cfg, 9u64, 10u64)
     let cli_addr = Addr(ip: net.LOCALHOST_V4, port: 51000u16)
     transport.activate_peer(mut srv, 0u16, 1u16, cli_addr)
     let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
@@ -995,8 +1009,8 @@ fn make_city_voxel_world() -> voxel.World {
 }
 
 /// P1 Fog of War Law:
-/// 1. Runs in a separate unit (`fow.spawn_fow_unit`) reading world state via `Latest` and
-///    publishing a 254 x 254 `VisMatrix` via `Latest` that gates `priority.schedule_viewer_tick`.
+/// 1. A full staggered sweep produces a 254 x 254 `VisMatrix` that gates
+///    `priority.schedule_viewer_tick` (the separate-unit worker is covered in netcode_io).
 /// 2. Checks the 8x8 bit-lane ray bundle against the independent 1,024-ray L0 oracle on a
 ///    multi-building city map: wrongly-hidden pair-ticks must stay strictly below 0.01%, and
 ///    occluded enemies (e.g. inside sealed bunker / behind thick walls) must actually be hidden.
@@ -1004,7 +1018,7 @@ fn make_city_voxel_world() -> voxel.World {
 /// Catches: A1 over-occlusion (hidden in plain sight), broken A3 air prefilter, asymmetry
 /// (A sees B != B sees A), broken 200 ms persistence, or >1-core CPU overrun.
 @test
-fn law_p1_fow_accuracy_and_unit(tasks: Tasks, clk: Clock) -> Result[(), ()] waits {
+fn law_p1_fow_accuracy_and_gating(clk: Clock) -> Result[(), ()] waits {
     let cfg = test_config_254()
     let fcfg = fow.FowConfig(max_entities: cfg.max_entities, fow_hz: cfg.fow_hz, server_hz: 120u32,
         persist_ms: cfg.fow_persist_ms, voxel_size_m: 0.5f32, look_ahead_s: 0.15f32,
@@ -1123,16 +1137,15 @@ fn law_p1_fow_accuracy_and_unit(tasks: Tasks, clk: Clock) -> Result[(), ()] wait
     // At t=1250 ms (> 1000 + 200 ms -> persistence expired -> occluded!).
     let _ = fow.step_fow_slice(mut eng, flat, pair_ents, 1250u64)
     assert(!fow.vis_get(eng.matrix, 0u16, 1u16))
-    // 3. Separate unit (`spawn_fow_unit`) + `Latest` world & visibility matrix + 254-bot 30 Hz
-    //    staggered slice CPU budget (< 1 core = < 33.3 ms per full 30 Hz 16,129-pair sweep).
-    let world_latest = latest.new(arc.new(fow.FowWorldSnapshot(world: shared.new(clone(flat)),
-        entities: clone(entities), now_ms: 2000u64)))
-    let vis_latest = latest.new(arc.new(fow.new_vis_matrix(cfg.max_entities, false)))
-    let handle = result.unwrap(fow.spawn_fow_unit(tasks, fcfg, world_latest, vis_latest))
+    // 3. Staggered 30 Hz slice CPU budget for 254 bots (< 1 core = < 33.3 ms per full
+    //    16,129-pair sweep) on an engine stepped in place.
+    let mut sweep_eng = fow.new_fow_engine(fcfg)
     let t_start = host.mono_ns(clk)
-    // Pump 4 slices = 1 complete 30 Hz visibility sweep of all 127 x 127 = 16,129 enemy pairs!
+    // 4 slices = 1 complete 30 Hz visibility sweep of all 127 x 127 = 16,129 enemy pairs.
+    let mut slices_done: u64 = 0u64
     for s in 0u64 .. 4u64 {
-        let _ = result.unwrap(fow.pump_fow_unit_once(handle))
+        let _ = fow.step_fow_slice(mut sweep_eng, flat, entities, 2000u64)
+        slices_done += 1u64
     }
     let t_end = host.mono_ns(clk)
     let sweep_ns = if t_end > t_start {
@@ -1140,11 +1153,11 @@ fn law_p1_fow_accuracy_and_unit(tasks: Tasks, clk: Clock) -> Result[(), ()] wait
     } else {
         0u64
     }
-    let published_mat = latest.read(vis_latest)
-    assert(!fow.vis_get(published_mat, 0u16, 1u16)) // sealed bunker enemy gated OFF!
-    assert(fow.vis_get(published_mat, 0u16, 3u16)) // open street enemy gated ON!
+    let published_mat: fow.VisMatrix = clone(sweep_eng.matrix)
+    assert(!fow.vis_get(published_mat, 0u16, 1u16)) // sealed bunker enemy gated OFF
+    assert(fow.vis_get(published_mat, 0u16, 3u16)) // open street enemy gated ON
     // Verify published visibility matrix gates replication in `priority.schedule_viewer_tick`!
-    let mut sched = priority.new_priority_scheduler(cfg)
+    let mut sched = result.unwrap(priority.new_priority_scheduler(cfg, all_viewers(cfg)))
     let mut ks: List[priority.EntityKinematics] = list.with_capacity(cfg.max_entities)
     for i in 0u64 .. cfg.max_entities {
         let mut k = priority.empty_kinematics()
@@ -1169,8 +1182,605 @@ fn law_p1_fow_accuracy_and_unit(tasks: Tasks, clk: Clock) -> Result[(), ()] wait
         }
     }
     assert(!saw_bunker_enemy && saw_street_enemy)
-    let slices_done = fow.stop_fow_unit(take handle)
-    // Confirm the separate unit executed all 4 staggered slices and stayed well below 1 core
+    // Confirm all 4 staggered slices ran and stayed well below 1 core
     // (33.3 ms budget per full 30 Hz sweep; checked build guard at < 500 ms, release benchmarked separately).
     holds(slices_done == 4u64 && sweep_ns < 500000000u64)
+}
+
+// ============================================================================
+// Reference greedy for the single-pass snapshot law. It shares no code with
+// `transport.emit_snapshot`: it measures the prefix and every candidate in its own writer,
+// keeps each candidate whose bits still fit (never stopping early), then emits once.
+// ============================================================================
+fn ref_write_prefix(mut w: bitpack.Writer, r: transport.NetServer, local: u64, seq: u32,
+    ack_hdr: types.AckHeader, own: types.OwnPlayerState, avg_q4: i8, starved_bits: u8,
+    duel_len: u64, ch0_count: u64, ch1_active: bool, entity_count: u8) -> Result[(),
+    types.WireError] {
+    wire.write_ack_header(mut w, seq, ack_hdr)?
+    wire.write_snapshot_header(mut w, types.SnapshotHeader(server_tick: r.server_tick,
+        input_queue_q4: avg_q4, input_starved_bits: starved_bits, duel_count: int.truncate(
+        duel_len), entity_count))?
+    wire.write_own_player_state(mut w, own)?
+    wire.write_sym(mut w, ch0_count, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64))?
+    let flag: u64 = if ch1_active {
+        1u64
+    } else {
+        0u64
+    }
+    wire.write_sym(mut w, flag, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64))?
+    for i in 0u64 .. ch0_count {
+        wire.write_control_event(mut w, r.peers[local].ch0_queue[i])?
+    }
+    if ch1_active {
+        let cap = r.config.ch1_queue_capacity
+        wire.write_block_fragment(mut w, r.ch1_queue[local * cap + r.peers[local].ch1_head])?
+    }
+    Ok(())
+}
+
+type RefSnapshot {
+    seq: u32,
+    plain: Bytes,
+    chosen: u64,
+    // A candidate did not fit and a later one did: the greedy kept scanning past an overflow.
+    skipped_then_kept: bool
+}
+
+fn ref_record_mode(r: transport.NetServer, client_id: u16, cand: priority.RankedEntity) -> (u8, u8,
+    types.NetEntityState) {
+    let (is_full, tag, base) = baseline.select_baseline(r.baselines, client_id, cand.entity_id)
+    let mode: u8 = if is_full {
+        types.DELTA_FULL_STATE
+    } else if cand.is_duel {
+        types.DELTA_DUEL_FROM_ACKED
+    } else {
+        types.DELTA_FROM_ACKED
+    }
+    (mode, tag, base)
+}
+
+fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
+    own: types.OwnPlayerState, ks: List[priority.EntityKinematics], count: u64) -> Result[
+    RefSnapshot, types.WireError] {
+    let local: u64 = int.widen(client_id)
+    let none = RefSnapshot(seq: 0u32, plain: list.new(), chosen: 0u64, skipped_then_kept: false)
+    if !r.peers[local].active {
+        return Ok(none)
+    }
+    let avail = priority.refill_bucket(mut r.scheduler.buckets[local], now_ns)
+    let wire_cap = order.min(avail, r.config.max_datagram_bytes)
+    if wire_cap < 96u64 {
+        return Ok(none)
+    }
+    let max_bits = (wire_cap - types.OUTER_HEADER_BYTES - types.AEAD_TAG_BYTES) * 8u64
+    let seq = r.peers[local].next_send_seq
+    let ack_hdr = wire.build_ack_header(r.peers[local].ack_tracker, now_ns)
+    let (avg_q4, starved_bits, _) = clock.queue_telemetry(r.peers[local].queue_mon)
+    let vis_empty: List[u64] = list.new()
+    let (sel_len, duel_len) = priority.schedule_viewer_tick(mut r.scheduler, client_id,
+        r.server_tick, ks, vis_empty, false, count)
+    let pending: u64 = int.widen(r.peers[local].ch0_count)
+    let ch0_count = order.min(pending, r.config.ch0_budget_bytes / 16u64)
+    let ch1_active = r.peers[local].ch1_len > 0u64
+    let mut pw = bitpack.writer()
+    ref_write_prefix(mut pw, r, local, seq, ack_hdr, own, avg_q4, starved_bits, duel_len, ch0_count,
+        ch1_active, 0u8)?
+    let mut used = bitpack.bits_written(pw)
+    let mut kept: List[priority.RankedEntity] = list.new()
+    let mut skipped = false
+    let mut skipped_then_kept = false
+    for i in 0u64 .. sel_len {
+        if list.len(kept) >= r.baselines.max_per_pkt {
+            break
+        }
+        let cand = r.scheduler.scratch_selected[i]
+        let Some(cur) = baseline.get_world_entity(r.world_ring, r.server_tick,
+            cand.entity_id) else {
+            continue
+        }
+        let (mode, tag, base) = ref_record_mode(r, client_id, cand)
+        let mut mw = bitpack.writer()
+        wire.write_entity_record(mut mw, r.config.max_entities, cand.entity_id, mode, tag, cur,
+            base)?
+        let bits = bitpack.bits_written(mw)
+        if used + bits <= max_bits {
+            list.push(mut kept, cand)
+            used += bits
+            if skipped {
+                skipped_then_kept = true
+            }
+        } else {
+            skipped = true
+        }
+    }
+    let chosen = list.len(kept)
+    let mut w = bitpack.writer()
+    ref_write_prefix(mut w, r, local, seq, ack_hdr, own, avg_q4, starved_bits, duel_len, ch0_count,
+        ch1_active, int.truncate(chosen))?
+    for i in 0u64 .. chosen {
+        let cand = kept[i]
+        let cur = option.unwrap(baseline.get_world_entity(r.world_ring, r.server_tick,
+            cand.entity_id))
+        let (mode, tag, base) = ref_record_mode(r, client_id, cand)
+        wire.write_entity_record(mut w, r.config.max_entities, cand.entity_id, mode, tag, cur,
+            base)?
+    }
+    let plain = bitpack.finish(take w)
+    if types.OUTER_HEADER_BYTES + list.len(plain) + types.AEAD_TAG_BYTES >
+        r.config.max_datagram_bytes {
+        return Error(Oversize)
+    }
+    Ok(RefSnapshot(seq, plain: take plain, chosen, skipped_then_kept))
+}
+
+/// Snapshot law: the single-pass builder's payload is byte-equal to the reference greedy
+/// above, across random candidate sets (entity counts, boosts, acked and unacked baselines),
+/// random datagram budgets, token-bucket budgets, and Ch 0 / Ch 1 load.
+/// Catches: a rollback that leaves stray bits or drops the partial byte, a wrong
+/// `min_entity_record_bits` that stops scanning while a candidate still fits, a mis-patched
+/// entity count, or a candidate marked sent although it was rolled back.
+@test
+fn law_single_pass_snapshot_matches_reference_greedy() -> Result[(), ()] {
+    let cfg = test_config_254()
+    let mut srv = full_server(cfg, 11u64, 12u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, Addr(ip: net.LOCALHOST_V4, port: 52000u16))
+    let vis_empty: List[u64] = list.new()
+    let mut pcg = std.rand.new(422511u64, 29u64)
+    let dt_ns: u64 = 16666667u64
+    let mut compared: u64 = 0u64
+    let mut mismatched: u64 = 0u64
+    let mut rollbacks_seen: u64 = 0u64
+    let mut ev_seq: u16 = 1u16
+    let still = make_bot_kinematics(cfg.max_entities, cfg.max_entities, 1u32)
+    for tick in 1u32 ..= 400u32 {
+        srv.server_tick = tick
+        let t64: u64 = int.widen(tick)
+        let count = std.rand.below(mut pcg, cfg.max_entities) + 1u64
+        let mut ks = make_bot_kinematics(cfg.max_entities, count, tick)
+        for e in 1u64 .. count {
+            ks[e].fired_or_damaged = std.rand.below(mut pcg, 4u64) == 0u64
+            ks[e].vehicle_changed = std.rand.below(mut pcg, 16u64) == 0u64
+        }
+        baseline.begin_world_tick(mut srv.world_ring, tick)
+        for e in 0u64 .. count {
+            // Every third entity stands still, so acked baselines give minimum-size records.
+            let st = if e % 3u64 == 1u64 {
+                entity_state_from_kin(still[e], 1u32)
+            } else {
+                entity_state_from_kin(ks[e], tick)
+            }
+            baseline.set_world_entity(mut srv.world_ring, tick, int.truncate(e), st)
+        }
+        if std.rand.below(mut pcg, 3u64) == 0u64 {
+            let _ = transport.queue_control_event(mut srv, 0u16, types.ControlEvent(seq: ev_seq,
+                kind: 2u8, flags: 0u8, actor_id: int.truncate(std.rand.below(mut pcg, 254u64)),
+                target_id: 3u16, param_a: int.truncate(std.rand.next(mut pcg)), param_b: 7u32))
+            ev_seq = int.wrapping_add(ev_seq, 1u16)
+        }
+        if std.rand.below(mut pcg, 4u64) == 0u64 {
+            let mut frag = types.empty_block_fragment()
+            frag.block_id = int.truncate(t64)
+            frag.frag_count = 1u8
+            frag.payload_len = int.truncate(std.rand.below(mut pcg, 200u64))
+            let _ = transport.queue_block_fragment(mut srv, 0u16, frag)
+        }
+        if tick > 4u32 && std.rand.below(mut pcg, 2u64) == 0u64 {
+            let back: u32 = int.truncate(std.rand.below(mut pcg, 3u64) + 1u64)
+            let ack = int.wrapping_sub(srv.peers[0].next_send_seq, back)
+            let bits: u32 = int.truncate(std.rand.next(mut pcg))
+            let _ = baseline.process_ack_window(mut srv.baselines, srv.world_ring, 0u16, tick, ack,
+                bits)
+        }
+        srv.config.max_datagram_bytes = 160u64 + std.rand.below(mut pcg, 1041u64)
+        let now_ns = t64 * dt_ns + std.rand.below(mut pcg, dt_ns)
+        let own = types.empty_own_player_state()
+        let mut rsrv: transport.NetServer = clone(srv)
+        let got = transport.server_build_snapshot_plain(mut srv, 0u16, now_ns, own, ks, vis_empty,
+            false, count)
+        let want = reference_snapshot(mut rsrv, 0u16, now_ns, own, ks, count)
+        match (got, want) {
+            (Ok((seq, plain_len, chosen)), Ok(rs)) => {
+                compared += 1u64
+                if rs.skipped_then_kept {
+                    rollbacks_seen += 1u64
+                }
+                let same = if plain_len == 0u64 {
+                    list.len(rs.plain) == 0u64
+                } else {
+                    seq == rs.seq && chosen == rs.chosen && srv.scratch.plain == rs.plain
+                }
+                if !same {
+                    mismatched += 1u64
+                }
+            },
+            (Error(a), Error(b)) => {
+                if a != b {
+                    mismatched += 1u64
+                }
+            },
+            _ => {
+                mismatched += 1u64
+            }
+        }
+    }
+    holds(mismatched == 0u64 && compared >= 300u64 && rollbacks_seen > 0u64)
+}
+
+/// Age-bound law: 50 entities at maximum boost (fired or damaged and vehicle-changed) every
+/// tick, 15% Gilbert-Elliott loss on the ack path, 254 entities under the downlink cap. No
+/// entity's gap between sends (or from scope entry to its first send) exceeds
+/// `cfg.max_age_ticks`.
+/// Catches: boosted or duel entities, or unacked full-state deltas, starving the rest past the
+/// configured bound; a never-sent entity that never ages.
+@test
+fn law_hard_age_bound_under_max_boost() -> Result[(), ()] {
+    let cfg = test_config_254()
+    let mut srv = full_server(cfg, 13u64, 14u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, Addr(ip: net.LOCALHOST_V4, port: 53000u16))
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let vis_empty: List[u64] = list.new()
+    let dt_ns: u64 = 16666667u64
+    // Every entity enters scope on tick 1.
+    let mut last_sent: List[u32] = list.with_capacity(cfg.max_entities)
+    list.fill(mut last_sent, cfg.max_entities, 1u32)
+    let mut ever_sent: List[bool] = list.with_capacity(cfg.max_entities)
+    list.fill(mut ever_sent, cfg.max_entities, false)
+    let mut worst: u32 = 0u32
+    let mut pcg = std.rand.new(422512u64, 31u64)
+    let mut ge_bad = false
+    let last_tick = 600u32
+    for tick in 1u32 ..= last_tick {
+        srv.server_tick = tick
+        let t64: u64 = int.widen(tick)
+        let now_ns = t64 * dt_ns
+        let mut ks = make_bot_kinematics(cfg.max_entities, cfg.max_entities, tick)
+        for e in 1u64 ..= 50u64 {
+            ks[e].fired_or_damaged = true
+            ks[e].vehicle_changed = true
+        }
+        baseline.begin_world_tick(mut srv.world_ring, tick)
+        for e in 0u64 .. cfg.max_entities {
+            baseline.set_world_entity(mut srv.world_ring, tick, int.truncate(e),
+                entity_state_from_kin(ks[e], tick))
+        }
+        let own = types.empty_own_player_state()
+        let (pkt_seq, plain_len, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv,
+            0u16, now_ns, own, ks, vis_empty, false, cfg.max_entities))
+        if plain_len > 0u64 {
+            let mi = option.unwrap(baseline.manifest_index(srv.baselines, 0u16, pkt_seq))
+            let m_cnt: u64 = int.widen(srv.baselines.manifests[mi].entity_count)
+            for j in 0u64 .. m_cnt {
+                let eid: u64 = int.widen(baseline.manifest_entity_id(srv.baselines, mi, j))
+                last_sent[eid] = tick
+                ever_sent[eid] = true
+            }
+            let loss_ppm: u64 = if ge_bad {
+                850000u64
+            } else {
+                20000u64
+            }
+            let dropped = std.rand.below(mut pcg, 1000000u64) < loss_ppm
+            if ge_bad {
+                ge_bad = !(std.rand.below(mut pcg, 1000000u64) < 250000u64)
+            } else {
+                ge_bad = std.rand.below(mut pcg, 1000000u64) < 45000u64
+            }
+            if !dropped {
+                let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, pkt_seq,
+                    now_ns + 35000000u64, 0.0f32, srv.scratch.plain))
+                let ack = wire.build_ack_header(cli.ack_tracker, now_ns + 35000000u64)
+                let _ = baseline.process_ack_window(mut srv.baselines, srv.world_ring, 0u16, tick,
+                    ack.ack, ack.ack_bits)
+                let (nc, nids) = baseline.collect_nacks(cli.baselines)
+                if nc > 0u8 {
+                    baseline.apply_nack_ids(mut srv.baselines, 0u16, nc, nids)
+                }
+            }
+        }
+        for e in 1u64 .. cfg.max_entities {
+            let age = tick - last_sent[e]
+            if age > worst {
+                worst = age
+            }
+        }
+    }
+    let mut all_sent = true
+    for e in 1u64 .. cfg.max_entities {
+        if !ever_sent[e] {
+            all_sent = false
+        }
+    }
+    holds(all_sent && worst <= cfg.max_age_ticks)
+}
+
+fn ack_viewer(mut s: transport.NetServer, viewer: u16, tick: u32, seq: u32, bits: u32) {
+    let _ = baseline.process_ack_window(mut s.baselines, s.world_ring, viewer, tick, seq, bits)
+}
+
+fn slice_config() -> types.NetConfig {
+    let mut cfg = test_config_254()
+    cfg.max_entities = 64u64
+    cfg
+}
+
+/// Smallest byte bound under which `new_net_server(cfg, s, ..)` completes (binary search
+/// over `isolate` + `bound bytes`, which catches the `Capacity` failure of a refused body).
+fn server_alloc_bytes(cfg: types.NetConfig, s: types.ViewerSlice) -> u64 {
+    let mut low = 0u64
+    let mut high = 1u64 << 27u64
+    while low < high {
+        let mid = low + (high - low) / 2u64
+        let fits = match isolate(fn() -> bool {
+            match (bound bytes mid {
+                transport.new_net_server(cfg, s, 1u64, 2u64)
+            }) {
+                Ok(Ok(_)) => true,
+                _ => false
+            }
+        }) {
+            Ok(Ok(b)) => b,
+            _ => false
+        }
+        if fits {
+            high = mid
+        } else {
+            low = mid + 1u64
+        }
+    }
+    low
+}
+
+/// Slice law: 64 viewers served by 8 servers of 8 viewers each produce, tick by tick, the
+/// same per-viewer snapshot bytes as one server over `0..64`, with per-viewer acks applied to
+/// both; and a server's allocation grows linearly with its slice length.
+/// Catches: slice-local and global viewer indices mixed up in peers, baselines, manifests,
+/// scheduler slots, duel sets or buckets; per-viewer state sized for the full range.
+@test
+fn law_viewer_slices_match_full_range() -> Result[(), ()] {
+    let cfg = slice_config()
+    let n = cfg.max_entities
+    let mut full = full_server(cfg, 21u64, 22u64)
+    let mut parts: List[transport.NetServer] = list.new()
+    for k in 0u64 .. 8u64 {
+        list.push(mut parts, result.unwrap(transport.new_net_server(cfg, types.ViewerSlice(
+            start: k * 8u64, end: k * 8u64 + 8u64), 21u64, 22u64)))
+    }
+    for v in 0u64 .. n {
+        let addr = Addr(ip: net.LOCALHOST_V4, port: int.truncate(54000u64 + v))
+        transport.activate_peer(mut full, int.truncate(v), int.truncate(v + 1u64), addr)
+        transport.activate_peer(mut parts[v / 8u64], int.truncate(v), int.truncate(v + 1u64), addr)
+    }
+    let vis_empty: List[u64] = list.new()
+    let dt_ns: u64 = 16666667u64
+    let mut pcg = std.rand.new(422513u64, 37u64)
+    let mut compared: u64 = 0u64
+    let mut mismatched: u64 = 0u64
+    for tick in 1u32 ..= 40u32 {
+        let t64: u64 = int.widen(tick)
+        let now_ns = t64 * dt_ns
+        let mut ks = make_bot_kinematics(n, n, tick)
+        for e in 0u64 .. n {
+            ks[e].fired_or_damaged = std.rand.below(mut pcg, 6u64) == 0u64
+        }
+        full.server_tick = tick
+        baseline.begin_world_tick(mut full.world_ring, tick)
+        for k in 0u64 .. 8u64 {
+            parts[k].server_tick = tick
+            baseline.begin_world_tick(mut parts[k].world_ring, tick)
+        }
+        for e in 0u64 .. n {
+            let st = entity_state_from_kin(ks[e], tick)
+            baseline.set_world_entity(mut full.world_ring, tick, int.truncate(e), st)
+            for k in 0u64 .. 8u64 {
+                baseline.set_world_entity(mut parts[k].world_ring, tick, int.truncate(e), st)
+            }
+        }
+        for v in 0u64 .. n {
+            let v16: u16 = int.truncate(v)
+            let k = v / 8u64
+            let own = types.empty_own_player_state()
+            let a = result.unwrap(transport.server_build_snapshot_plain(mut full, v16, now_ns, own,
+                ks, vis_empty, false, n))
+            let b = result.unwrap(transport.server_build_snapshot_plain(mut parts[k], v16, now_ns,
+                own, ks, vis_empty, false, n))
+            compared += 1u64
+            if a != b || full.scratch.plain != parts[k].scratch.plain {
+                mismatched += 1u64
+            }
+            let (seq, plain_len, _) = a
+            if plain_len > 0u64 && std.rand.below(mut pcg, 5u64) != 0u64 {
+                let bits: u32 = int.truncate(std.rand.next(mut pcg))
+                ack_viewer(mut full, v16, tick, seq, bits)
+                ack_viewer(mut parts[k], v16, tick, seq, bits)
+            }
+        }
+    }
+    let a8 = server_alloc_bytes(cfg, types.ViewerSlice(start: 0u64, end: 8u64))
+    let a16 = server_alloc_bytes(cfg, types.ViewerSlice(start: 8u64, end: 24u64))
+    let a64 = server_alloc_bytes(cfg, types.ViewerSlice(start: 0u64, end: 64u64))
+    let per8 = a16 - a8
+    let linear = a64 >= a8 + 7u64 * per8 - 7u64 * 64u64 && a64 <= a8 + 7u64 * per8 + 7u64 * 64u64
+    holds(mismatched == 0u64 && compared == 40u64 * n && a16 > a8 && linear)
+}
+
+fn decode_ch1(plain: Bytes, seq: u32) -> Result[Option[types.BlockFragment], types.WireError] {
+    let mut r = bitpack.reader(plain)
+    let _ = wire.read_ack_header(mut r, seq)?
+    let _ = wire.read_snapshot_header(mut r)?
+    let _ = wire.read_own_player_state(mut r)?
+    let ch0 = wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64))?
+    let has_ch1 = wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64))?
+    for _ in 0u64 .. ch0 {
+        let _ = wire.read_control_event(mut r)?
+    }
+    if has_ch1 == 0u64 {
+        return Ok(None)
+    }
+    Ok(Some(wire.read_block_fragment(mut r)?))
+}
+
+/// Ch 1 FIFO law: with a caller capacity C, C fragments queued for a viewer leave in send
+/// order, one per snapshot; fragment C+1 is refused with `CapacityRefused` while the queue is
+/// full; after half drains, the freed slots take new fragments, which follow the old ones.
+/// Catches: a full queue overwriting a pending fragment, out-of-order or duplicated
+/// fragments, and head/tail wrap errors.
+@test
+fn law_ch1_fifo_order_and_refusal() -> Result[(), ()] {
+    let cfg = test_config_254()
+    let cap = cfg.ch1_queue_capacity
+    let mut srv = full_server(cfg, 23u64, 24u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, Addr(ip: net.LOCALHOST_V4, port: 55000u16))
+    let vis_empty: List[u64] = list.new()
+    let dt_ns: u64 = 16666667u64
+    let mut next_id: u16 = 100u16
+    let mut sent_order: List[u16] = list.new()
+    let mut got_order: List[u16] = list.new()
+    let mut refused_when_full = 0u64
+    let mut tick: u32 = 0u32
+    for round in 0u64 .. 2u64 {
+        let free = if round == 0u64 {
+            cap
+        } else {
+            cap / 2u64
+        }
+        for _ in 0u64 .. free {
+            let mut frag = types.empty_block_fragment()
+            frag.block_id = next_id
+            frag.frag_count = 1u8
+            frag.payload_len = 40u16
+            frag.payload[0] = int.truncate(next_id)
+            if transport.queue_block_fragment(mut srv, 0u16, frag) == Ok(()) {
+                list.push(mut sent_order, next_id)
+            }
+            next_id += 1u16
+        }
+        let mut extra = types.empty_block_fragment()
+        extra.block_id = 999u16
+        extra.frag_count = 1u8
+        if transport.queue_block_fragment(mut srv, 0u16, extra) == Error(CapacityRefused) {
+            refused_when_full += 1u64
+        }
+        let drain = if round == 0u64 {
+            cap / 2u64
+        } else {
+            cap + 2u64
+        }
+        for _ in 0u64 .. drain {
+            tick += 1u32
+            srv.server_tick = tick
+            let ks = make_bot_kinematics(cfg.max_entities, 4u64, tick)
+            baseline.begin_world_tick(mut srv.world_ring, tick)
+            let t64: u64 = int.widen(tick)
+            let (seq, plain_len, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv,
+                0u16, t64 * dt_ns, types.empty_own_player_state(), ks, vis_empty, false, 4u64))
+            if plain_len > 0u64 {
+                if let Ok(Some(f)) = decode_ch1(srv.scratch.plain, seq) {
+                    list.push(mut got_order, f.block_id)
+                }
+            }
+        }
+    }
+    holds(list.len(sent_order) == cap + cap / 2u64 && refused_when_full == 2u64 && got_order ==
+        sent_order)
+}
+
+/// Control-event law: events queued on Ch 0 reach the client ring and are drained by the
+/// caller exactly once, in send order. The caller drains only every eighth tick, so the ring
+/// fills; a payload whose events do not fit is refused whole with `CapacityRefused` and
+/// accepted again after a drain.
+/// Catches: events silently dropped or overwritten on overflow, partial application of a
+/// refused payload (duplicates on retry), and ring wrap errors.
+@test
+fn law_control_events_drained_once_in_order() -> Result[(), ()] {
+    let cfg = test_config_254()
+    let mut srv = full_server(cfg, 25u64, 26u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, Addr(ip: net.LOCALHOST_V4, port: 56000u16))
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let vis_empty: List[u64] = list.new()
+    let dt_ns: u64 = 16666667u64
+    let mut queued: List[u16] = list.new()
+    let mut drained: List[u16] = list.new()
+    let mut next_seq: u16 = 1u16
+    let mut refusals: u64 = 0u64
+    for tick in 1u32 ..= 120u32 {
+        srv.server_tick = tick
+        for _ in 0u64 .. 3u64 {
+            if tick <= 100u32 && transport.queue_control_event(mut srv, 0u16, types.ControlEvent(
+                seq: next_seq, kind: 1u8, flags: 0u8, actor_id: 1u16, target_id: 2u16,
+                param_a: int.widen(next_seq), param_b: 0u32)) {
+                list.push(mut queued, next_seq)
+                next_seq += 1u16
+            }
+        }
+        let ks = make_bot_kinematics(cfg.max_entities, 4u64, tick)
+        baseline.begin_world_tick(mut srv.world_ring, tick)
+        let t64: u64 = int.widen(tick)
+        let now_ns = t64 * dt_ns
+        let (seq, plain_len, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16,
+            now_ns, types.empty_own_player_state(), ks, vis_empty, false, 4u64))
+        if (tick % 8u32) == 0u32 {
+            while let Some(ev) = transport.client_next_control_event(mut cli) {
+                list.push(mut drained, ev.seq)
+            }
+        }
+        if plain_len > 0u64 {
+            match transport.client_handle_snapshot_payload(mut cli, seq, now_ns, 0.0f32,
+                srv.scratch.plain) {
+                Ok(_) => {},
+                Error(CapacityRefused) => {
+                    refusals += 1u64
+                    while let Some(ev) = transport.client_next_control_event(mut cli) {
+                        list.push(mut drained, ev.seq)
+                    }
+                    let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, seq,
+                        now_ns, 0.0f32, srv.scratch.plain))
+                },
+                Error(_) => return Error(())
+            }
+        }
+    }
+    while let Some(ev) = transport.client_next_control_event(mut cli) {
+        list.push(mut drained, ev.seq)
+    }
+    holds(list.len(queued) >= 200u64 && refusals > 0u64 && drained == queued)
+}
+
+/// FoW scratch law: after one warm-up sweep, further `step_fow_slice` calls allocate nothing
+/// (`bound bytes 0`) on the city map with 64 moving entities.
+/// Catches: per-call allocation of box or look-ahead scratch in the visibility hot path.
+@test
+fn law_fow_step_zero_alloc() -> Result[(), ()] {
+    let fcfg = fow.FowConfig(max_entities: 64u64, fow_hz: 30u32, server_hz: 120u32,
+        persist_ms: 200u64, voxel_size_m: 0.5f32, look_ahead_s: 0.15f32, half_width_m: 0.4f32,
+        height_m: 1.8f32, max_air_chunk_radius: 6i32)
+    let flat = fow.flatten_voxel_world(make_city_voxel_world())
+    let mut entities: List[fow.FowEntity] = list.with_capacity(64u64)
+    for i in 0u64 .. 64u64 {
+        let mut e = fow.empty_fow_entity()
+        e.entity_id = int.truncate(i)
+        e.team = int.truncate(i & 1u64)
+        e.active = true
+        let fx: f32 = float.from_int(i % 8u64)
+        let fz: f32 = float.from_int(i / 8u64)
+        e.pos_x = 4.0f32 + fx * 7.0f32
+        e.pos_y = 1.0f32
+        e.pos_z = 4.0f32 + fz * 7.0f32
+        e.vel_x = 2.0f32
+        list.push(mut entities, e)
+    }
+    let mut eng = fow.new_fow_engine(fcfg)
+    for s in 0u64 .. 4u64 {
+        let _ = fow.step_fow_slice(mut eng, flat, entities, 1000u64 + s * 8u64)
+    }
+    let zero = bound bytes 0 {
+        let mut tested: u64 = 0u64
+        for s in 0u64 .. 16u64 {
+            tested += fow.step_fow_slice(mut eng, flat, entities, 1040u64 + s * 8u64)
+        }
+        tested
+    }
+    match zero {
+        Ok(t) => holds(t > 0u64),
+        Error(_) => Error(())
+    }
 }

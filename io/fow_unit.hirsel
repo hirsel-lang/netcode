@@ -1,0 +1,112 @@
+// Fog of War worker unit for hirsel.ai/netcode: runs `netcode.fow.step_fow_slice` in a
+// separate unit (`task.spawn_unit`), reads world state through `Latest[FowWorldSnapshot]`
+// and publishes the visibility matrix through `Latest[VisMatrix]`.
+/// Snapshot published through `Latest[FowWorldSnapshot]` by the simulation unit.
+pub type FowWorldSnapshot: shareable + send + cross {
+    world: Shared[netcode.fow.FlatVoxelWorld],
+    entities: List[netcode.fow.FowEntity],
+    now_ms: u64
+}
+
+pub type FowUnitJob: cross {
+    world: Shared[netcode.fow.FlatVoxelWorld],
+    entities: List[netcode.fow.FowEntity],
+    now_ms: u64,
+    reply: Client[netcode.fow.VisMatrix]
+}
+
+type FowWorkerArg: cross {
+    cfg: netcode.fow.FowConfig,
+    ready: Client[Client[FowUnitJob]]
+}
+
+fn fow_unit_main(take arg: FowWorkerArg) -> u64 waits {
+    let FowWorkerArg(cfg, ready: take ready_c) = take arg
+    let made: Result[(Client[FowUnitJob], Inbox[FowUnitJob]), Capacity] = conn.new(4u64,
+        bytes 16777216)
+    let Ok((take job_client, take job_inbox)) = take made else {
+        return 0u64
+    }
+    let _ = conn.send(ready_c, take job_client)
+    let mut eng = netcode.fow.new_fow_engine(cfg)
+    let mut slices_run: u64 = 0u64
+    loop {
+        match conn.receive(job_inbox) {
+            Ok(take job) => {
+                let FowUnitJob(world: take w_shared, entities: take ents, now_ms, reply: take rep) =
+                    take job
+                let _ = netcode.fow.step_fow_slice(mut eng, w_shared, ents, now_ms)
+                slices_run += 1u64
+                let out = netcode.fow.VisMatrix(max_entities: eng.matrix.max_entities,
+                    words_per_row: eng.matrix.words_per_row, bits: clone(eng.matrix.bits),
+                    stamp_ms: eng.matrix.stamp_ms)
+                let _ = conn.send(rep, take out)
+            },
+            Error(Closed) => break,
+            Error(Capacity(_)) => break
+        }
+    }
+    slices_run
+}
+
+/// Handle to a running separate-unit Fog of War worker backed by `Latest[FowWorldSnapshot]`
+/// and publishing `Latest[netcode.fow.VisMatrix]`.
+pub type FowUnitHandle {
+    job_tx: Client[FowUnitJob],
+    unit_task: Task[u64],
+    world_latest: Latest[FowWorldSnapshot],
+    vis_latest: Latest[netcode.fow.VisMatrix]
+}
+
+/// Spawn the P1 Fog of War worker in a separate unit (`task.spawn_unit`), wired to read
+/// the world through `Latest[FowWorldSnapshot]` and publish results to `Latest[netcode.fow.VisMatrix]`.
+pub fn spawn_fow_unit(tasks: Tasks, cfg: netcode.fow.FowConfig, world_latest: Latest[
+    FowWorldSnapshot], vis_latest: Latest[netcode.fow.VisMatrix]) -> Result[FowUnitHandle,
+    Capacity] waits {
+    let ready_res: Result[(Client[Client[FowUnitJob]], Inbox[Client[FowUnitJob]]), Capacity] =
+        conn.new(1u64, bytes 4096)
+    let (take ready_tx, take ready_rx) = ready_res?
+    let arg = FowWorkerArg(cfg, ready: take ready_tx)
+    let unit_task = match task.spawn_unit(tasks, bytes 67108864, take arg, fow_unit_main) {
+        Ok(take t) => take t,
+        Error((cap, _)) => return Error(cap)
+    }
+    let Ok(take job_tx) = conn.receive(ready_rx) else {
+        return Error(Capacity(requested: 0u64, available: 0u64))
+    }
+    Ok(FowUnitHandle(job_tx: take job_tx, unit_task: take unit_task, world_latest: latest.handle(
+        world_latest), vis_latest: latest.handle(vis_latest)))
+}
+
+/// Read the latest world snapshot from `Latest[FowWorldSnapshot]`, dispatch one staggered
+/// visibility slice to the separate FOW unit, and publish the resulting `netcode.fow.VisMatrix` to
+/// `Latest[netcode.fow.VisMatrix]`.
+pub fn pump_fow_unit_once(h: FowUnitHandle) -> Result[u64, Capacity] waits {
+    let snap = latest.read(h.world_latest)
+    let shared_world: Shared[netcode.fow.FlatVoxelWorld] = clone(snap.world)
+    let rep_res: Result[(Client[netcode.fow.VisMatrix], Inbox[netcode.fow.VisMatrix]), Capacity] =
+        conn.new(1u64, bytes 1048576)
+    let (take rep_tx, take rep_rx) = rep_res?
+    let job = FowUnitJob(world: take shared_world, entities: clone(snap.entities),
+        now_ms: snap.now_ms, reply: take rep_tx)
+    let _ = conn.send(h.job_tx, take job)
+    match conn.receive(rep_rx) {
+        Ok(take mat) => {
+            let stamp = mat.stamp_ms
+            latest.publish(h.vis_latest, arc.new(take mat))
+            Ok(stamp)
+        },
+        Error(Capacity(c)) => Error(c),
+        Error(Closed) => Ok(0u64)
+    }
+}
+
+pub fn stop_fow_unit(take h: FowUnitHandle) -> u64 waits {
+    let FowUnitHandle(job_tx: take tx, unit_task: take ut, world_latest: take _w,
+        vis_latest: take _v) = take h
+    let _ = take tx
+    match task.join(take ut) {
+        Ok(n) => n,
+        _ => 0u64
+    }
+}

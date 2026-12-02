@@ -1,0 +1,15 @@
+// UDP send helper for hirsel.ai/netcode: sends one sealed datagram built by
+// `netcode.transport` through `host.udp_send`, refusing anything over the configured
+// datagram size.
+/// Sends `data` to `to` as one datagram. Refuses `data` longer than `max_datagram_bytes`
+/// with `Oversize` before touching the socket. `tx_scratch` is cleared and reused, so a
+/// caller that keeps it across calls sends without allocating.
+pub fn udp_send_one(mut sock: UdpSocket, to: Addr, max_datagram_bytes: u64, data: Bytes,
+    mut tx_scratch: List[UdpTx]) -> Result[u64, NetError] waits {
+    if list.len(data) > max_datagram_bytes {
+        return Error(Oversize(max: int.truncate(max_datagram_bytes)))
+    }
+    list.clear(mut tx_scratch)
+    let _ = list.push_within(mut tx_scratch, UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8))
+    host.udp_send(mut sock, data, tx_scratch, Never)
+}

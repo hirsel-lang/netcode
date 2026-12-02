@@ -1,0 +1,64 @@
+// Verification laws for hirsel.ai/netcode_io.
+// Each law names the bug it catches and checks against an independent oracle.
+fn empty_flat_world() -> netcode.fow.FlatVoxelWorld {
+    netcode.fow.FlatVoxelWorld(min_cx: 0i32, min_cy: 0i32, min_cz: 0i32, dim_x: 0u64, dim_y: 0u64,
+        dim_z: 0u64, chunk_count: 0u64, slot_grid: list.new(), occ_l0: list.new(),
+        occ_l1: list.new(), and_l1: list.new(), occ_l2: list.new(), and_l2: list.new(),
+        air_vis: list.new(), solid_sides: list.new(), homo_mat: list.new())
+}
+
+/// Fog of War unit law: a worker spawned with `fow_unit.spawn_fow_unit`, pumped once per
+/// slice from a `Latest[FowWorldSnapshot]`, publishes through `Latest[VisMatrix]` exactly
+/// the matrix and stamp that an in-process `netcode.fow` engine computes from the same
+/// snapshots, and `stop_fow_unit` reports every slice it ran.
+/// Catches: a unit that drops or reorders jobs, steps with a stale `now_ms` or entity list,
+/// publishes a matrix from the wrong slice, or never publishes.
+@test
+fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
+    let n = 64u64
+    let fcfg = netcode.fow.FowConfig(max_entities: n, fow_hz: 30u32, server_hz: 120u32,
+        persist_ms: 200u64, voxel_size_m: 0.5f32, look_ahead_s: 0.15f32, half_width_m: 0.4f32,
+        height_m: 1.8f32, max_air_chunk_radius: 6i32)
+    let flat = empty_flat_world()
+    let mut pcg = std.rand.new(422510u64, 23u64)
+    let mut entities: List[netcode.fow.FowEntity] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let mut e = netcode.fow.empty_fow_entity()
+        e.entity_id = int.truncate(i)
+        e.team = int.truncate(i % 3u64)
+        e.active = std.rand.below(mut pcg, 8u64) != 0u64
+        let px: i64 = int.truncate(std.rand.below(mut pcg, 200u64))
+        let pz: i64 = int.truncate(std.rand.below(mut pcg, 200u64))
+        e.pos_x = float.from_int(px)
+        e.pos_y = 1.0f32
+        e.pos_z = float.from_int(pz)
+        list.push(mut entities, e)
+    }
+    let world_latest = latest.new(arc.new(fow_unit.FowWorldSnapshot(world: shared.new(clone(flat)),
+        entities: clone(entities), now_ms: 1000u64)))
+    let vis_latest = latest.new(arc.new(netcode.fow.new_vis_matrix(n, false)))
+    let handle = result.unwrap(fow_unit.spawn_fow_unit(tasks, fcfg, world_latest, vis_latest))
+    let mut inline = netcode.fow.new_fow_engine(fcfg)
+    let mut all_equal = true
+    for s in 0u64 .. 8u64 {
+        let now_ms = 1000u64 + s * 9u64
+        // Deactivate and reactivate entities between slices so persistence state matters.
+        let flip = (s * 7u64) % n
+        entities[flip].active = !entities[flip].active
+        latest.publish(world_latest, arc.new(fow_unit.FowWorldSnapshot(world: shared.new(clone(
+            flat)), entities: clone(entities), now_ms)))
+        let stamp = result.unwrap(fow_unit.pump_fow_unit_once(handle))
+        let _ = netcode.fow.step_fow_slice(mut inline, flat, entities, now_ms)
+        let published = latest.read(vis_latest)
+        if stamp != now_ms || published.stamp_ms != inline.matrix.stamp_ms || published.bits !=
+            inline.matrix.bits {
+            all_equal = false
+        }
+    }
+    let slices_done = fow_unit.stop_fow_unit(take handle)
+    if all_equal && slices_done == 8u64 {
+        Ok(())
+    } else {
+        Error(())
+    }
+}

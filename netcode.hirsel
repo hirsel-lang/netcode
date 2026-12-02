@@ -4,8 +4,11 @@ pub fn version() -> String {
     "1.0.0"
 }
 
-pub fn server(cfg: types.NetConfig, cookie_k0: u64, cookie_k1: u64) -> transport.NetServer {
-    transport.new_net_server(cfg, cookie_k0, cookie_k1)
+/// Builds a server that owns the viewers in `viewers` (`0..max_entities` for one server that
+/// serves every viewer). Refuses a slice outside `0..max_entities` with `InvalidValue`.
+pub fn server(cfg: types.NetConfig, viewers: types.ViewerSlice, cookie_k0: u64, cookie_k1: u64) ->
+    Result[transport.NetServer, types.WireError] {
+    transport.new_net_server(cfg, viewers, cookie_k0, cookie_k1)
 }
 
 pub fn client(cfg: types.NetConfig, client_id: u16, conn_id: u16) -> transport.NetClient {

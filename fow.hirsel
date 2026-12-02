@@ -1,8 +1,8 @@
 // P1 Fog of War: Staggered-schedule enemy-only symmetric visibility engine over
 // hirsel.ai/voxel (A1 AND/OR pyramids + A3 face-pair air connectivity), using 8x8
 // bit-lane u64 ray bundles, velocity look-ahead box expansion, configurable visibility
-// persistence, Latest[T] world snapshots, and a separate worker unit publishing a
-// flat N x N visibility bit matrix that gates replication.
+// persistence, and a flat N x N visibility bit matrix that gates replication. This module
+// performs no effects; the worker unit lives in hirsel.ai/netcode_io.
 /// Caller-supplied Fog of War geometry and schedule configuration.
 pub type FowConfig: shareable + send + cross {
     max_entities: u64,
@@ -108,13 +108,6 @@ pub type FlatVoxelWorld: shareable + send + cross {
     air_vis: List[u16],
     solid_sides: List[u8],
     homo_mat: List[u8]
-}
-
-/// Snapshot published through `Latest[FowWorldSnapshot]` by the simulation unit.
-pub type FowWorldSnapshot: shareable + send + cross {
-    world: Shared[FlatVoxelWorld],
-    entities: List[FowEntity],
-    now_ms: u64
 }
 
 /// Flatten a `voxel.World` into a cache-hot, `shareable + cross` `FlatVoxelWorld` preserving
@@ -1002,7 +995,9 @@ pub type FowEngine: send + cross {
     last_vis_ms: List[u64],
     has_ever_vis: List[u8],
     matrix: VisMatrix,
-    pairs_tested_total: u64
+    pairs_tested_total: u64,
+    boxes: List[VoxelBox],
+    futs: List[(i32, i32, i32)]
 }
 
 pub fn new_fow_engine(cfg: FowConfig) -> FowEngine {
@@ -1017,13 +1012,23 @@ pub fn new_fow_engine(cfg: FowConfig) -> FowEngine {
     list.fill(mut last_vis_ms, pairs, 0u64)
     let mut has_ever_vis: List[u8] = list.with_capacity(pairs)
     list.fill(mut has_ever_vis, pairs, 0u8)
+    let mut boxes: List[VoxelBox] = list.with_capacity(n)
+    list.fill(mut boxes, n, empty_voxel_box())
+    let mut futs: List[(i32, i32, i32)] = list.with_capacity(n)
+    list.fill(mut futs, n, (0i32, 0i32, 0i32))
     FowEngine(cfg, slice_count: slices, current_slice: 0u64, last_vis_ms: take last_vis_ms,
-        has_ever_vis: take has_ever_vis, matrix: new_vis_matrix(n, true), pairs_tested_total: 0u64)
+        has_ever_vis: take has_ever_vis, matrix: new_vis_matrix(n, true), pairs_tested_total: 0u64,
+        boxes: take boxes, futs: take futs)
+}
+
+fn empty_voxel_box() -> VoxelBox noalloc {
+    VoxelBox(min_x: 0i32, min_y: 0i32, min_z: 0i32, max_x: 0i32, max_y: 0i32, max_z: 0i32)
 }
 
 /// Run one staggered visibility slice (enemy-only, symmetric, with `cfg.persist_ms` hysteresis).
 /// Precomputes air-safe velocity-expanded boxes once per entity (O(N)) and runs the 16-ray
-/// A1+A3 test on this slice's enemy pairs.
+/// A1+A3 test on this slice's enemy pairs. Box scratch lives on `eng`, so a call allocates
+/// nothing.
 pub fn step_fow_slice(mut eng: FowEngine, fw: FlatVoxelWorld, entities: List[FowEntity],
     now_ms: u64) -> u64 {
     let n = order.min(eng.cfg.max_entities, list.len(entities))
@@ -1031,16 +1036,13 @@ pub fn step_fow_slice(mut eng: FowEngine, fw: FlatVoxelWorld, entities: List[Fow
     let sc = eng.slice_count
     let mut tested: u64 = 0u64
     let mut pair_seq: u64 = 0u64
-    let mut boxes: List[VoxelBox] = list.with_capacity(n)
-    let mut futs: List[(i32, i32, i32)] = list.with_capacity(n)
     for i in 0u64 .. n {
         if entities[i].active {
-            list.push(mut boxes, entity_stationary_voxel_box(entities[i], eng.cfg))
-            list.push(mut futs, entity_future_head_air_safe(fw, entities[i], eng.cfg))
+            eng.boxes[i] = entity_stationary_voxel_box(entities[i], eng.cfg)
+            eng.futs[i] = entity_future_head_air_safe(fw, entities[i], eng.cfg)
         } else {
-            list.push(mut boxes, VoxelBox(min_x: 0i32, min_y: 0i32, min_z: 0i32, max_x: 0i32,
-                max_y: 0i32, max_z: 0i32))
-            list.push(mut futs, (0i32, 0i32, 0i32))
+            eng.boxes[i] = empty_voxel_box()
+            eng.futs[i] = (0i32, 0i32, 0i32)
         }
     }
     for i in 0u64 .. n {
@@ -1066,8 +1068,8 @@ pub fn step_fow_slice(mut eng: FowEngine, fw: FlatVoxelWorld, entities: List[Fow
             let p_ij = i * eng.cfg.max_entities + j
             let p_ji = j * eng.cfg.max_entities + i
             if in_slice {
-                let clear = test_pair_16_rays_boxes(fw, boxes[i], boxes[j], futs[i], futs[j],
-                    eng.cfg.max_air_chunk_radius)
+                let clear = test_pair_16_rays_boxes(fw, eng.boxes[i], eng.boxes[j], eng.futs[i],
+                    eng.futs[j], eng.cfg.max_air_chunk_radius)
                 tested += 1u64
                 if clear {
                     eng.last_vis_ms[p_ij] = now_ms
@@ -1095,109 +1097,4 @@ pub fn step_fow_slice(mut eng: FowEngine, fw: FlatVoxelWorld, entities: List[Fow
     eng.matrix.stamp_ms = now_ms
     eng.pairs_tested_total += tested
     tested
-}
-
-// ============================================================================
-// Separate-Unit + Latest[T] Fog of War Worker (CONC-13 + CONC-15)
-// ============================================================================
-pub type FowUnitJob: cross {
-    world: Shared[FlatVoxelWorld],
-    entities: List[FowEntity],
-    now_ms: u64,
-    reply: Client[VisMatrix]
-}
-
-type FowWorkerArg: cross {
-    cfg: FowConfig,
-    ready: Client[Client[FowUnitJob]]
-}
-
-fn fow_unit_main(take arg: FowWorkerArg) -> u64 waits {
-    let FowWorkerArg(cfg, ready: take ready_c) = take arg
-    let made: Result[(Client[FowUnitJob], Inbox[FowUnitJob]), Capacity] = conn.new(4u64,
-        bytes 16777216)
-    let Ok((take job_client, take job_inbox)) = take made else {
-        return 0u64
-    }
-    let _ = conn.send(ready_c, take job_client)
-    let mut eng = new_fow_engine(cfg)
-    let mut slices_run: u64 = 0u64
-    loop {
-        match conn.receive(job_inbox) {
-            Ok(take job) => {
-                let FowUnitJob(world: take w_shared, entities: take ents, now_ms, reply: take rep) =
-                    take job
-                let _ = step_fow_slice(mut eng, w_shared, ents, now_ms)
-                slices_run += 1u64
-                let out = VisMatrix(max_entities: eng.matrix.max_entities,
-                    words_per_row: eng.matrix.words_per_row, bits: clone(eng.matrix.bits),
-                    stamp_ms: eng.matrix.stamp_ms)
-                let _ = conn.send(rep, take out)
-            },
-            Error(Closed) => break,
-            Error(Capacity(_)) => break
-        }
-    }
-    slices_run
-}
-
-/// Handle to a running separate-unit Fog of War worker backed by `Latest[FowWorldSnapshot]`
-/// and publishing `Latest[VisMatrix]`.
-pub type FowUnitHandle {
-    job_tx: Client[FowUnitJob],
-    unit_task: Task[u64],
-    world_latest: Latest[FowWorldSnapshot],
-    vis_latest: Latest[VisMatrix]
-}
-
-/// Spawn the P1 Fog of War worker in a separate unit (`task.spawn_unit`), wired to read
-/// the world through `Latest[FowWorldSnapshot]` and publish results to `Latest[VisMatrix]`.
-pub fn spawn_fow_unit(tasks: Tasks, cfg: FowConfig, world_latest: Latest[FowWorldSnapshot],
-    vis_latest: Latest[VisMatrix]) -> Result[FowUnitHandle, Capacity] waits {
-    let ready_res: Result[(Client[Client[FowUnitJob]], Inbox[Client[FowUnitJob]]), Capacity] =
-        conn.new(1u64, bytes 4096)
-    let (take ready_tx, take ready_rx) = ready_res?
-    let arg = FowWorkerArg(cfg, ready: take ready_tx)
-    let unit_task = match task.spawn_unit(tasks, bytes 67108864, take arg, fow_unit_main) {
-        Ok(take t) => take t,
-        Error((cap, _)) => return Error(cap)
-    }
-    let Ok(take job_tx) = conn.receive(ready_rx) else {
-        return Error(Capacity(requested: 0u64, available: 0u64))
-    }
-    Ok(FowUnitHandle(job_tx: take job_tx, unit_task: take unit_task, world_latest: latest.handle(
-        world_latest), vis_latest: latest.handle(vis_latest)))
-}
-
-/// Read the latest world snapshot from `Latest[FowWorldSnapshot]`, dispatch one staggered
-/// visibility slice to the separate FOW unit, and publish the resulting `VisMatrix` to
-/// `Latest[VisMatrix]`.
-pub fn pump_fow_unit_once(h: FowUnitHandle) -> Result[u64, Capacity] waits {
-    let snap = latest.read(h.world_latest)
-    let shared_world: Shared[FlatVoxelWorld] = clone(snap.world)
-    let rep_res: Result[(Client[VisMatrix], Inbox[VisMatrix]), Capacity] = conn.new(1u64,
-        bytes 1048576)
-    let (take rep_tx, take rep_rx) = rep_res?
-    let job = FowUnitJob(world: take shared_world, entities: clone(snap.entities),
-        now_ms: snap.now_ms, reply: take rep_tx)
-    let _ = conn.send(h.job_tx, take job)
-    match conn.receive(rep_rx) {
-        Ok(take mat) => {
-            let stamp = mat.stamp_ms
-            latest.publish(h.vis_latest, arc.new(take mat))
-            Ok(stamp)
-        },
-        Error(Capacity(c)) => Error(c),
-        Error(Closed) => Ok(0u64)
-    }
-}
-
-pub fn stop_fow_unit(take h: FowUnitHandle) -> u64 waits {
-    let FowUnitHandle(job_tx: take tx, unit_task: take ut, world_latest: take _w,
-        vis_latest: take _v) = take h
-    let _ = take tx
-    match task.join(take ut) {
-        Ok(n) => n,
-        _ => 0u64
-    }
 }
