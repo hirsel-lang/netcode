@@ -1982,6 +1982,13 @@ fn law_yojimbo_authenticated_block() -> Result[(), ()] {
 // the checkpoint position plus 6 m/s at 60 ticks/s on the X axis.
 @test
 fn law_ggpo_delayed_checkpoint() -> Result[(), ()] {
+    for seed in[29u64, 193u64] {
+        ggpo_delayed_checkpoint(seed)
+    }
+    Ok(())
+}
+
+fn ggpo_delayed_checkpoint(seed: u64) {
     let mut cfg = test_config_254()
     cfg.max_entities = 4u64
     let mut srv = full_server(cfg, 23u64, 24u64)
@@ -2004,18 +2011,56 @@ fn law_ggpo_delayed_checkpoint() -> Result[(), ()] {
     let mut checkpoint = types.empty_own_player_state()
     checkpoint.ack_input_tick = 5u32
     checkpoint.pos_x_mm = 3000i32
-    let ks = make_bot_kinematics(cfg.max_entities, 4u64, 5u32)
-    srv.server_tick = 5u32
-    baseline.begin_world_tick(mut srv.world_ring, 5u32)
-    let (seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16,
-        83333335u64, checkpoint, ks, list.new(), false, 4u64))
-    let _ = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq))
-    let (outer, _) = result.unwrap(wire.open_packet(c_open, mut cli.replay, cfg.max_datagram_bytes,
-        srv.scratch.sealed, b"", mut plain))
-    let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, outer.pkt_seq,
-        200000004u64, plain, scoped fn(auth: types.OwnPlayerState, inputs: input.ClientInputRing) {
-        assert(predict.reconcile_authoritative(mut predictor, auth, inputs, 1.0f32))
-    }))
+    // Send eight copies of the checkpoint in distinct authenticated snapshots.
+    // Drop one and duplicate another. Seeded jitter changes the arrival order.
+    let mut random = std.rand.new(seed, 1u64)
+    let lost = std.rand.below(mut random, 8u64)
+    let duplicate = (lost + 3u64) % 8u64
+    let mut packets: List[Bytes] = list.with_capacity(8)
+    let mut arrival: Inline[u64, 8] =[0u64; 8]
+    for i in 0u64 .. 8u64 {
+        let tick: u32 = int.truncate(5u64 + i)
+        let ks = make_bot_kinematics(cfg.max_entities, 4u64, tick)
+        srv.server_tick = tick
+        baseline.begin_world_tick(mut srv.world_ring, tick)
+        let (seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16, (5u64 +
+            i) * 16666667u64, checkpoint, ks, list.new(), false, 4u64))
+        let _ = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq))
+        list.push(mut packets, clone(srv.scratch.sealed))
+        arrival[i] = if i == lost {
+            64u64
+        } else {
+            std.rand.below(mut random, 32u64)
+        }
+    }
+    let mut applied = 0u64
+    let mut replays = 0u64
+    for jitter in 0u64 .. 32u64 {
+        for i in 0u64 .. 8u64 {
+            if arrival[i] != jitter {
+                continue
+            }
+            let now_ns = 200000004u64 + jitter * 1000000u64
+            let (outer, _) = result.unwrap(wire.open_packet(c_open, mut cli.replay,
+                cfg.max_datagram_bytes, packets[i], b"", mut plain))
+            let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, outer.pkt_seq,
+                now_ns, plain, scoped fn(auth: types.OwnPlayerState,
+                inputs: input.ClientInputRing) {
+                if predict.reconcile_authoritative(mut predictor, auth, inputs, 1.0f32) {
+                    replays += 1u64
+                }
+            }))
+            applied += 1u64
+            if i == duplicate {
+                match wire.open_packet(c_open, mut cli.replay, cfg.max_datagram_bytes, packets[i],
+                    b"", mut plain) {
+                    Error(ReplayRejected) => (),
+                    _ => fail("duplicate checkpoint passed packet replay protection"),
+                }
+            }
+        }
+    }
+    assert(applied == 7u64 && replays == 1u64)
     for t in 5u32 ..= 12u32 {
         let tick: u64 = int.widen(t)
         let slot = tick & types.RING_MASK
@@ -2026,9 +2071,4 @@ fn law_ggpo_delayed_checkpoint() -> Result[(), ()] {
         assert(float.eq(s.pos_z, 0.0f32))
     }
     assert(predictor.rollback_count == 1u64 && predictor.replayed_ticks == 7u64)
-    match wire.open_packet(c_open, mut cli.replay, cfg.max_datagram_bytes, srv.scratch.sealed, b"",
-        mut plain) {
-        Error(ReplayRejected) => Ok(()),
-        _ => Error(()),
-    }
 }
