@@ -1,0 +1,474 @@
+// Mechanism 7 / Integrated Transport: Zero-allocation Server & Client packet builders
+// configured strictly via caller NetConfig, using hirsel.ai/bitpack (`write_symbol`/
+// `read_symbol`), per-channel budgets, AEAD sealing via packet.Sealer/Opener, and
+// batched host.udp_send / host.udp_recv.
+pub type ServerPeer: send + cross {
+    active: bool,
+    client_id: u16,
+    conn_id: u16,
+    peer_addr: Addr,
+    next_send_seq: u32,
+    replay: wire.ReplayProtector,
+    ack_tracker: wire.SequenceAckTracker,
+    input_ring: input.ServerInputRing,
+    queue_mon: clock.ServerQueueMonitor,
+    srtt_ns: u64,
+    ch0_queue: Inline[types.ControlEvent, 8],
+    ch0_count: u8,
+    has_ch1_frag: bool,
+    ch1_frag: types.BlockFragment,
+    bytes_sent_total: u64,
+    packets_sent_total: u64,
+    packets_recv_total: u64
+}
+
+pub fn empty_server_peer(client_id: u16) -> ServerPeer noalloc {
+    ServerPeer(active: false, client_id, conn_id: client_id + 1u16, peer_addr: Addr(
+        ip: net.LOCALHOST_V4, port: 0u16), next_send_seq: 1u32, replay: wire.new_replay_protector(),
+        ack_tracker: wire.new_seq_ack_tracker(), input_ring: input.new_server_input_ring(),
+        queue_mon: clock.new_server_queue_monitor(), srtt_ns: 60000000u64,
+        ch0_queue: [types.empty_control_event(); 8], ch0_count: 0u8, has_ch1_frag: false,
+        ch1_frag: types.empty_block_fragment(), bytes_sent_total: 0u64, packets_sent_total: 0u64,
+        packets_recv_total: 0u64)
+}
+
+pub type PacketScratch: send {
+    plain: Bytes,
+    entity_tmp: Bytes,
+    sealed: Bytes,
+    empty_extra: Bytes,
+    chosen_ids: List[u16],
+    chosen_modes: List[u8],
+    chosen_tags: List[u8]
+}
+
+pub fn new_packet_scratch(cfg: types.NetConfig) -> PacketScratch {
+    let per_pkt = types.max_entities_per_packet(cfg)
+    let mut chosen_ids: List[u16] = list.with_capacity(per_pkt)
+    list.fill(mut chosen_ids, per_pkt, 0u16)
+    let mut chosen_modes: List[u8] = list.with_capacity(per_pkt)
+    list.fill(mut chosen_modes, per_pkt, 0u8)
+    let mut chosen_tags: List[u8] = list.with_capacity(per_pkt)
+    list.fill(mut chosen_tags, per_pkt, 0u8)
+    PacketScratch(plain: list.with_capacity(cfg.max_datagram_bytes), entity_tmp: list.with_capacity(
+        64u64), sealed: list.with_capacity(cfg.max_datagram_bytes), empty_extra: list.with_capacity(
+        0u64), chosen_ids: take chosen_ids, chosen_modes: take chosen_modes,
+        chosen_tags: take chosen_tags)
+}
+
+/// Pre-allocated multiplayer server replication engine sized from caller `NetConfig`.
+pub type NetServer: send {
+    config: types.NetConfig,
+    server_tick: u32,
+    cookie_k0: u64,
+    cookie_k1: u64,
+    peers: List[ServerPeer],
+    world_ring: baseline.WorldSnapshotRing,
+    baselines: baseline.ServerBaselines,
+    scheduler: priority.PriorityScheduler,
+    scratch: PacketScratch
+}
+
+pub fn new_net_server(cfg: types.NetConfig, cookie_k0: u64, cookie_k1: u64) -> NetServer {
+    let mut peers: List[ServerPeer] = list.with_capacity(cfg.max_entities)
+    for i in 0u64 .. cfg.max_entities {
+        list.push(mut peers, empty_server_peer(int.truncate(i)))
+    }
+    NetServer(config: cfg, server_tick: 0u32, cookie_k0, cookie_k1, peers: take peers,
+        world_ring: baseline.new_world_snapshot_ring(cfg.max_entities),
+        baselines: baseline.new_server_baselines(cfg), scheduler: priority.new_priority_scheduler(
+        cfg), scratch: new_packet_scratch(cfg))
+}
+
+pub fn activate_peer(mut srv: NetServer, client_id: u16, conn_id: u16, peer_addr: Addr) noalloc {
+    let idx: u64 = int.widen(client_id)
+    if idx >= srv.config.max_entities {
+        return
+    }
+    let mut p = empty_server_peer(client_id)
+    p.active = true
+    p.conn_id = conn_id
+    p.peer_addr = peer_addr
+    srv.peers[idx] = p
+    baseline.reset_viewer_baselines(mut srv.baselines, client_id)
+}
+
+pub fn queue_control_event(mut srv: NetServer, client_id: u16, ev: types.ControlEvent) ->
+    bool noalloc {
+    let idx: u64 = int.widen(client_id)
+    if idx >= srv.config.max_entities {
+        return false
+    }
+    let c: u64 = int.widen(srv.peers[idx].ch0_count)
+    if c >= 8u64 {
+        return false
+    }
+    srv.peers[idx].ch0_queue[c] = ev
+    srv.peers[idx].ch0_count = int.truncate(c + 1u64)
+    true
+}
+
+pub fn queue_block_fragment(mut srv: NetServer, client_id: u16, frag: types.BlockFragment) noalloc {
+    let idx: u64 = int.widen(client_id)
+    if idx < srv.config.max_entities {
+        srv.peers[idx].ch1_frag = frag
+        srv.peers[idx].has_ch1_frag = true
+    }
+}
+
+/// Ingest a plaintext client input packet (after AEAD open_packet) on the server.
+pub fn server_handle_input_payload(mut srv: NetServer, client_id: u16, pkt_seq: u32,
+    peer_addr: Addr, now_ns: u64, plain: Bytes) -> Result[u64, types.WireError] {
+    let idx: u64 = int.widen(client_id)
+    if idx >= srv.config.max_entities {
+        return Error(InvalidValue)
+    }
+    let mut r = bitpack.reader(plain)
+    let ack_hdr = wire.read_ack_header(mut r, pkt_seq)?
+    let bundle = wire.read_input_bundle(mut r, srv.config.max_entities)?
+    srv.peers[idx].peer_addr = peer_addr
+    srv.peers[idx].packets_recv_total += 1u64
+    wire.record_received_seq(mut srv.peers[idx].ack_tracker, pkt_seq, now_ns)
+    clock.note_client_packet_arrival(mut srv.peers[idx].queue_mon, now_ns)
+    let _ = baseline.process_ack_window(mut srv.baselines, srv.world_ring, client_id,
+        srv.server_tick, ack_hdr.ack, ack_hdr.ack_bits)
+    if bundle.nack_count > 0u8 {
+        baseline.apply_nack_ids(mut srv.baselines, client_id, bundle.nack_count, bundle.nack_ids)
+    }
+    input.ingest_bundle(mut srv.peers[idx].input_ring, srv.server_tick, bundle)
+}
+
+fn measure_entity_bits(mut scratch: PacketScratch, max_entities: u64, eid: u16, mode: u8, tag: u8,
+    cur: types.NetEntityState, base: types.NetEntityState) -> Result[u64, types.WireError] {
+    let empty: Bytes = list.new()
+    let mut moved = replace(mut scratch.entity_tmp, take empty)
+    list.clear(mut moved)
+    let mut w = bitpack.writer_on(take moved)
+    let res = wire.write_entity_record(mut w, max_entities, eid, mode, tag, cur, base)
+    let bits = bitpack.bits_written(w)
+    scratch.entity_tmp = bitpack.finish(take w)
+    match res {
+        Ok(()) => Ok(bits),
+        Error(e) => Error(e)
+    }
+}
+
+/// Build one plaintext snapshot payload for `client_id` within `cfg.max_datagram_bytes`
+/// and the client's token bucket. Zero heap allocation under `bound bytes 0`.
+pub fn server_build_snapshot_plain(mut srv: NetServer, client_id: u16, now_ns: u64,
+    own_state: types.OwnPlayerState, kinematics: List[priority.EntityKinematics], vis_matrix: List[
+    u64], use_fow: bool, entity_count: u64) -> Result[(u32, u64, u64), types.WireError] {
+    let idx: u64 = int.widen(client_id)
+    if idx >= srv.config.max_entities || !srv.peers[idx].active {
+        return Ok((0u32, 0u64, 0u64))
+    }
+    let avail_wire = priority.refill_bucket(mut srv.scheduler.buckets[idx], now_ns)
+    let wire_cap = order.min(avail_wire, srv.config.max_datagram_bytes)
+    if wire_cap < 96u64 {
+        return Ok((0u32, 0u64, 0u64))
+    }
+    let max_plain: u64 = wire_cap - types.OUTER_HEADER_BYTES - types.AEAD_TAG_BYTES
+    let max_plain_bits: u64 = max_plain * 8u64
+    let seq = srv.peers[idx].next_send_seq
+    srv.peers[idx].next_send_seq = int.wrapping_add(seq, 1u32)
+    let ack_hdr = wire.build_ack_header(srv.peers[idx].ack_tracker, now_ns)
+    let (avg_q4, starved_bits, _) = clock.queue_telemetry(srv.peers[idx].queue_mon)
+    let (sel_len, duel_len) = priority.schedule_viewer_tick(mut srv.scheduler, client_id,
+        srv.server_tick, kinematics, vis_matrix, use_fow, entity_count)
+    let pending_ch0: u64 = int.widen(srv.peers[idx].ch0_count)
+    let ch0_count = order.min(pending_ch0, srv.config.ch0_budget_bytes / 16u64)
+    let ch1_plen: u64 = int.widen(srv.peers[idx].ch1_frag.payload_len)
+    let ch1_active = srv.peers[idx].has_ch1_frag && (ch1_plen + 5u64) <= srv.config.ch1_budget_bytes
+    // Measure fixed prefix bits using preallocated srv.scratch.plain.
+    let empty1: Bytes = list.new()
+    let mut measure_buf = replace(mut srv.scratch.plain, take empty1)
+    list.clear(mut measure_buf)
+    let mut wm = bitpack.writer_on(take measure_buf)
+    let mres1 = wire.write_ack_header(mut wm, seq, ack_hdr)
+    let mres2 = wire.write_snapshot_header(mut wm, types.SnapshotHeader(
+        server_tick: srv.server_tick, input_queue_q4: avg_q4, input_starved_bits: starved_bits,
+        duel_count: int.truncate(duel_len), entity_count: 0u8))
+    let mres3 = wire.write_own_player_state(mut wm, own_state)
+    let mres4 = wire.write_sym(mut wm, ch0_count, bitpack.model(int.widen(types.MODEL_CH_COUNT),
+        15u64))
+    let mres5 = wire.write_sym(mut wm, if ch1_active {
+        1u64
+    } else {
+        0u64
+    }, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64))
+    let fixed_bits = bitpack.bits_written(wm) + ch0_count * 128u64 + (if ch1_active {
+        (ch1_plen + 5u64) * 8u64
+    } else {
+        0u64
+    })
+    srv.scratch.plain = bitpack.finish(take wm)
+    let _ = mres1?
+    let _ = mres2?
+    let _ = mres3?
+    let _ = mres4?
+    let _ = mres5?
+    let mut rem_bits: u64 = if max_plain_bits > fixed_bits + 8u64 {
+        max_plain_bits - fixed_bits - 8u64
+    } else {
+        0u64
+    }
+    let max_per_pkt = srv.baselines.max_per_pkt
+    let mut chosen_count: u64 = 0
+    for i in 0u64 .. sel_len {
+        if chosen_count >= max_per_pkt || rem_bits < types.MIN_ENTITY_DELTA_BYTES * 8u64 {
+            break
+        }
+        let cand = srv.scheduler.scratch_selected[i]
+        let eid = cand.entity_id
+        let cur_state = match baseline.get_world_entity(srv.world_ring, srv.server_tick, eid) {
+            Some(st) => st,
+            None => continue
+        }
+        let (is_full, base_tag, base_st) = baseline.select_baseline(srv.baselines, client_id, eid)
+        let mode: u8 = if is_full {
+            types.DELTA_FULL_STATE
+        } else if cand.is_duel {
+            types.DELTA_DUEL_FROM_ACKED
+        } else {
+            types.DELTA_FROM_ACKED
+        }
+        let ebits = measure_entity_bits(mut srv.scratch, srv.config.max_entities, eid, mode,
+            base_tag, cur_state, base_st)?
+        if ebits <= rem_bits {
+            srv.scratch.chosen_ids[chosen_count] = eid
+            srv.scratch.chosen_modes[chosen_count] = mode
+            srv.scratch.chosen_tags[chosen_count] = base_tag
+            chosen_count += 1u64
+            rem_bits -= ebits
+        }
+    }
+    // Emit final bitpack stream into preallocated srv.scratch.plain.
+    let empty2: Bytes = list.new()
+    let mut out_buf = replace(mut srv.scratch.plain, take empty2)
+    list.clear(mut out_buf)
+    let mut w = bitpack.writer_on(take out_buf)
+    let r1 = wire.write_ack_header(mut w, seq, ack_hdr)
+    let r2 = wire.write_snapshot_header(mut w, types.SnapshotHeader(server_tick: srv.server_tick,
+        input_queue_q4: avg_q4, input_starved_bits: starved_bits, duel_count: int.truncate(
+        duel_len), entity_count: int.truncate(chosen_count)))
+    let r3 = wire.write_own_player_state(mut w, own_state)
+    let r4 = wire.write_sym(mut w, ch0_count, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64))
+    let r5 = wire.write_sym(mut w, if ch1_active {
+        1u64
+    } else {
+        0u64
+    }, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64))
+    for i in 0u64 .. ch0_count {
+        let _ = wire.write_control_event(mut w, srv.peers[idx].ch0_queue[i])
+    }
+    if ch1_active {
+        let _ = wire.write_block_fragment(mut w, srv.peers[idx].ch1_frag)
+    }
+    baseline.begin_sent_manifest(mut srv.baselines, client_id, seq, srv.server_tick)
+    for i in 0u64 .. chosen_count {
+        let eid = srv.scratch.chosen_ids[i]
+        let mode = srv.scratch.chosen_modes[i]
+        let tag = srv.scratch.chosen_tags[i]
+        let (_, _, base_st) = baseline.select_baseline(srv.baselines, client_id, eid)
+        let cur_st = match baseline.get_world_entity(srv.world_ring, srv.server_tick, eid) {
+            Some(st) => st,
+            None => types.empty_entity_state()
+        }
+        let _ = wire.write_entity_record(mut w, srv.config.max_entities, eid, mode, tag, cur_st,
+            base_st)
+        baseline.record_sent_entity(mut srv.baselines, client_id, seq, eid)
+        priority.mark_entity_sent(mut srv.scheduler, client_id, eid, srv.server_tick)
+    }
+    srv.scratch.plain = bitpack.finish(take w)
+    let _ = r1?
+    let _ = r2?
+    let _ = r3?
+    let _ = r4?
+    let _ = r5?
+    if ch0_count > 0u64 {
+        let rem = pending_ch0 - ch0_count
+        for i in 0u64 .. rem {
+            srv.peers[idx].ch0_queue[i] = srv.peers[idx].ch0_queue[i + ch0_count]
+        }
+        srv.peers[idx].ch0_count = int.truncate(rem)
+    }
+    if ch1_active {
+        srv.peers[idx].has_ch1_frag = false
+    }
+    let plain_len = list.len(srv.scratch.plain)
+    let wire_len = types.OUTER_HEADER_BYTES + plain_len + types.AEAD_TAG_BYTES
+    if wire_len > srv.config.max_datagram_bytes {
+        return Error(Oversize)
+    }
+    priority.spend_bucket(mut srv.scheduler.buckets[idx], wire_len)
+    srv.peers[idx].bytes_sent_total += wire_len
+    srv.peers[idx].packets_sent_total += 1u64
+    Ok((seq, plain_len, chosen_count))
+}
+
+pub fn server_seal_snapshot(mut srv: NetServer, mut sealer: packet.Sealer, client_id: u16,
+    pkt_seq: u32) -> Result[u64, types.WireError] {
+    let idx: u64 = int.widen(client_id)
+    let hdr = types.PacketOuterHeader(pkt_type: types.PKT_SNAPSHOT, conn_id: srv.peers[idx].conn_id,
+        pkt_seq)
+    wire.seal_packet(mut sealer, hdr, int.widen(pkt_seq), srv.config.max_datagram_bytes,
+        srv.scratch.plain, srv.scratch.empty_extra, mut srv.scratch.sealed)
+}
+
+/// Client-side preallocated replication engine sized from caller `NetConfig`.
+pub type NetClient: send {
+    config: types.NetConfig,
+    client_id: u16,
+    conn_id: u16,
+    client_tick: u32,
+    next_send_seq: u32,
+    sent_times_ns: Inline[u64, 64],
+    sent_seqs: Inline[u32, 64],
+    replay: wire.ReplayProtector,
+    ack_tracker: wire.SequenceAckTracker,
+    clock_ctrl: clock.ClockController,
+    input_ring: input.ClientInputRing,
+    baselines: baseline.ClientBaselines,
+    predictor: predict.ClientPredictor,
+    remotes: List[predict.RemoteInterpBuffer],
+    reassembler: wire.BlockReassembler,
+    last_server_tick: u32,
+    scratch: PacketScratch,
+    ch0_received: u64,
+    ch1_completed: u64,
+    nack_triggers: u64
+}
+
+pub fn new_net_client(cfg: types.NetConfig, client_id: u16, conn_id: u16) -> NetClient {
+    let mut remotes: List[predict.RemoteInterpBuffer] = list.with_capacity(cfg.max_entities)
+    list.fill(mut remotes, cfg.max_entities, predict.empty_remote_interp_buffer())
+    NetClient(config: cfg, client_id, conn_id, client_tick: 0u32, next_send_seq: 1u32,
+        sent_times_ns: [0u64; 64], sent_seqs: [0u32; 64], replay: wire.new_replay_protector(),
+        ack_tracker: wire.new_seq_ack_tracker(), clock_ctrl: clock.new_clock_controller(
+        cfg.tick_hz), input_ring: input.new_client_input_ring(),
+        baselines: baseline.new_client_baselines(cfg.max_entities),
+        predictor: predict.new_client_predictor(cfg.tick_hz), remotes: take remotes,
+        reassembler: wire.new_block_reassembler(), last_server_tick: 0u32,
+        scratch: new_packet_scratch(cfg), ch0_received: 0u64, ch1_completed: 0u64,
+        nack_triggers: 0u64)
+}
+
+pub fn client_step_and_build_input(mut cli: NetClient, now_ns: u64, raw_cmd: types.InputCmd,
+    interp_tick_offset: u8, interp_frac: u8) -> Result[(u32, u64), types.WireError] {
+    cli.client_tick = int.wrapping_add(cli.client_tick, 1u32)
+    let mut cmd = raw_cmd
+    cmd.tick = cli.client_tick
+    let merged = input.push_client_cmd(mut cli.input_ring, cmd)
+    let _ = predict.predict_tick(mut cli.predictor, merged)
+    for i in 0u64 .. cli.config.max_entities {
+        if cli.remotes[i].count > 0u8 {
+            let mut rb = cli.remotes[i]
+            predict.step_remote_delay_slew(mut rb)
+            cli.remotes[i] = rb
+        }
+    }
+    let seq = cli.next_send_seq
+    cli.next_send_seq = int.wrapping_add(seq, 1u32)
+    let s64: u64 = int.widen(seq)
+    let slot = s64 & types.RING_MASK
+    cli.sent_seqs[slot] = seq
+    cli.sent_times_ns[slot] = now_ns
+    let ack_hdr = wire.build_ack_header(cli.ack_tracker, now_ns)
+    let (ncount, nids) = baseline.collect_nacks(cli.baselines)
+    let bundle = input.build_input_bundle(cli.input_ring, interp_tick_offset, interp_frac, ncount,
+        nids)
+    let empty: Bytes = list.new()
+    let mut out_buf = replace(mut cli.scratch.plain, take empty)
+    list.clear(mut out_buf)
+    let mut w = bitpack.writer_on(take out_buf)
+    let r1 = wire.write_ack_header(mut w, seq, ack_hdr)
+    let r2 = wire.write_input_bundle(mut w, cli.config.max_entities, bundle)
+    cli.scratch.plain = bitpack.finish(take w)
+    let _ = r1?
+    let _ = r2?
+    Ok((seq, list.len(cli.scratch.plain)))
+}
+
+pub fn client_seal_input(mut cli: NetClient, mut sealer: packet.Sealer, pkt_seq: u32) -> Result[u64,
+    types.WireError] {
+    let hdr = types.PacketOuterHeader(pkt_type: types.PKT_INPUT, conn_id: cli.conn_id, pkt_seq)
+    wire.seal_packet(mut sealer, hdr, int.widen(pkt_seq), cli.config.max_datagram_bytes,
+        cli.scratch.plain, cli.scratch.empty_extra, mut cli.scratch.sealed)
+}
+
+pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: u64,
+    render_alpha: f32, plain: Bytes) -> Result[(types.SnapshotHeader, clock.ClockAction),
+    types.WireError] {
+    wire.record_received_seq(mut cli.ack_tracker, pkt_seq, now_ns)
+    let mut r = bitpack.reader(plain)
+    let ack_hdr = wire.read_ack_header(mut r, pkt_seq)?
+    let snap_hdr = wire.read_snapshot_header(mut r)?
+    let own = wire.read_own_player_state(mut r)?
+    let ch0_count = wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64))?
+    let has_ch1 = wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64))? !=
+        0u64
+    for _ in 0u64 .. ch0_count {
+        let _ = wire.read_control_event(mut r)?
+        cli.ch0_received += 1u64
+    }
+    if has_ch1 {
+        let frag = wire.read_block_fragment(mut r)?
+        if wire.ingest_block_fragment(mut cli.reassembler, frag) {
+            cli.ch1_completed += 1u64
+        }
+    }
+    let ent_count: u64 = int.widen(snap_hdr.entity_count)
+    for _ in 0u64 .. ent_count {
+        let (rec, base_ok) = wire.read_entity_record(mut r, cli.baselines)?
+        if rec.delta_mode == types.DELTA_REMOVE {
+            baseline.remove_client_entity(mut cli.baselines, rec.entity_id)
+        } else if base_ok {
+            baseline.commit_client_entity(mut cli.baselines, snap_hdr.server_tick, rec.entity_id,
+                rec.state)
+            let ei: u64 = int.widen(rec.entity_id)
+            let mut rb = cli.remotes[ei]
+            predict.push_remote_sample(mut rb, snap_hdr.server_tick, rec.state, rec.delta_mode ==
+                types.DELTA_DUEL_FROM_ACKED)
+            cli.remotes[ei] = rb
+        } else {
+            baseline.set_nack(mut cli.baselines, rec.entity_id)
+            cli.nack_triggers += 1u64
+        }
+    }
+    input.note_server_ack_input(mut cli.input_ring, own.ack_input_tick)
+    let _ = predict.reconcile_authoritative(mut cli.predictor, own, cli.input_ring, render_alpha)
+    let ack64: u64 = int.widen(ack_hdr.ack)
+    let ack_slot = ack64 & types.RING_MASK
+    let has_send_t = cli.sent_seqs[ack_slot] == ack_hdr.ack && ack_hdr.ack != 0u32
+    let send_ns = if has_send_t {
+        cli.sent_times_ns[ack_slot]
+    } else {
+        0u64
+    }
+    let action = clock.on_snapshot(mut cli.clock_ctrl, now_ns, send_ns, has_send_t,
+        ack_hdr.ack_hold_32us, snap_hdr.server_tick, snap_hdr.input_queue_q4,
+        snap_hdr.input_starved_bits)
+    match action {
+        InitialSnap(target_tick) => {
+            cli.client_tick = target_tick
+        },
+        HitchSnap(target_tick) => {
+            cli.client_tick = target_tick
+        },
+        Slew => {}
+    }
+    if snap_hdr.server_tick > cli.last_server_tick {
+        cli.last_server_tick = snap_hdr.server_tick
+    }
+    Ok((snap_hdr, action))
+}
+
+pub fn udp_send_one(mut sock: UdpSocket, to: Addr, max_datagram_bytes: u64, data: Bytes,
+    mut tx_scratch: List[UdpTx]) -> Result[u64, NetError] waits {
+    if list.len(data) > max_datagram_bytes {
+        return Error(Oversize(max: int.truncate(max_datagram_bytes)))
+    }
+    list.clear(mut tx_scratch)
+    let _ = list.push_within(mut tx_scratch, UdpTx(to, at: 0u64, len: list.len(data), ecn: 0u8))
+    host.udp_send(mut sock, data, tx_scratch, Never)
+}

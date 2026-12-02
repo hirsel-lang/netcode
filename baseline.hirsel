@@ -1,0 +1,372 @@
+// Mechanism 4: Global 64-tick world snapshot ring, per-(viewer, entity) acknowledged
+// baselines, 64-packet sent-manifest ring, burst-loss safe ACK processing, and client-side
+// 4-slot baseline ring with targeted NACK FullState recovery.
+// All capacities derive from caller NetConfig.max_entities and max_entities_per_packet.
+/// One sent packet manifest header (entity IDs live in flat `ServerBaselines.manifest_ids`).
+pub type SentManifestMeta: key + send + cross {
+    seq: u32,
+    sent_tick: u32,
+    acked: bool,
+    valid: bool,
+    entity_count: u16
+}
+
+pub fn empty_sent_manifest_meta() -> SentManifestMeta noalloc {
+    SentManifestMeta(seq: 0, sent_tick: 0, acked: false, valid: false, entity_count: 0)
+}
+
+/// Global 64-tick snapshot ring shared read-only across all viewers.
+pub type WorldSnapshotRing: send {
+    max_entities: u64,
+    tick_stamps: Inline[u32, 64],
+    valid: Inline[bool, 64],
+    states: Columns[types.NetEntityState]
+}
+
+pub fn new_world_snapshot_ring(max_entities: u64) -> WorldSnapshotRing {
+    let total = types.RING_SIZE * max_entities
+    let mut states: Columns[types.NetEntityState] = columns.with_capacity(total)
+    columns.fill(mut states, total, types.empty_entity_state())
+    WorldSnapshotRing(max_entities, tick_stamps: [0u32; 64], valid: [false; 64],
+        states: take states)
+}
+
+pub fn world_ring_index(max_entities: u64, tick: u32, entity_id: u16) -> u64 noalloc {
+    let t64: u64 = int.widen(tick)
+    let e64: u64 = int.widen(entity_id)
+    (t64 & types.RING_MASK) * max_entities + e64
+}
+
+pub fn begin_world_tick(mut ring: WorldSnapshotRing, tick: u32) noalloc {
+    let t64: u64 = int.widen(tick)
+    let slot = t64 & types.RING_MASK
+    ring.tick_stamps[slot] = tick
+    ring.valid[slot] = true
+}
+
+pub fn set_world_entity(mut ring: WorldSnapshotRing, tick: u32, entity_id: u16,
+    state: types.NetEntityState) {
+    let e64: u64 = int.widen(entity_id)
+    if e64 >= ring.max_entities {
+        return
+    }
+    let idx = world_ring_index(ring.max_entities, tick, entity_id)
+    let _ = columns.set(mut ring.states, idx, state)
+}
+
+pub fn get_world_entity(ring: WorldSnapshotRing, tick: u32, entity_id: u16) -> Option[
+    types.NetEntityState] {
+    let e64: u64 = int.widen(entity_id)
+    if e64 >= ring.max_entities {
+        return None
+    }
+    let t64: u64 = int.widen(tick)
+    let slot = t64 & types.RING_MASK
+    if !ring.valid[slot] || ring.tick_stamps[slot] != tick {
+        return None
+    }
+    columns.get(ring.states, world_ring_index(ring.max_entities, tick, entity_id))
+}
+
+/// Per-viewer acknowledged baseline state + 64-packet sent manifest ring on the server.
+pub type ServerBaselines: send {
+    max_entities: u64,
+    max_per_pkt: u64,
+    acked_states: Columns[types.NetEntityState],
+    acked_ticks: List[u32],
+    has_acked: List[u8],
+    force_full: List[u8],
+    manifests: List[SentManifestMeta],
+    manifest_ids: List[u16]
+}
+
+pub fn new_server_baselines(cfg: types.NetConfig) -> ServerBaselines {
+    let n = cfg.max_entities
+    let per_pkt = types.max_entities_per_packet(cfg)
+    let pairs = n * n
+    let mut acked_states: Columns[types.NetEntityState] = columns.with_capacity(pairs)
+    columns.fill(mut acked_states, pairs, types.empty_entity_state())
+    let mut acked_ticks: List[u32] = list.with_capacity(pairs)
+    list.fill(mut acked_ticks, pairs, 0u32)
+    let mut has_acked: List[u8] = list.with_capacity(pairs)
+    list.fill(mut has_acked, pairs, 0u8)
+    let mut force_full: List[u8] = list.with_capacity(pairs)
+    list.fill(mut force_full, pairs, 0u8)
+    let man_total = n * types.RING_SIZE
+    let mut manifests: List[SentManifestMeta] = list.with_capacity(man_total)
+    list.fill(mut manifests, man_total, empty_sent_manifest_meta())
+    let ids_total = man_total * per_pkt
+    let mut manifest_ids: List[u16] = list.with_capacity(ids_total)
+    list.fill(mut manifest_ids, ids_total, 0u16)
+    ServerBaselines(max_entities: n, max_per_pkt: per_pkt, acked_states: take acked_states,
+        acked_ticks: take acked_ticks, has_acked: take has_acked, force_full: take force_full,
+        manifests: take manifests, manifest_ids: take manifest_ids)
+}
+
+pub fn pair_index(max_entities: u64, viewer: u16, entity: u16) -> u64 noalloc {
+    let v64: u64 = int.widen(viewer)
+    let e64: u64 = int.widen(entity)
+    v64 * max_entities + e64
+}
+
+pub fn manifest_index(viewer: u16, seq: u32) -> u64 noalloc {
+    let v64: u64 = int.widen(viewer)
+    let s64: u64 = int.widen(seq)
+    v64 * types.RING_SIZE + (s64 & types.RING_MASK)
+}
+
+pub fn reset_viewer_baselines(mut b: ServerBaselines, viewer: u16) noalloc {
+    let v64: u64 = int.widen(viewer)
+    if v64 >= b.max_entities {
+        return
+    }
+    let base = v64 * b.max_entities
+    for e in 0u64 .. b.max_entities {
+        let idx = base + e
+        b.acked_ticks[idx] = 0u32
+        b.has_acked[idx] = 0u8
+        b.force_full[idx] = 0u8
+    }
+    let mbase = v64 * types.RING_SIZE
+    for s in 0u64 .. types.RING_SIZE {
+        b.manifests[mbase + s] = empty_sent_manifest_meta()
+    }
+}
+
+pub fn clear_viewer_entity_baseline(mut b: ServerBaselines, viewer: u16, entity: u16) noalloc {
+    let idx = pair_index(b.max_entities, viewer, entity)
+    b.acked_ticks[idx] = 0u32
+    b.has_acked[idx] = 0u8
+    b.force_full[idx] = 0u8
+}
+
+/// Apply targeted NACK entity IDs requesting FullState resyncs for specific entities.
+pub fn apply_nack_ids(mut b: ServerBaselines, viewer: u16, nack_count: u8, nack_ids: Inline[u16,
+    16]) noalloc {
+    let v64: u64 = int.widen(viewer)
+    if v64 >= b.max_entities {
+        return
+    }
+    let base = v64 * b.max_entities
+    let n: u64 = int.widen(nack_count)
+    let capped: u64 = if n > types.MAX_NACKS_PER_PACKET {
+        types.MAX_NACKS_PER_PACKET
+    } else {
+        n
+    }
+    for i in 0u64 .. capped {
+        let e64: u64 = int.widen(nack_ids[i])
+        if e64 < b.max_entities {
+            b.force_full[base + e64] = 1u8
+        }
+    }
+}
+
+pub fn begin_sent_manifest(mut b: ServerBaselines, viewer: u16, seq: u32, sent_tick: u32) noalloc {
+    let mi = manifest_index(viewer, seq)
+    b.manifests[mi] = SentManifestMeta(seq, sent_tick, acked: false, valid: true, entity_count: 0)
+}
+
+pub fn record_sent_entity(mut b: ServerBaselines, viewer: u16, seq: u32, entity: u16) noalloc {
+    let mi = manifest_index(viewer, seq)
+    let c: u64 = int.widen(b.manifests[mi].entity_count)
+    if c < b.max_per_pkt {
+        b.manifest_ids[mi * b.max_per_pkt + c] = entity
+        b.manifests[mi].entity_count = int.truncate(c + 1u64)
+    }
+}
+
+/// Read the `i`-th entity ID stored in manifest `mi`.
+pub fn manifest_entity_id(b: ServerBaselines, mi: u64, i: u64) -> u16 noalloc {
+    b.manifest_ids[mi * b.max_per_pkt + i]
+}
+
+/// Process an ACK for packet `seq` received from `viewer` (safe under burst-loss eviction).
+pub fn on_packet_acked(mut b: ServerBaselines, world: WorldSnapshotRing, viewer: u16,
+    current_server_tick: u32, seq: u32) -> u64 {
+    let mi = manifest_index(viewer, seq)
+    if !b.manifests[mi].valid || b.manifests[mi].seq != seq || b.manifests[mi].acked {
+        return 0u64
+    }
+    b.manifests[mi].acked = true
+    let sent_tick = b.manifests[mi].sent_tick
+    if current_server_tick < sent_tick || (current_server_tick - sent_tick) >= 64u32 {
+        return 0u64
+    }
+    let count: u64 = int.widen(b.manifests[mi].entity_count)
+    let id_base = mi * b.max_per_pkt
+    let mut updated: u64 = 0
+    for i in 0u64 .. count {
+        let e = b.manifest_ids[id_base + i]
+        let pi = pair_index(b.max_entities, viewer, e)
+        if b.has_acked[pi] == 0u8 || sent_tick > b.acked_ticks[pi] {
+            if let Some(st) = get_world_entity(world, sent_tick, e) {
+                let _ = columns.set(mut b.acked_states, pi, st)
+                b.acked_ticks[pi] = sent_tick
+                b.has_acked[pi] = 1u8
+                b.force_full[pi] = 0u8
+                updated += 1u64
+            }
+        }
+    }
+    updated
+}
+
+/// Process a 32-bit ACK window `(ack, ack_bits)` covering `[ack - 31 .. ack]`.
+pub fn process_ack_window(mut b: ServerBaselines, world: WorldSnapshotRing, viewer: u16,
+    current_server_tick: u32, ack: u32, ack_bits: u32) -> u64 {
+    let mut total: u64 = 0
+    for bit in 0u64 .. 32u64 {
+        let shift: u32 = int.truncate(bit)
+        let mask: u32 = 1u32 << shift
+        if (ack_bits & mask) != 0u32 && ack >= shift {
+            total += on_packet_acked(mut b, world, viewer, current_server_tick, ack - shift)
+        }
+    }
+    total
+}
+
+/// Select baseline for `(viewer, entity)`. Returns `(is_full, base_tick_tag, baseline_state)`.
+pub fn select_baseline(b: ServerBaselines, viewer: u16, entity: u16) -> (bool, u8,
+    types.NetEntityState) {
+    let pi = pair_index(b.max_entities, viewer, entity)
+    if b.has_acked[pi] == 0u8 || b.force_full[pi] != 0u8 {
+        (true, 0u8, types.empty_entity_state())
+    } else {
+        let tag: u8 = int.truncate(b.acked_ticks[pi] & 255u32)
+        let st = match columns.get(b.acked_states, pi) {
+            Some(v) => v,
+            None => types.empty_entity_state()
+        }
+        (false, tag, st)
+    }
+}
+
+/// Client-side 4-slot recent-state ring per entity + pending NACK queue.
+pub type ClientEntitySlot: send + cross {
+    ticks: Inline[u32, 4],
+    valid: Inline[bool, 4],
+    states: Inline[types.NetEntityState, 4],
+    cursor: u8,
+    latest_tick: u32,
+    in_scope: bool,
+    latest_state: types.NetEntityState
+}
+
+pub fn empty_client_entity_slot() -> ClientEntitySlot noalloc {
+    ClientEntitySlot(ticks: [0u32; 4], valid: [false; 4], states: [types.empty_entity_state(); 4],
+        cursor: 0, latest_tick: 0, in_scope: false, latest_state: types.empty_entity_state())
+}
+
+pub type ClientBaselines: send {
+    max_entities: u64,
+    entities: List[ClientEntitySlot],
+    nack_pending: List[u8]
+}
+
+pub fn new_client_baselines(max_entities: u64) -> ClientBaselines {
+    let mut entities: List[ClientEntitySlot] = list.with_capacity(max_entities)
+    list.fill(mut entities, max_entities, empty_client_entity_slot())
+    let mut nack_pending: List[u8] = list.with_capacity(max_entities)
+    list.fill(mut nack_pending, max_entities, 0u8)
+    ClientBaselines(max_entities, entities: take entities, nack_pending: take nack_pending)
+}
+
+pub fn set_nack(mut c: ClientBaselines, entity_id: u16) noalloc {
+    let e: u64 = int.widen(entity_id)
+    if e < c.max_entities {
+        c.nack_pending[e] = 1u8
+    }
+}
+
+pub fn clear_nack(mut c: ClientBaselines, entity_id: u16) noalloc {
+    let e: u64 = int.widen(entity_id)
+    if e < c.max_entities {
+        c.nack_pending[e] = 0u8
+    }
+}
+
+/// Collect up to 16 pending NACK entity IDs to attach to the next outgoing input bundle.
+pub fn collect_nacks(c: ClientBaselines) -> (u8, Inline[u16, 16]) noalloc {
+    let mut ids: Inline[u16, 16] =[0u16; 16]
+    let mut count: u64 = 0
+    for e in 0u64 .. c.max_entities {
+        if c.nack_pending[e] != 0u8 {
+            ids[count] = int.truncate(e)
+            count += 1u64
+            if count >= types.MAX_NACKS_PER_PACKET {
+                break
+            }
+        }
+    }
+    (int.truncate(count), ids)
+}
+
+pub fn find_client_baseline(c: ClientBaselines, entity_id: u16, base_tick_tag: u8) -> Option[
+    types.NetEntityState] noalloc {
+    let e: u64 = int.widen(entity_id)
+    if e >= c.max_entities {
+        return None
+    }
+    let slot = c.entities[e]
+    let mut best_tick: u32 = 0
+    let mut found = false
+    let mut best_state = types.empty_entity_state()
+    for i in 0u64 .. 4u64 {
+        let slot_tag: u8 = int.truncate(slot.ticks[i] & 255u32)
+        if slot.valid[i] && slot_tag == base_tick_tag {
+            if !found || slot.ticks[i] >= best_tick {
+                found = true
+                best_tick = slot.ticks[i]
+                best_state = slot.states[i]
+            }
+        }
+    }
+    if found {
+        Some(best_state)
+    } else {
+        None
+    }
+}
+
+pub fn commit_client_entity(mut c: ClientBaselines, server_tick: u32, entity_id: u16,
+    state: types.NetEntityState) noalloc {
+    let e: u64 = int.widen(entity_id)
+    if e >= c.max_entities {
+        return
+    }
+    let mut slot = c.entities[e]
+    let mut existing: u64 = 4
+    for i in 0u64 .. 4u64 {
+        if slot.valid[i] && slot.ticks[i] == server_tick {
+            existing = i
+            break
+        }
+    }
+    if existing < 4u64 {
+        slot.states[existing] = state
+    } else {
+        let cur64: u64 = int.widen(slot.cursor)
+        let idx: u64 = cur64 & 3u64
+        slot.ticks[idx] = server_tick
+        slot.valid[idx] = true
+        slot.states[idx] = state
+        slot.cursor = int.truncate((idx + 1u64) & 3u64)
+    }
+    if !slot.in_scope || server_tick >= slot.latest_tick {
+        slot.latest_tick = server_tick
+        slot.latest_state = state
+        slot.in_scope = true
+    }
+    c.entities[e] = slot
+    clear_nack(mut c, entity_id)
+}
+
+pub fn remove_client_entity(mut c: ClientBaselines, entity_id: u16) noalloc {
+    let e: u64 = int.widen(entity_id)
+    if e >= c.max_entities {
+        return
+    }
+    c.entities[e] = empty_client_entity_slot()
+    clear_nack(mut c, entity_id)
+}

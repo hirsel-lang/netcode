@@ -1,0 +1,359 @@
+// Mechanism 1: Server input-queue telemetry, outlier-clamped EWMA RTT/jitter estimator,
+// adaptive target input buffer depth, and discrete PI+D clock-slew controller.
+const PING_BUCKETS: u64 = 3
+
+const PING_BUCKET_SPAN_NS: u64 = 100000000
+
+const HANDSHAKE_PINGS: u32 = 3
+
+const HARD_SNAP_ERROR_TICKS: f64 = 16.0
+
+const HARD_SNAP_CONSEC: u32 = 3
+
+const DEADBAND_NEG: f64 = -0.35
+
+const DEADBAND_POS: f64 = 0.65
+
+const CONSEC_ERR_THRESHOLD: u32 = 3
+
+const KP: f64 = 0.004
+
+const KI: f64 = 0.0005
+
+const KD: f64 = 0.002
+
+const INTEGRAL_CLAMP: f64 = 0.006
+
+const SLEW_CAP_NORMAL: f64 = 0.008
+
+const SLEW_CAP_EMERGENCY: f64 = 0.020
+
+const EMERGENCY_ERR_TICKS: f64 = 4.0
+
+/// Server-side 16-tick ring measuring client input buffer margin every tick.
+pub type ServerQueueMonitor: send + cross {
+    samples: Inline[i16, 16],
+    cursor: u8,
+    count: u8,
+    last_recv_ns: u64,
+    has_recv: bool
+}
+
+pub fn new_server_queue_monitor() -> ServerQueueMonitor noalloc {
+    ServerQueueMonitor(samples: [0i16; 16], cursor: 0, count: 0, last_recv_ns: 0, has_recv: false)
+}
+
+pub fn note_client_packet_arrival(mut m: ServerQueueMonitor, now_ns: u64) noalloc {
+    m.last_recv_ns = now_ns
+    m.has_recv = true
+}
+
+/// Compute 32-microsecond hold time between last client packet arrival and snapshot send.
+pub fn compute_ack_hold_32us(m: ServerQueueMonitor, now_ns: u64) -> u16 noalloc {
+    if !m.has_recv || now_ns < m.last_recv_ns {
+        return 65535u16
+    }
+    let delta_32us: u64 = (now_ns - m.last_recv_ns) / 32000u64
+    if delta_32us >= 65535u64 {
+        65535u16
+    } else {
+        int.truncate(delta_32us)
+    }
+}
+
+/// Record instantaneous input-queue depth d = max_buffered_tick - server_tick (negative if starved).
+pub fn record_queue_depth(mut m: ServerQueueMonitor, depth_ticks: i32) noalloc {
+    let clamped: i16 = if depth_ticks < -128i32 {
+        -128i16
+    } else if depth_ticks > 127i32 {
+        127i16
+    } else {
+        int.truncate(depth_ticks)
+    }
+    let cur64: u64 = int.widen(m.cursor)
+    let idx: u64 = cur64 & 15u64
+    m.samples[idx] = clamped
+    m.cursor = int.truncate((idx + 1u64) & 15u64)
+    if m.count < 16u8 {
+        m.count += 1u8
+    }
+}
+
+/// Compute (avg_depth_q4: i8, starved_count: u8, min_depth: i16) over last <=16 ticks.
+pub fn queue_telemetry(m: ServerQueueMonitor) -> (i8, u8, i16) noalloc {
+    if m.count == 0u8 {
+        return (0i8, 0u8, 0i16)
+    }
+    let n: u64 = int.widen(m.count)
+    let n_i64: i64 = int.widen(m.count)
+    let mut sum: i64 = 0
+    let mut starved: u8 = 0
+    let mut min_d: i16 = 32767i16
+    for i in 0u64 .. n {
+        let d = m.samples[i]
+        let d64: i64 = int.widen(d)
+        sum += d64
+        if d < 0i16 {
+            starved += 1u8
+        }
+        if d < min_d {
+            min_d = d
+        }
+    }
+    let avg_q4: i64 = (sum * 4i64) / n_i64
+    let clamped_q4: i8 = if avg_q4 < -64i64 {
+        -64i8
+    } else if avg_q4 > 63i64 {
+        63i8
+    } else {
+        int.truncate(avg_q4)
+    }
+    (clamped_q4, starved, min_d)
+}
+
+/// Client-side outlier-clamped EWMA RTT & one-way jitter estimator + 3-bucket min-RTT tracker.
+pub type RttEstimator: send + cross {
+    srtt_ns: f64,
+    rtt_dev_ns: f64,
+    samples: u32,
+    bucket_min_ns: Inline[u64, 3],
+    bucket_time_ns: Inline[u64, 3],
+    bucket_idx: u8
+}
+
+pub fn new_rtt_estimator() -> RttEstimator noalloc {
+    RttEstimator(srtt_ns: 0.0, rtt_dev_ns: 0.0, samples: 0, bucket_min_ns: [0u64; 3],
+        bucket_time_ns: [0u64; 3], bucket_idx: 0)
+}
+
+/// Update RTT and jitter with raw_rtt_ns = (now - t_send) - hold_32us * 32000.
+pub fn update_rtt(mut est: RttEstimator, now_ns: u64, send_ns: u64, ack_hold_32us: u16) -> bool {
+    if now_ns < send_ns {
+        return false
+    }
+    let gross_ns: u64 = now_ns - send_ns
+    let hold_u64: u64 = int.widen(ack_hold_32us)
+    let hold_ns: u64 = if ack_hold_32us == 65535u16 {
+        0u64
+    } else {
+        hold_u64 * 32000u64
+    }
+    let raw_ns: u64 = if gross_ns > hold_ns {
+        gross_ns - hold_ns
+    } else {
+        100000u64
+    }
+    let raw_f: f64 = float.from_int(raw_ns)
+    let bi64: u64 = int.widen(est.bucket_idx)
+    let bi: u64 = bi64 % PING_BUCKETS
+    if est.samples == 0u32 {
+        for i in 0u64 .. PING_BUCKETS {
+            est.bucket_min_ns[i] = raw_ns
+            est.bucket_time_ns[i] = now_ns
+        }
+    } else if now_ns >= est.bucket_time_ns[bi] + PING_BUCKET_SPAN_NS {
+        let next_i: u64 = (bi + 1u64) % PING_BUCKETS
+        est.bucket_idx = int.truncate(next_i)
+        est.bucket_min_ns[next_i] = raw_ns
+        est.bucket_time_ns[next_i] = now_ns
+    } else if raw_ns < est.bucket_min_ns[bi] {
+        est.bucket_min_ns[bi] = raw_ns
+    }
+    if est.samples == 0u32 {
+        est.srtt_ns = raw_f
+        est.rtt_dev_ns = raw_f * 0.25
+        est.samples = 1u32
+        return true
+    }
+    if est.samples == 1u32 {
+        let diff = float.abs(raw_f - est.srtt_ns)
+        est.srtt_ns = (est.srtt_ns + raw_f) * 0.5
+        est.rtt_dev_ns = diff * 0.5
+        est.samples = 2u32
+        return true
+    }
+    // 3-cap outlier clamp: max(1.2 * srtt, min(srtt + 3*dev, 3*srtt, srtt + 500ms)).
+    let c1 = est.srtt_ns + 3.0 * est.rtt_dev_ns
+    let c2 = 3.0 * est.srtt_ns
+    let c3 = est.srtt_ns + 500000000.0
+    let upper = float.min(c1, float.min(c2, c3))
+    let clamp_hi = float.max(1.2 * est.srtt_ns, upper)
+    let clamped = float.min(raw_f, clamp_hi)
+    let err = float.abs(clamped - est.srtt_ns)
+    est.srtt_ns = est.srtt_ns + (clamped - est.srtt_ns) / 12.0
+    est.rtt_dev_ns = est.rtt_dev_ns + (err - est.rtt_dev_ns) / 6.0
+    if est.samples < 1000000u32 {
+        est.samples += 1u32
+    }
+    true
+}
+
+/// Average of the two lowest ping buckets.
+pub fn min_rtt_ns(est: RttEstimator) -> u64 {
+    if est.samples == 0u32 {
+        return 0u64
+    }
+    let a = est.bucket_min_ns[0]
+    let b = est.bucket_min_ns[1]
+    let c = est.bucket_min_ns[2]
+    let hi = order.max(a, order.max(b, c))
+    (a + b + c - hi) / 2u64
+}
+
+/// Estimated one-way jitter in nanoseconds (rtt_dev / 2).
+pub fn one_way_jitter_ns(est: RttEstimator) -> f64 noalloc {
+    est.rtt_dev_ns * 0.5
+}
+
+/// Action returned by the clock-slew controller upon receiving a server snapshot.
+pub type ClockAction: key + send + cross = Slew | InitialSnap(u32) | HitchSnap(u32)
+
+/// Client-side discrete PI+D clock-slew controller + adaptive input buffer depth.
+pub type ClockController: send + cross {
+    tick_dt_ns: u64,
+    rtt: RttEstimator,
+    synced: bool,
+    relative_speed: f64,
+    integral: f64,
+    prev_error: f64,
+    has_prev_error: bool,
+    consec_err: u32,
+    consec_sign: i8,
+    consec_hitch: u32,
+    target_depth_ticks: f64,
+    hard_snap_count: u32
+}
+
+pub fn new_clock_controller(tick_hz: u32) -> ClockController noalloc {
+    let hz64: u64 = int.widen(tick_hz)
+    let dt_ns: u64 = if tick_hz == 0u32 {
+        16666667u64
+    } else {
+        1000000000u64 / hz64
+    }
+    ClockController(tick_dt_ns: dt_ns, rtt: new_rtt_estimator(), synced: false, relative_speed: 1.0,
+        integral: 0.0, prev_error: 0.0, has_prev_error: false, consec_err: 0, consec_sign: 0,
+        consec_hitch: 0, target_depth_ticks: 1.5, hard_snap_count: 0)
+}
+
+/// Compute adaptive target server buffer depth D* in [1.0, 6.0] ticks.
+pub fn compute_target_depth(jitter_ns: f64, tick_dt_ns: u64, input_starved_bits: u8) -> f64 {
+    let dt_f: f64 = float.from_int(tick_dt_ns)
+    let starve_bump: f64 = if input_starved_bits > 0u8 {
+        0.5
+    } else {
+        0.0
+    }
+    let raw: f64 = 1.0 + (2.5 * jitter_ns) / dt_f + starve_bump
+    float.clamp(raw, 1.0, 6.0)
+}
+
+fn round_lead_u32(lead_f: f64) -> u32 {
+    let r: Result[u32, FloatError] = float.to_int(float.max(1.0, lead_f))
+    match r {
+        Ok(v) => v,
+        Error(_) => 2u32
+    }
+}
+
+/// Process a snapshot's timing feedback and update relative_speed or emit a legal snap.
+pub fn on_snapshot(mut ctrl: ClockController, now_ns: u64, acked_send_ns: u64, has_ack_send: bool,
+    ack_hold_32us: u16, server_tick: u32, input_queue_q4: i8, input_starved_bits: u8) ->
+    ClockAction {
+    if has_ack_send {
+        let _ = update_rtt(mut ctrl.rtt, now_ns, acked_send_ns, ack_hold_32us)
+    }
+    let jitter_ns = one_way_jitter_ns(ctrl.rtt)
+    let d_star = compute_target_depth(jitter_ns, ctrl.tick_dt_ns, input_starved_bits)
+    ctrl.target_depth_ticks = d_star
+    if !ctrl.synced {
+        if ctrl.rtt.samples >= HANDSHAKE_PINGS {
+            ctrl.synced = true
+            let dt_f: f64 = float.from_int(ctrl.tick_dt_ns)
+            let half_rtt_ticks = (ctrl.rtt.srtt_ns * 0.5) / dt_f
+            let lead_ticks = round_lead_u32(float.round(half_rtt_ticks + d_star))
+            ctrl.relative_speed = 1.0
+            ctrl.integral = 0.0
+            ctrl.consec_err = 0u32
+            ctrl.consec_hitch = 0u32
+            ctrl.has_prev_error = false
+            ctrl.hard_snap_count += 1u32
+            return InitialSnap(int.wrapping_add(server_tick, lead_ticks))
+        }
+        return Slew
+    }
+    let obs_f: f64 = float.from_int(input_queue_q4)
+    let e_k: f64 = (obs_f / 4.0) - d_star
+    if float.gt(float.abs(e_k), HARD_SNAP_ERROR_TICKS) {
+        ctrl.consec_hitch += 1u32
+        if ctrl.consec_hitch >= HARD_SNAP_CONSEC {
+            let dt_f: f64 = float.from_int(ctrl.tick_dt_ns)
+            let half_rtt_ticks = (ctrl.rtt.srtt_ns * 0.5) / dt_f
+            let lead_ticks = round_lead_u32(float.round(half_rtt_ticks + d_star))
+            ctrl.relative_speed = 1.0
+            ctrl.integral = 0.0
+            ctrl.consec_err = 0u32
+            ctrl.consec_hitch = 0u32
+            ctrl.has_prev_error = false
+            ctrl.hard_snap_count += 1u32
+            return HitchSnap(int.wrapping_add(server_tick, lead_ticks))
+        }
+    } else {
+        ctrl.consec_hitch = 0u32
+    }
+    if float.ge(e_k, DEADBAND_NEG) && float.le(e_k, DEADBAND_POS) && input_starved_bits < 2u8 {
+        ctrl.consec_err = 0u32
+        ctrl.consec_sign = 0i8
+        ctrl.integral = ctrl.integral * 0.92
+        ctrl.relative_speed = ctrl.relative_speed + 0.15 * (1.0 - ctrl.relative_speed)
+        ctrl.prev_error = e_k
+        ctrl.has_prev_error = true
+        return Slew
+    }
+    let sign: i8 = if float.lt(e_k, 0.0f64) {
+        -1i8
+    } else {
+        1i8
+    }
+    if sign == ctrl.consec_sign {
+        if ctrl.consec_err < 1000u32 {
+            ctrl.consec_err += 1u32
+        }
+    } else {
+        ctrl.consec_sign = sign
+        ctrl.consec_err = 1u32
+    }
+    let emergency = input_starved_bits >= 2u8
+    if !emergency && ctrl.consec_err < CONSEC_ERR_THRESHOLD {
+        ctrl.prev_error = e_k
+        ctrl.has_prev_error = true
+        return Slew
+    }
+    let deriv: f64 = if ctrl.has_prev_error {
+        e_k - ctrl.prev_error
+    } else {
+        0.0
+    }
+    ctrl.integral = float.clamp(ctrl.integral + KI * e_k, -INTEGRAL_CLAMP, INTEGRAL_CLAMP)
+    let u_k = KP * e_k + ctrl.integral + KD * deriv
+    let slew_cap = if emergency || float.gt(float.abs(e_k), EMERGENCY_ERR_TICKS) {
+        SLEW_CAP_EMERGENCY
+    } else {
+        SLEW_CAP_NORMAL
+    }
+    ctrl.relative_speed = float.clamp(1.0 - u_k, 1.0 - slew_cap, 1.0 + slew_cap)
+    ctrl.prev_error = e_k
+    ctrl.has_prev_error = true
+    Slew
+}
+
+/// Apply current clock slew ratio to real elapsed nanoseconds for client fixed-step accumulator.
+pub fn scale_dt_ns(ctrl: ClockController, real_dt_ns: u64) -> u64 {
+    let dt_f: f64 = float.from_int(real_dt_ns)
+    let scaled = float.round(dt_f * ctrl.relative_speed)
+    let r: Result[u64, FloatError] = float.to_int(float.max(0.0, scaled))
+    match r {
+        Ok(v) => v,
+        Error(_) => real_dt_ns
+    }
+}

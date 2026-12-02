@@ -1,0 +1,1203 @@
+// P1 Fog of War: Staggered-schedule enemy-only symmetric visibility engine over
+// hirsel.ai/voxel (A1 AND/OR pyramids + A3 face-pair air connectivity), using 8x8
+// bit-lane u64 ray bundles, velocity look-ahead box expansion, configurable visibility
+// persistence, Latest[T] world snapshots, and a separate worker unit publishing a
+// flat N x N visibility bit matrix that gates replication.
+/// Caller-supplied Fog of War geometry and schedule configuration.
+pub type FowConfig: shareable + send + cross {
+    max_entities: u64,
+    fow_hz: u32,
+    server_hz: u32,
+    persist_ms: u64,
+    voxel_size_m: f32,
+    look_ahead_s: f32,
+    half_width_m: f32,
+    height_m: f32,
+    max_air_chunk_radius: i32
+}
+
+/// Entity pose & velocity input for Fog of War visibility testing.
+pub type FowEntity: shareable + send + cross {
+    entity_id: u16,
+    team: u8,
+    active: bool,
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    vel_x: f32,
+    vel_y: f32,
+    vel_z: f32
+}
+
+pub fn empty_fow_entity() -> FowEntity noalloc {
+    FowEntity(entity_id: 0, team: 0, active: false, pos_x: 0.0f32, pos_y: 0.0f32, pos_z: 0.0f32,
+        vel_x: 0.0f32, vel_y: 0.0f32, vel_z: 0.0f32)
+}
+
+/// Published N x N visibility bit matrix (row-major; bit (v, t) = 1 iff viewer v may receive t).
+pub type VisMatrix: shareable + send + cross {
+    max_entities: u64,
+    words_per_row: u64,
+    bits: List[u64],
+    stamp_ms: u64
+}
+
+pub fn new_vis_matrix(max_entities: u64, default_visible: bool) -> VisMatrix {
+    let words_per_row: u64 = (max_entities + 63u64) >> 6u64
+    let total = max_entities * words_per_row
+    let fill_word: u64 = if default_visible {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        0u64
+    }
+    let mut bits: List[u64] = list.with_capacity(total)
+    list.fill(mut bits, total, fill_word)
+    VisMatrix(max_entities, words_per_row, bits: take bits, stamp_ms: 0u64)
+}
+
+pub fn vis_set(mut m: VisMatrix, viewer: u16, target: u16, visible: bool) noalloc {
+    let v: u64 = int.widen(viewer)
+    let t: u64 = int.widen(target)
+    if v >= m.max_entities || t >= m.max_entities {
+        return
+    }
+    let idx = v * m.words_per_row + (t >> 6u64)
+    let bit: u64 = 1u64 << (t & 63u64)
+    if visible {
+        m.bits[idx] = m.bits[idx] | bit
+    } else {
+        m.bits[idx] = m.bits[idx] & ~bit
+    }
+}
+
+pub fn vis_get(m: VisMatrix, viewer: u16, target: u16) -> bool noalloc {
+    let v: u64 = int.widen(viewer)
+    let t: u64 = int.widen(target)
+    if v >= m.max_entities || t >= m.max_entities {
+        return false
+    }
+    let idx = v * m.words_per_row + (t >> 6u64)
+    ((m.bits[idx] >> (t & 63u64)) & 1u64) != 0u64
+}
+
+fn nonneg_i32_to_u64(x: i32) -> u64 noalloc {
+    let u: u32 = int.truncate(x)
+    int.widen(u)
+}
+
+/// Flat `shareable + send + cross` snapshot of a `voxel.World`'s L0/L1/L2 OR+AND pyramids and
+/// A3 15-bit face-pair air connectivity. Zero pointer chasing, zero-copy across units via `Shared`,
+/// and directly publishable through `Latest`.
+pub type FlatVoxelWorld: shareable + send + cross {
+    min_cx: i32,
+    min_cy: i32,
+    min_cz: i32,
+    dim_x: u64,
+    dim_y: u64,
+    dim_z: u64,
+    chunk_count: u64,
+    slot_grid: List[i32],
+    // Per-chunk L0 columns (chunk_count * 1024 u32 words; col = (y << 5) | x, bit z is solid).
+    occ_l0: List[u32],
+    // Per-chunk L1 OR/AND pyramids (chunk_count * 8 u64 words).
+    occ_l1: List[u64],
+    and_l1: List[u64],
+    // Per-chunk L2 OR/AND octants, A3 15-bit air connectivity, 6-bit solid sides, homogeneous tag.
+    occ_l2: List[u8],
+    and_l2: List[u8],
+    air_vis: List[u16],
+    solid_sides: List[u8],
+    homo_mat: List[u8]
+}
+
+/// Snapshot published through `Latest[FowWorldSnapshot]` by the simulation unit.
+pub type FowWorldSnapshot: shareable + send + cross {
+    world: Shared[FlatVoxelWorld],
+    entities: List[FowEntity],
+    now_ms: u64
+}
+
+/// Flatten a `voxel.World` into a cache-hot, `shareable + cross` `FlatVoxelWorld` preserving
+/// L0 occupancy, A1 L1/L2 OR+AND pyramids, and A3 15-bit face-pair air connectivity.
+pub fn flatten_voxel_world(w: voxel.World) -> FlatVoxelWorld {
+    let n = voxel.world_chunk_count(w)
+    if n == 0u64 {
+        return FlatVoxelWorld(min_cx: 0i32, min_cy: 0i32, min_cz: 0i32, dim_x: 0u64, dim_y: 0u64,
+            dim_z: 0u64, chunk_count: 0u64, slot_grid: list.new(), occ_l0: list.new(),
+            occ_l1: list.new(), and_l1: list.new(), occ_l2: list.new(), and_l2: list.new(),
+            air_vis: list.new(), solid_sides: list.new(), homo_mat: list.new())
+    }
+    let c0 = w.coords[0]
+    let mut min_x = c0.x
+    let mut max_x = c0.x
+    let mut min_y = c0.y
+    let mut max_y = c0.y
+    let mut min_z = c0.z
+    let mut max_z = c0.z
+    for i in 1u64 .. n {
+        let c = w.coords[i]
+        if c.x < min_x {
+            min_x = c.x
+        }
+        if c.x > max_x {
+            max_x = c.x
+        }
+        if c.y < min_y {
+            min_y = c.y
+        }
+        if c.y > max_y {
+            max_y = c.y
+        }
+        if c.z < min_z {
+            min_z = c.z
+        }
+        if c.z > max_z {
+            max_z = c.z
+        }
+    }
+    let dx: u64 = nonneg_i32_to_u64(max_x - min_x) + 1u64
+    let dy: u64 = nonneg_i32_to_u64(max_y - min_y) + 1u64
+    let dz: u64 = nonneg_i32_to_u64(max_z - min_z) + 1u64
+    let grid_len = dx * dy * dz
+    let mut slot_grid: List[i32] = list.with_capacity(grid_len)
+    list.fill(mut slot_grid, grid_len, -1i32)
+    let mut occ_l0: List[u32] = list.with_capacity(n * voxel.CHUNK_COLS)
+    let mut occ_l1: List[u64] = list.with_capacity(n * 8u64)
+    let mut and_l1: List[u64] = list.with_capacity(n * 8u64)
+    let mut occ_l2: List[u8] = list.with_capacity(n)
+    let mut and_l2: List[u8] = list.with_capacity(n)
+    let mut air_vis: List[u16] = list.with_capacity(n)
+    let mut solid_sides: List[u8] = list.with_capacity(n)
+    let mut homo_mat: List[u8] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let c = w.coords[i]
+        let lx = nonneg_i32_to_u64(c.x - min_x)
+        let ly = nonneg_i32_to_u64(c.y - min_y)
+        let lz = nonneg_i32_to_u64(c.z - min_z)
+        slot_grid[(ly * dz + lz) * dx + lx] = int.truncate(i)
+        let ch = w.chunks[i]
+        for bz in 0u64 .. 8u64 {
+            list.push(mut occ_l1, ch.occ_l1[bz])
+            list.push(mut and_l1, ch.and_l1[bz])
+        }
+        list.push(mut occ_l2, ch.occ_l2)
+        list.push(mut and_l2, ch.and_l2)
+        list.push(mut air_vis, ch.air_vis)
+        list.push(mut solid_sides, ch.solid_sides)
+        list.push(mut homo_mat, ch.homogeneous_mat)
+        if ch.homogeneous_mat == voxel.HOMO_AIR {
+            list.fill(mut occ_l0, voxel.CHUNK_COLS, 0u32)
+        } else if ch.homogeneous_mat != voxel.HOMO_MIXED {
+            list.fill(mut occ_l0, voxel.CHUNK_COLS, 0xFFFFFFFFu32)
+        } else {
+            for col in 0u64 .. voxel.CHUNK_COLS {
+                list.push(mut occ_l0, ch.occ_l0[col])
+            }
+        }
+    }
+    FlatVoxelWorld(min_cx: min_x, min_cy: min_y, min_cz: min_z, dim_x: dx, dim_y: dy, dim_z: dz,
+        chunk_count: n, slot_grid: take slot_grid, occ_l0: take occ_l0, occ_l1: take occ_l1,
+        and_l1: take and_l1, occ_l2: take occ_l2, and_l2: take and_l2, air_vis: take air_vis,
+        solid_sides: take solid_sides, homo_mat: take homo_mat)
+}
+
+fn flat_chunk_slot(fw: FlatVoxelWorld, cx: i32, cy: i32, cz: i32) -> i32 noalloc {
+    if fw.dim_x == 0u64 || cx < fw.min_cx || cy < fw.min_cy || cz < fw.min_cz {
+        return -1i32
+    }
+    let lx = nonneg_i32_to_u64(cx - fw.min_cx)
+    let ly = nonneg_i32_to_u64(cy - fw.min_cy)
+    let lz = nonneg_i32_to_u64(cz - fw.min_cz)
+    if lx >= fw.dim_x || ly >= fw.dim_y || lz >= fw.dim_z {
+        return -1i32
+    }
+    fw.slot_grid[(ly * fw.dim_z + lz) * fw.dim_x + lx]
+}
+
+fn flat_col_occ(fw: FlatVoxelWorld, wx: i32, wy: i32, cz: i32) -> u32 noalloc {
+    let cx = voxel.floor_div32(wx)
+    let cy = voxel.floor_div32(wy)
+    let slot = flat_chunk_slot(fw, cx, cy, cz)
+    if slot < 0i32 {
+        return 0u32
+    }
+    let s_idx = nonneg_i32_to_u64(slot)
+    let col = voxel.col_index(voxel.local_mod32(wx), voxel.local_mod32(wy))
+    fw.occ_l0[s_idx * voxel.CHUNK_COLS + col]
+}
+
+pub fn flat_is_solid(fw: FlatVoxelWorld, wx: i32, wy: i32, wz: i32) -> bool noalloc {
+    let col_occ = flat_col_occ(fw, wx, wy, voxel.floor_div32(wz))
+    let lz: u32 = int.truncate(voxel.local_mod32(wz))
+    ((col_occ >> lz) & 1u32) != 0u32
+}
+
+/// Check A1 brick AND bit (true iff every voxel in the 4^3 brick is solid).
+fn flat_brick_all_solid(fw: FlatVoxelWorld, bx_w: i32, by_w: i32, bz_w: i32) -> bool noalloc {
+    let slot = flat_chunk_slot(fw, bx_w >> 3i32, by_w >> 3i32, bz_w >> 3i32)
+    if slot < 0i32 {
+        return false
+    }
+    let s_idx = nonneg_i32_to_u64(slot)
+    let bx = nonneg_i32_to_u64(bx_w & 7i32)
+    let by = nonneg_i32_to_u64(by_w & 7i32)
+    let bz = nonneg_i32_to_u64(bz_w & 7i32)
+    let word = fw.and_l1[s_idx * 8u64 + bz]
+    ((word >> ((by << 3u64) | bx)) & 1u64) != 0u64
+}
+
+/// Check brick OR bit (true iff any voxel in the 4^3 brick is solid).
+fn flat_brick_any_solid(fw: FlatVoxelWorld, bx_w: i32, by_w: i32, bz_w: i32) -> bool noalloc {
+    let slot = flat_chunk_slot(fw, bx_w >> 3i32, by_w >> 3i32, bz_w >> 3i32)
+    if slot < 0i32 {
+        return false
+    }
+    let s_idx = nonneg_i32_to_u64(slot)
+    let bx = nonneg_i32_to_u64(bx_w & 7i32)
+    let by = nonneg_i32_to_u64(by_w & 7i32)
+    let bz = nonneg_i32_to_u64(bz_w & 7i32)
+    let word = fw.occ_l1[s_idx * 8u64 + bz]
+    ((word >> ((by << 3u64) | bx)) & 1u64) != 0u64
+}
+
+/// Sound A3 air-connectivity prefilter over `FlatVoxelWorld` using each chunk's 15-bit `air_vis`
+/// and 6-bit `solid_sides`. Uses O(1) sealed-chunk rejection and a zero-alloc straight-line
+/// chunk probe before falling back to the full bounded BFS.
+pub fn flat_has_air_path(fw: FlatVoxelWorld, src: voxel.ChunkCoord, dst: voxel.ChunkCoord,
+    max_radius: i32) -> bool {
+    if src == dst {
+        return true
+    }
+    let dx = int.abs(dst.x - src.x)
+    let dy = int.abs(dst.y - src.y)
+    let dz = int.abs(dst.z - src.z)
+    if dx > max_radius || dy > max_radius || dz > max_radius {
+        return true
+    }
+    let s_slot = flat_chunk_slot(fw, src.x, src.y, src.z)
+    let d_slot = flat_chunk_slot(fw, dst.x, dst.y, dst.z)
+    if s_slot < 0i32 && d_slot < 0i32 {
+        return true
+    }
+    if s_slot >= 0i32 {
+        let su = nonneg_i32_to_u64(s_slot)
+        let hm = fw.homo_mat[su]
+        if hm != voxel.HOMO_MIXED && hm != voxel.HOMO_AIR {
+            return false
+        }
+        if fw.solid_sides[su] == 0x3Fu8 {
+            return false
+        }
+    }
+    if d_slot >= 0i32 {
+        let du = nonneg_i32_to_u64(d_slot)
+        let hm = fw.homo_mat[du]
+        if hm != voxel.HOMO_MIXED && hm != voxel.HOMO_AIR {
+            return false
+        }
+        if fw.solid_sides[du] == 0x3Fu8 {
+            return false
+        }
+    }
+    // Fast zero-alloc greedy chunk probe from src to dst: succeeds immediately on open paths
+    // without touching the 512-entry BFS buffers.
+    let mut px = src.x
+    let mut py = src.y
+    let mut pz = src.z
+    let mut p_enter: u8 = 255u8
+    let mut fast_ok = true
+    while px != dst.x || py != dst.y || pz != dst.z {
+        let step_face: u8 = if px < dst.x {
+            voxel.FACE_PX
+        } else if px > dst.x {
+            voxel.FACE_NX
+        } else if pz < dst.z {
+            voxel.FACE_PZ
+        } else if pz > dst.z {
+            voxel.FACE_NZ
+        } else if py < dst.y {
+            voxel.FACE_PY
+        } else {
+            voxel.FACE_NY
+        }
+        let cur_s = flat_chunk_slot(fw, px, py, pz)
+        if cur_s >= 0i32 {
+            let cu = nonneg_i32_to_u64(cur_s)
+            if (fw.solid_sides[cu] & (1u8 << step_face)) != 0u8 {
+                fast_ok = false
+                break
+            }
+            if p_enter != 255u8 && !voxel.air_vis_connected(fw.air_vis[cu], p_enter, step_face) {
+                fast_ok = false
+                break
+            }
+        }
+        if step_face == voxel.FACE_PX {
+            px += 1i32
+        } else if step_face == voxel.FACE_NX {
+            px -= 1i32
+        } else if step_face == voxel.FACE_PZ {
+            pz += 1i32
+        } else if step_face == voxel.FACE_NZ {
+            pz -= 1i32
+        } else if step_face == voxel.FACE_PY {
+            py += 1i32
+        } else {
+            py -= 1i32
+        }
+        p_enter = voxel.opposite_face(step_face)
+        let nxt_s = flat_chunk_slot(fw, px, py, pz)
+        if nxt_s >= 0i32 {
+            let nu = nonneg_i32_to_u64(nxt_s)
+            if (fw.solid_sides[nu] & (1u8 << p_enter)) != 0u8 {
+                fast_ok = false
+                break
+            }
+        }
+    }
+    if fast_ok {
+        return true
+    }
+    let min_x = order.min(src.x, dst.x) - 1i32
+    let max_x = order.max(src.x, dst.x) + 1i32
+    let min_y = order.min(src.y, dst.y) - 1i32
+    let max_y = order.max(src.y, dst.y) + 1i32
+    let min_z = order.min(src.z, dst.z) - 1i32
+    let max_z = order.max(src.z, dst.z) + 1i32
+    let rx = nonneg_i32_to_u64(max_x - min_x) + 1u64
+    let ry = nonneg_i32_to_u64(max_y - min_y) + 1u64
+    let rz = nonneg_i32_to_u64(max_z - min_z) + 1u64
+    if rx * ry * rz > 512u64 {
+        return true
+    }
+    let mut visited: Inline[u8, 512] =[0u8; 512]
+    let mut qx: Inline[i32, 512] =[0i32; 512]
+    let mut qy: Inline[i32, 512] =[0i32; 512]
+    let mut qz: Inline[i32, 512] =[0i32; 512]
+    let mut qin: Inline[u8, 512] =[255u8; 512]
+    let mut head: u64 = 0u64
+    let mut tail: u64 = 1u64
+    qx[0] = src.x
+    qy[0] = src.y
+    qz[0] = src.z
+    qin[0] = 255u8
+    let s_vidx = (nonneg_i32_to_u64(src.y - min_y) * rz + nonneg_i32_to_u64(src.z - min_z)) * rx +
+        nonneg_i32_to_u64(src.x - min_x)
+    visited[s_vidx] = 63u8
+    while head < tail {
+        let cx = qx[head]
+        let cy = qy[head]
+        let cz = qz[head]
+        let enter_face = qin[head]
+        head += 1u64
+        let slot = flat_chunk_slot(fw, cx, cy, cz)
+        let air_vis: u16 = if slot < 0i32 {
+            voxel.AIR_VIS_ALL
+        } else {
+            fw.air_vis[nonneg_i32_to_u64(slot)]
+        }
+        let solid_sides: u8 = if slot < 0i32 {
+            0u8
+        } else {
+            fw.solid_sides[nonneg_i32_to_u64(slot)]
+        }
+        for face in 0u8 .. 6u8 {
+            if face == enter_face {
+                continue
+            }
+            if (solid_sides & (1u8 << face)) != 0u8 {
+                continue
+            }
+            if enter_face != 255u8 && !voxel.air_vis_connected(air_vis, enter_face, face) {
+                continue
+            }
+            let nx = cx + (if face == voxel.FACE_PX {
+                1i32
+            } else if face == voxel.FACE_NX {
+                -1i32
+            } else {
+                0i32
+            })
+            let ny = cy + (if face == voxel.FACE_PY {
+                1i32
+            } else if face == voxel.FACE_NY {
+                -1i32
+            } else {
+                0i32
+            })
+            let nz = cz + (if face == voxel.FACE_PZ {
+                1i32
+            } else if face == voxel.FACE_NZ {
+                -1i32
+            } else {
+                0i32
+            })
+            let n_enter = voxel.opposite_face(face)
+            let n_slot = flat_chunk_slot(fw, nx, ny, nz)
+            if n_slot >= 0i32 {
+                let n_solid = fw.solid_sides[nonneg_i32_to_u64(n_slot)]
+                if (n_solid & (1u8 << n_enter)) != 0u8 {
+                    continue
+                }
+            }
+            if nx == dst.x && ny == dst.y && nz == dst.z {
+                return true
+            }
+            if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
+                continue
+            }
+            let vidx = (nonneg_i32_to_u64(ny - min_y) * rz + nonneg_i32_to_u64(nz - min_z)) * rx +
+                nonneg_i32_to_u64(nx - min_x)
+            let fbit: u8 = 1u8 << n_enter
+            if (visited[vidx] & fbit) == 0u8 && tail < 512u64 {
+                visited[vidx] = visited[vidx] | fbit
+                qx[tail] = nx
+                qy[tail] = ny
+                qz[tail] = nz
+                qin[tail] = n_enter
+                tail += 1u64
+            }
+        }
+    }
+    false
+}
+
+pub type VoxelBox: key + send + cross {
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32
+}
+
+fn floor_i32(x: f32) -> i32 noalloc {
+    let r: Result[i32, FloatError] = float.to_int(float.floor(float.widen(x)))
+    match r {
+        Ok(v) => v,
+        Error(_) => 0i32
+    }
+}
+
+pub fn entity_expanded_voxel_box(e: FowEntity, cfg: FowConfig) -> VoxelBox {
+    let inv_v = if float.gt(cfg.voxel_size_m, 0.0001f32) {
+        1.0f32 / cfg.voxel_size_m
+    } else {
+        2.0f32
+    }
+    let dx = e.vel_x * cfg.look_ahead_s
+    let dy = e.vel_y * cfg.look_ahead_s
+    let dz = e.vel_z * cfg.look_ahead_s
+    let x0 = float.min_f32(e.pos_x, e.pos_x + dx) - cfg.half_width_m
+    let x1 = float.max_f32(e.pos_x, e.pos_x + dx) + cfg.half_width_m
+    let y0 = float.min_f32(e.pos_y, e.pos_y + dy)
+    let y1 = float.max_f32(e.pos_y, e.pos_y + dy) + cfg.height_m
+    let z0 = float.min_f32(e.pos_z, e.pos_z + dz) - cfg.half_width_m
+    let z1 = float.max_f32(e.pos_z, e.pos_z + dz) + cfg.half_width_m
+    VoxelBox(min_x: floor_i32(x0 * inv_v), min_y: floor_i32(y0 * inv_v), min_z: floor_i32(z0 *
+        inv_v), max_x: floor_i32(x1 * inv_v), max_y: floor_i32(y1 * inv_v), max_z: floor_i32(z1 *
+        inv_v))
+}
+
+fn lerp_i32(lo: i32, hi: i32, idx: u64, steps_m1: u64) -> i32 noalloc {
+    if lo >= hi || steps_m1 == 0u64 {
+        return lo
+    }
+    let span: i64 = int.widen(hi - lo)
+    let i64v: i64 = int.truncate(idx)
+    let sm1: i64 = int.truncate(steps_m1)
+    let off: i32 = int.truncate((span * i64v + (sm1 >> 1i64)) / sm1)
+    lo + off
+}
+
+/// P1 Core Algorithm: Single-DDA 8x8 bit-lane ray bundle (`u64` of 64 live parallel rays)
+/// over voxel L1 OR/AND pyramids (A1), prefiltered by A3 face-pair air connectivity.
+pub fn test_pair_bitlane_bundle(fw: FlatVoxelWorld, a: FowEntity, b: FowEntity, cfg: FowConfig) ->
+    bool {
+    let box_a = entity_expanded_voxel_box(a, cfg)
+    let box_b = entity_expanded_voxel_box(b, cfg)
+    if box_a.max_x + 1i32 >= box_b.min_x && box_b.max_x + 1i32 >= box_a.min_x && box_a.max_y +
+        1i32 >= box_b.min_y && box_b.max_y + 1i32 >= box_a.min_y && box_a.max_z + 1i32 >=
+        box_b.min_z && box_b.max_z + 1i32 >= box_a.min_z {
+        return true
+    }
+    let ca_min = voxel.voxel_to_chunk(box_a.min_x, box_a.min_y, box_a.min_z)
+    let ca_max = voxel.voxel_to_chunk(box_a.max_x, box_a.max_y, box_a.max_z)
+    let cb_min = voxel.voxel_to_chunk(box_b.min_x, box_b.min_y, box_b.min_z)
+    let cb_max = voxel.voxel_to_chunk(box_b.max_x, box_b.max_y, box_b.max_z)
+    if ca_min == ca_max && cb_min == cb_max && ca_min != cb_min {
+        if !flat_has_air_path(fw, ca_min, cb_min, cfg.max_air_chunk_radius) {
+            return false
+        }
+    }
+    let inv_v = if float.gt(cfg.voxel_size_m, 0.0001f32) {
+        1.0f32 / cfg.voxel_size_m
+    } else {
+        2.0f32
+    }
+    // Anchor bundle centerline at the entities' current centers (never dragged into a wall by
+    // velocity look-ahead), while letting transverse offsets span the full expanded boxes.
+    let ax0 = floor_i32(a.pos_x * inv_v)
+    let ay0 = floor_i32((a.pos_y + cfg.height_m * 0.5f32) * inv_v)
+    let az0 = floor_i32(a.pos_z * inv_v)
+    let bx0 = floor_i32(b.pos_x * inv_v)
+    let by0 = floor_i32((b.pos_y + cfg.height_m * 0.5f32) * inv_v)
+    let bz0 = floor_i32(b.pos_z * inv_v)
+    // Canonicalize direction so (a, b) and (b, a) always run the exact same walk.
+    let swap_dir = ax0 > bx0 || (ax0 == bx0 && (ay0 > by0 || (ay0 == by0 && az0 > bz0)))
+    let (ax, ay, az, bx, by, bz) = if swap_dir {
+        (bx0, by0, bz0, ax0, ay0, az0)
+    } else {
+        (ax0, ay0, az0, bx0, by0, bz0)
+    }
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let adx = int.abs(dx)
+    let ady = int.abs(dy)
+    let adz = int.abs(dz)
+    let steps_i32 = order.max(adx, order.max(ady, adz))
+    if steps_i32 <= 1i32 {
+        return true
+    }
+    let dom: u8 = if adx >= ady && adx >= adz {
+        0u8
+    } else if ady >= adz {
+        1u8
+    } else {
+        2u8
+    }
+    let lo_x = order.min(box_a.min_x - ax0, box_b.min_x - bx0) - 1i32
+    let hi_x = order.max(box_a.max_x - ax0, box_b.max_x - bx0) + 1i32
+    let lo_y = order.min(box_a.min_y - ay0, box_b.min_y - by0) - 1i32
+    let hi_y = order.max(box_a.max_y - ay0, box_b.max_y - by0) + 1i32
+    let lo_z = order.min(box_a.min_z - az0, box_b.min_z - bz0) - 1i32
+    let hi_z = order.max(box_a.max_z - az0, box_b.max_z - bz0) + 1i32
+    let mut off_u: Inline[i32, 8] =[0i32; 8]
+    let mut off_v: Inline[i32, 8] =[0i32; 8]
+    if dom == 0u8 {
+        for i in 0u64 .. 8u64 {
+            off_u[i] = lerp_i32(lo_y, hi_y, i, 7u64)
+            off_v[i] = lerp_i32(lo_z, hi_z, i, 7u64)
+        }
+    } else if dom == 1u8 {
+        for i in 0u64 .. 8u64 {
+            off_u[i] = lerp_i32(lo_x, hi_x, i, 7u64)
+            off_v[i] = lerp_i32(lo_z, hi_z, i, 7u64)
+        }
+    } else {
+        for i in 0u64 .. 8u64 {
+            off_u[i] = lerp_i32(lo_x, hi_x, i, 7u64)
+            off_v[i] = lerp_i32(lo_y, hi_y, i, 7u64)
+        }
+    }
+    let steps = nonneg_i32_to_u64(steps_i32)
+    let steps_i64: i64 = int.widen(steps_i32)
+    let dx64: i64 = int.widen(dx)
+    let dy64: i64 = int.widen(dy)
+    let dz64: i64 = int.widen(dz)
+    let dx_fp: i64 = (dx64 << 16i64) / steps_i64
+    let dy_fp: i64 = (dy64 << 16i64) / steps_i64
+    let dz_fp: i64 = (dz64 << 16i64) / steps_i64
+    let ax64: i64 = int.widen(ax)
+    let ay64: i64 = int.widen(ay)
+    let az64: i64 = int.widen(az)
+    let mut px_fp: i64 = (ax64 << 16i64) + 32768i64
+    let mut py_fp: i64 = (ay64 << 16i64) + 32768i64
+    let mut pz_fp: i64 = (az64 << 16i64) + 32768i64
+    let mut live: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let min_u = off_u[0]
+    let max_u = off_u[7]
+    let min_v = off_v[0]
+    let max_v = off_v[7]
+    for _ in 1u64 .. steps {
+        px_fp += dx_fp
+        py_fp += dy_fp
+        pz_fp += dz_fp
+        let vx: i32 = int.truncate(px_fp >> 16i64)
+        let vy: i32 = int.truncate(py_fp >> 16i64)
+        let vz: i32 = int.truncate(pz_fp >> 16i64)
+        let (bmin_x, bmax_x, bmin_y, bmax_y, bmin_z, bmax_z) = if dom == 0u8 {
+            (vx, vx, vy + min_u, vy + max_u, vz + min_v, vz + max_v)
+        } else if dom == 1u8 {
+            (vx + min_u, vx + max_u, vy, vy, vz + min_v, vz + max_v)
+        } else {
+            (vx + min_u, vx + max_u, vy + min_v, vy + max_v, vz, vz)
+        }
+        let b0x = bmin_x >> 2i32
+        let b1x = bmax_x >> 2i32
+        let b0y = bmin_y >> 2i32
+        let b1y = bmax_y >> 2i32
+        let b0z = bmin_z >> 2i32
+        let b1z = bmax_z >> 2i32
+        if b0x == b1x && b0y == b1y && b0z == b1z {
+            if !flat_brick_any_solid(fw, b0x, b0y, b0z) {
+                continue
+            }
+            if flat_brick_all_solid(fw, b0x, b0y, b0z) {
+                return false
+            }
+        }
+        for u in 0u64 .. 8u64 {
+            let row_shift: u64 = u << 3u64
+            let row_bits: u64 = (live >> row_shift) & 255u64
+            if row_bits == 0u64 {
+                continue
+            }
+            if dom == 0u8 || dom == 1u8 {
+                let (cx_w, cy_w) = if dom == 0u8 {
+                    (vx, vy + off_u[u])
+                } else {
+                    (vx + off_u[u], vy)
+                }
+                let cz0 = voxel.floor_div32(vz + min_v)
+                let cz1 = voxel.floor_div32(vz + max_v)
+                if cz0 == cz1 {
+                    let col_occ = flat_col_occ(fw, cx_w, cy_w, cz0)
+                    if col_occ == 0u32 {
+                        continue
+                    }
+                    if col_occ == 0xFFFFFFFFu32 {
+                        live = live & ~(255u64 << row_shift)
+                        continue
+                    }
+                    let mut rem = row_bits
+                    let mut kill: u64 = 0u64
+                    while rem != 0u64 {
+                        let v: u64 = int.widen(int.trailing_zeros(rem))
+                        let lz: u32 = int.truncate(voxel.local_mod32(vz + off_v[v]))
+                        if ((col_occ >> lz) & 1u32) != 0u32 {
+                            kill = kill | (1u64 << v)
+                        }
+                        rem = rem & (rem - 1u64)
+                    }
+                    live = live & ~(kill << row_shift)
+                } else {
+                    let mut rem = row_bits
+                    let mut kill: u64 = 0u64
+                    while rem != 0u64 {
+                        let v: u64 = int.widen(int.trailing_zeros(rem))
+                        if flat_is_solid(fw, cx_w, cy_w, vz + off_v[v]) {
+                            kill = kill | (1u64 << v)
+                        }
+                        rem = rem & (rem - 1u64)
+                    }
+                    live = live & ~(kill << row_shift)
+                }
+            } else {
+                let wx = vx + off_u[u]
+                let mut rem = row_bits
+                let mut kill: u64 = 0u64
+                while rem != 0u64 {
+                    let v: u64 = int.widen(int.trailing_zeros(rem))
+                    if flat_is_solid(fw, wx, vy + off_v[v], vz) {
+                        kill = kill | (1u64 << v)
+                    }
+                    rem = rem & (rem - 1u64)
+                }
+                live = live & ~(kill << row_shift)
+            }
+        }
+        if live == 0u64 {
+            return false
+        }
+    }
+    live != 0u64
+}
+
+/// Fast hierarchical single-ray segment test caching chunk slot + L1 4^3 brick OR/AND state,
+/// descending to direct L0 column reads only inside mixed bricks.
+fn ray_segment_clear_a1(fw: FlatVoxelWorld, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) ->
+    bool {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dz = z1 - z0
+    let steps_i32 = order.max(int.abs(dx), order.max(int.abs(dy), int.abs(dz)))
+    if steps_i32 <= 1i32 {
+        return true
+    }
+    let steps = nonneg_i32_to_u64(steps_i32)
+    let s64: i64 = int.widen(steps_i32)
+    let dx64: i64 = int.widen(dx)
+    let dy64: i64 = int.widen(dy)
+    let dz64: i64 = int.widen(dz)
+    let dx_fp: i64 = (dx64 << 16i64) / s64
+    let dy_fp: i64 = (dy64 << 16i64) / s64
+    let dz_fp: i64 = (dz64 << 16i64) / s64
+    let x0_64: i64 = int.widen(x0)
+    let y0_64: i64 = int.widen(y0)
+    let z0_64: i64 = int.widen(z0)
+    let mut px: i64 = (x0_64 << 16i64) + 32768i64
+    let mut py: i64 = (y0_64 << 16i64) + 32768i64
+    let mut pz: i64 = (z0_64 << 16i64) + 32768i64
+    let mut cur_cx = -1000000i32
+    let mut cur_cy = -1000000i32
+    let mut cur_cz = -1000000i32
+    let mut cur_slot = -1i32
+    let mut cur_l0_base: u64 = 0u64
+    let mut cur_l1_base: u64 = 0u64
+    let mut cur_bx = -1000000i32
+    let mut cur_by = -1000000i32
+    let mut cur_bz = -1000000i32
+    let mut cur_empty = true
+    for _ in 1u64 .. steps {
+        px += dx_fp
+        py += dy_fp
+        pz += dz_fp
+        let vx: i32 = int.truncate(px >> 16i64)
+        let vy: i32 = int.truncate(py >> 16i64)
+        let vz: i32 = int.truncate(pz >> 16i64)
+        let bx = vx >> 2i32
+        let by = vy >> 2i32
+        let bz = vz >> 2i32
+        if bx != cur_bx || by != cur_by || bz != cur_bz {
+            cur_bx = bx
+            cur_by = by
+            cur_bz = bz
+            let cx = bx >> 3i32
+            let cy = by >> 3i32
+            let cz = bz >> 3i32
+            if cx != cur_cx || cy != cur_cy || cz != cur_cz {
+                cur_cx = cx
+                cur_cy = cy
+                cur_cz = cz
+                cur_slot = flat_chunk_slot(fw, cx, cy, cz)
+                if cur_slot >= 0i32 {
+                    let su = nonneg_i32_to_u64(cur_slot)
+                    cur_l0_base = su * voxel.CHUNK_COLS
+                    cur_l1_base = su * 8u64
+                }
+            }
+            if cur_slot < 0i32 {
+                cur_empty = true
+                continue
+            }
+            let bbit: u64 = (nonneg_i32_to_u64(by & 7i32) << 3u64) | nonneg_i32_to_u64(bx & 7i32)
+            let bidx = cur_l1_base + nonneg_i32_to_u64(bz & 7i32)
+            if ((fw.occ_l1[bidx] >> bbit) & 1u64) == 0u64 {
+                cur_empty = true
+                continue
+            }
+            if ((fw.and_l1[bidx] >> bbit) & 1u64) != 0u64 {
+                return false
+            }
+            cur_empty = false
+        }
+        if !cur_empty {
+            let col = (nonneg_i32_to_u64(vy & 31i32) << 5u64) | nonneg_i32_to_u64(vx & 31i32)
+            let lz: u32 = int.truncate(vz & 31i32)
+            if ((fw.occ_l0[cur_l0_base + col] >> lz) & 1u32) != 0u32 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Compute an entity's stationary voxel box (exact current occupancy footprint).
+pub fn entity_stationary_voxel_box(e: FowEntity, cfg: FowConfig) -> VoxelBox {
+    let inv_v = if float.gt(cfg.voxel_size_m, 0.0001f32) {
+        1.0f32 / cfg.voxel_size_m
+    } else {
+        2.0f32
+    }
+    VoxelBox(min_x: floor_i32((e.pos_x - cfg.half_width_m) * inv_v), min_y: floor_i32(e.pos_y *
+        inv_v), min_z: floor_i32((e.pos_z - cfg.half_width_m) * inv_v), max_x: floor_i32((e.pos_x +
+        cfg.half_width_m) * inv_v), max_y: floor_i32((e.pos_y + cfg.height_m) * inv_v),
+        max_z: floor_i32((e.pos_z + cfg.half_width_m) * inv_v))
+}
+
+/// Step from an entity's current head voxel toward its velocity look-ahead position (`vel * look_ahead_s`),
+/// stopping before any solid voxel so the look-ahead probe stays in reachable air.
+pub fn entity_future_head_air_safe(fw: FlatVoxelWorld, e: FowEntity, cfg: FowConfig) -> (i32, i32,
+    i32) {
+    let inv_v = if float.gt(cfg.voxel_size_m, 0.0001f32) {
+        1.0f32 / cfg.voxel_size_m
+    } else {
+        2.0f32
+    }
+    let x0 = floor_i32(e.pos_x * inv_v)
+    let y0 = floor_i32((e.pos_y + cfg.height_m) * inv_v)
+    let z0 = floor_i32(e.pos_z * inv_v)
+    let x1 = floor_i32((e.pos_x + e.vel_x * cfg.look_ahead_s) * inv_v)
+    let y1 = floor_i32((e.pos_y + cfg.height_m + e.vel_y * cfg.look_ahead_s) * inv_v)
+    let z1 = floor_i32((e.pos_z + e.vel_z * cfg.look_ahead_s) * inv_v)
+    let mut cx = x0
+    let mut cy = y0
+    let mut cz = z0
+    let steps = order.max(int.abs(x1 - x0), order.max(int.abs(y1 - y0), int.abs(z1 - z0)))
+    if steps <= 0i32 {
+        return (cx, cy, cz)
+    }
+    let n = nonneg_i32_to_u64(steps)
+    let s64: i64 = int.widen(steps)
+    let dx64: i64 = int.widen(x1 - x0)
+    let dy64: i64 = int.widen(y1 - y0)
+    let dz64: i64 = int.widen(z1 - z0)
+    let dx_fp: i64 = (dx64 << 16i64) / s64
+    let dy_fp: i64 = (dy64 << 16i64) / s64
+    let dz_fp: i64 = (dz64 << 16i64) / s64
+    let x0_64: i64 = int.widen(x0)
+    let y0_64: i64 = int.widen(y0)
+    let z0_64: i64 = int.widen(z0)
+    let mut px: i64 = (x0_64 << 16i64) + 32768i64
+    let mut py: i64 = (y0_64 << 16i64) + 32768i64
+    let mut pz: i64 = (z0_64 << 16i64) + 32768i64
+    for _ in 0u64 .. n {
+        px += dx_fp
+        py += dy_fp
+        pz += dz_fp
+        let nx: i32 = int.truncate(px >> 16i64)
+        let ny: i32 = int.truncate(py >> 16i64)
+        let nz: i32 = int.truncate(pz >> 16i64)
+        if flat_is_solid(fw, nx, ny, nz) {
+            break
+        }
+        cx = nx
+        cy = ny
+        cz = nz
+    }
+    (cx, cy, cz)
+}
+
+/// P1 Adopted Visibility Test (16-ray fallback + velocity look-ahead): 16 independent rays
+/// across all 4 XZ corners of A's box x all 4 XZ corners of B's box over A1 L1 OR+AND
+/// pyramids + A3 air prefilter, plus an air-safe velocity look-ahead probe when occluded.
+/// Canonicalizes (a, b) for exact symmetry.
+pub fn test_pair_16_rays_boxes(fw: FlatVoxelWorld, box_a: VoxelBox, box_b: VoxelBox, fut_a: (i32,
+    i32, i32), fut_b: (i32, i32, i32), max_air_chunk_radius: i32) -> bool {
+    if box_a.max_x + 1i32 >= box_b.min_x && box_b.max_x + 1i32 >= box_a.min_x && box_a.max_y +
+        1i32 >= box_b.min_y && box_b.max_y + 1i32 >= box_a.min_y && box_a.max_z + 1i32 >=
+        box_b.min_z && box_b.max_z + 1i32 >= box_a.min_z {
+        return true
+    }
+    let ca_min = voxel.voxel_to_chunk(box_a.min_x, box_a.min_y, box_a.min_z)
+    let ca_max = voxel.voxel_to_chunk(box_a.max_x, box_a.max_y, box_a.max_z)
+    let cb_min = voxel.voxel_to_chunk(box_b.min_x, box_b.min_y, box_b.min_z)
+    let cb_max = voxel.voxel_to_chunk(box_b.max_x, box_b.max_y, box_b.max_z)
+    if ca_min == ca_max && cb_min == cb_max && ca_min != cb_min {
+        if !flat_has_air_path(fw, ca_min, cb_min, max_air_chunk_radius) {
+            return false
+        }
+    }
+    let swap_dir = box_a.min_x > box_b.min_x || (box_a.min_x == box_b.min_x && (box_a.min_y >
+        box_b.min_y || (box_a.min_y == box_b.min_y && box_a.min_z > box_b.min_z)))
+    let (bsa, bsb, fa, fb) = if swap_dir {
+        (box_b, box_a, fut_b, fut_a)
+    } else {
+        (box_a, box_b, fut_a, fut_b)
+    }
+    // 4 XZ corners of A x 4 XZ corners of B = 16 independent rays.
+    let ay_top = bsa.max_y
+    let by_top = bsb.max_y
+    let sx: Inline[i32, 4] =[bsa.min_x, bsa.max_x, bsa.min_x, bsa.max_x]
+    let sy: Inline[i32, 4] =[ay_top, ay_top, ay_top, ay_top]
+    let sz: Inline[i32, 4] =[bsa.min_z, bsa.min_z, bsa.max_z, bsa.max_z]
+    let tx: Inline[i32, 4] =[bsb.min_x, bsb.max_x, bsb.min_x, bsb.max_x]
+    let ty: Inline[i32, 4] =[by_top, by_top, by_top, by_top]
+    let tz: Inline[i32, 4] =[bsb.min_z, bsb.min_z, bsb.max_z, bsb.max_z]
+    for i in 0u64 .. 4u64 {
+        for j in 0u64 .. 4u64 {
+            if ray_segment_clear_a1(fw, sx[i], sy[i], sz[i], tx[j], ty[j], tz[j]) {
+                return true
+            }
+        }
+    }
+    // Velocity look-ahead probe: reveal peekers `look_ahead_s` before they cross a corner.
+    let (fax, fay, faz) = fa
+    let (fbx, fby, fbz) = fb
+    if fax != ((bsa.min_x + bsa.max_x) >> 1i32) || faz != ((bsa.min_z + bsa.max_z) >> 1i32) ||
+        fbx != ((bsb.min_x + bsb.max_x) >> 1i32) || fbz != ((bsb.min_z + bsb.max_z) >> 1i32) {
+        if ray_segment_clear_a1(fw, fax, fay, faz, fbx, fby, fbz) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn test_pair_16_rays(fw: FlatVoxelWorld, a: FowEntity, b: FowEntity, cfg: FowConfig) -> bool {
+    let ba = entity_stationary_voxel_box(a, cfg)
+    let bb = entity_stationary_voxel_box(b, cfg)
+    let fa = entity_future_head_air_safe(fw, a, cfg)
+    let fb = entity_future_head_air_safe(fw, b, cfg)
+    test_pair_16_rays_boxes(fw, ba, bb, fa, fb, cfg.max_air_chunk_radius)
+}
+
+/// Independent 1,024-ray L0 brute-force oracle for P1 verification.
+pub fn oracle_pair_visible_1024_l0(fw: FlatVoxelWorld, a: FowEntity, b: FowEntity,
+    cfg: FowConfig) -> bool {
+    let inv_v = if float.gt(cfg.voxel_size_m, 0.0001f32) {
+        1.0f32 / cfg.voxel_size_m
+    } else {
+        2.0f32
+    }
+    let ax0 = floor_i32((a.pos_x - cfg.half_width_m) * inv_v)
+    let ax1 = floor_i32((a.pos_x + cfg.half_width_m) * inv_v)
+    let ay0 = floor_i32(a.pos_y * inv_v)
+    let ay1 = floor_i32((a.pos_y + cfg.height_m) * inv_v)
+    let az0 = floor_i32((a.pos_z - cfg.half_width_m) * inv_v)
+    let az1 = floor_i32((a.pos_z + cfg.half_width_m) * inv_v)
+    let bx0 = floor_i32((b.pos_x - cfg.half_width_m) * inv_v)
+    let bx1 = floor_i32((b.pos_x + cfg.half_width_m) * inv_v)
+    let by0 = floor_i32(b.pos_y * inv_v)
+    let by1 = floor_i32((b.pos_y + cfg.height_m) * inv_v)
+    let bz0 = floor_i32((b.pos_z - cfg.half_width_m) * inv_v)
+    let bz1 = floor_i32((b.pos_z + cfg.half_width_m) * inv_v)
+    for si in 0u64 .. 32u64 {
+        let sx = lerp_i32(ax0, ax1, si & 1u64, 1u64)
+        let sy = lerp_i32(ay0, ay1, (si >> 1u64) & 7u64, 7u64)
+        let sz = lerp_i32(az0, az1, (si >> 4u64) & 1u64, 1u64)
+        for ti in 0u64 .. 32u64 {
+            let tx = lerp_i32(bx0, bx1, ti & 1u64, 1u64)
+            let ty = lerp_i32(by0, by1, (ti >> 1u64) & 7u64, 7u64)
+            let tz = lerp_i32(bz0, bz1, (ti >> 4u64) & 1u64, 1u64)
+            if l0_segment_clear(fw, sx, sy, sz, tx, ty, tz) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn l0_segment_clear(fw: FlatVoxelWorld, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) ->
+    bool {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dz = z1 - z0
+    let steps_i32 = order.max(int.abs(dx), order.max(int.abs(dy), int.abs(dz)))
+    if steps_i32 <= 1i32 {
+        return true
+    }
+    let steps = nonneg_i32_to_u64(steps_i32)
+    let s64: i64 = int.widen(steps_i32)
+    let dx64: i64 = int.widen(dx)
+    let dy64: i64 = int.widen(dy)
+    let dz64: i64 = int.widen(dz)
+    let dx_fp: i64 = (dx64 << 16i64) / s64
+    let dy_fp: i64 = (dy64 << 16i64) / s64
+    let dz_fp: i64 = (dz64 << 16i64) / s64
+    let x064: i64 = int.widen(x0)
+    let y064: i64 = int.widen(y0)
+    let z064: i64 = int.widen(z0)
+    let mut px: i64 = (x064 << 16i64) + 32768i64
+    let mut py: i64 = (y064 << 16i64) + 32768i64
+    let mut pz: i64 = (z064 << 16i64) + 32768i64
+    for _ in 1u64 .. steps {
+        px += dx_fp
+        py += dy_fp
+        pz += dz_fp
+        if flat_is_solid(fw, int.truncate(px >> 16i64), int.truncate(py >> 16i64), int.truncate(
+            pz >> 16i64)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Persistent staggered Fog of War state tracking last-visible timestamps and N x N VisMatrix.
+pub type FowEngine: send + cross {
+    cfg: FowConfig,
+    slice_count: u64,
+    current_slice: u64,
+    last_vis_ms: List[u64],
+    has_ever_vis: List[u8],
+    matrix: VisMatrix,
+    pairs_tested_total: u64
+}
+
+pub fn new_fow_engine(cfg: FowConfig) -> FowEngine {
+    let n = cfg.max_entities
+    let slices: u64 = if cfg.fow_hz == 0u32 || cfg.server_hz <= cfg.fow_hz {
+        1u64
+    } else {
+        int.widen((cfg.server_hz + cfg.fow_hz - 1u32) / cfg.fow_hz)
+    }
+    let pairs = n * n
+    let mut last_vis_ms: List[u64] = list.with_capacity(pairs)
+    list.fill(mut last_vis_ms, pairs, 0u64)
+    let mut has_ever_vis: List[u8] = list.with_capacity(pairs)
+    list.fill(mut has_ever_vis, pairs, 0u8)
+    FowEngine(cfg, slice_count: slices, current_slice: 0u64, last_vis_ms: take last_vis_ms,
+        has_ever_vis: take has_ever_vis, matrix: new_vis_matrix(n, true), pairs_tested_total: 0u64)
+}
+
+/// Run one staggered visibility slice (enemy-only, symmetric, with `cfg.persist_ms` hysteresis).
+/// Precomputes air-safe velocity-expanded boxes once per entity (O(N)) and runs the 16-ray
+/// A1+A3 test on this slice's enemy pairs.
+pub fn step_fow_slice(mut eng: FowEngine, fw: FlatVoxelWorld, entities: List[FowEntity],
+    now_ms: u64) -> u64 {
+    let n = order.min(eng.cfg.max_entities, list.len(entities))
+    let slice = eng.current_slice
+    let sc = eng.slice_count
+    let mut tested: u64 = 0u64
+    let mut pair_seq: u64 = 0u64
+    let mut boxes: List[VoxelBox] = list.with_capacity(n)
+    let mut futs: List[(i32, i32, i32)] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        if entities[i].active {
+            list.push(mut boxes, entity_stationary_voxel_box(entities[i], eng.cfg))
+            list.push(mut futs, entity_future_head_air_safe(fw, entities[i], eng.cfg))
+        } else {
+            list.push(mut boxes, VoxelBox(min_x: 0i32, min_y: 0i32, min_z: 0i32, max_x: 0i32,
+                max_y: 0i32, max_z: 0i32))
+            list.push(mut futs, (0i32, 0i32, 0i32))
+        }
+    }
+    for i in 0u64 .. n {
+        let ei = entities[i]
+        if !ei.active {
+            continue
+        }
+        let i16: u16 = int.truncate(i)
+        vis_set(mut eng.matrix, i16, i16, true)
+        for j in (i + 1u64) .. n {
+            let ej = entities[j]
+            if !ej.active {
+                continue
+            }
+            let j16: u16 = int.truncate(j)
+            if ei.team == ej.team {
+                vis_set(mut eng.matrix, i16, j16, true)
+                vis_set(mut eng.matrix, j16, i16, true)
+                continue
+            }
+            let in_slice = (pair_seq % sc) == slice
+            pair_seq += 1u64
+            let p_ij = i * eng.cfg.max_entities + j
+            let p_ji = j * eng.cfg.max_entities + i
+            if in_slice {
+                let clear = test_pair_16_rays_boxes(fw, boxes[i], boxes[j], futs[i], futs[j],
+                    eng.cfg.max_air_chunk_radius)
+                tested += 1u64
+                if clear {
+                    eng.last_vis_ms[p_ij] = now_ms
+                    eng.last_vis_ms[p_ji] = now_ms
+                    eng.has_ever_vis[p_ij] = 1u8
+                    eng.has_ever_vis[p_ji] = 1u8
+                    vis_set(mut eng.matrix, i16, j16, true)
+                    vis_set(mut eng.matrix, j16, i16, true)
+                } else {
+                    let persist = eng.has_ever_vis[p_ij] != 0u8 && now_ms <= eng.last_vis_ms[p_ij] +
+                        eng.cfg.persist_ms
+                    vis_set(mut eng.matrix, i16, j16, persist)
+                    vis_set(mut eng.matrix, j16, i16, persist)
+                }
+            } else if eng.has_ever_vis[p_ij] != 0u8 && now_ms > eng.last_vis_ms[p_ij] +
+                eng.cfg.persist_ms {
+                if vis_get(eng.matrix, i16, j16) {
+                    vis_set(mut eng.matrix, i16, j16, false)
+                    vis_set(mut eng.matrix, j16, i16, false)
+                }
+            }
+        }
+    }
+    eng.current_slice = (slice + 1u64) % sc
+    eng.matrix.stamp_ms = now_ms
+    eng.pairs_tested_total += tested
+    tested
+}
+
+// ============================================================================
+// Separate-Unit + Latest[T] Fog of War Worker (CONC-13 + CONC-15)
+// ============================================================================
+pub type FowUnitJob: cross {
+    world: Shared[FlatVoxelWorld],
+    entities: List[FowEntity],
+    now_ms: u64,
+    reply: Client[VisMatrix]
+}
+
+type FowWorkerArg: cross {
+    cfg: FowConfig,
+    ready: Client[Client[FowUnitJob]]
+}
+
+fn fow_unit_main(take arg: FowWorkerArg) -> u64 waits {
+    let FowWorkerArg(cfg, ready: take ready_c) = take arg
+    let made: Result[(Client[FowUnitJob], Inbox[FowUnitJob]), Capacity] = conn.new(4u64,
+        bytes 16777216)
+    let Ok((take job_client, take job_inbox)) = take made else {
+        return 0u64
+    }
+    let _ = conn.send(ready_c, take job_client)
+    let mut eng = new_fow_engine(cfg)
+    let mut slices_run: u64 = 0u64
+    loop {
+        match conn.receive(job_inbox) {
+            Ok(take job) => {
+                let FowUnitJob(world: take w_shared, entities: take ents, now_ms, reply: take rep) =
+                    take job
+                let _ = step_fow_slice(mut eng, w_shared, ents, now_ms)
+                slices_run += 1u64
+                let out = VisMatrix(max_entities: eng.matrix.max_entities,
+                    words_per_row: eng.matrix.words_per_row, bits: clone(eng.matrix.bits),
+                    stamp_ms: eng.matrix.stamp_ms)
+                let _ = conn.send(rep, take out)
+            },
+            Error(Closed) => break,
+            Error(Capacity(_)) => break
+        }
+    }
+    slices_run
+}
+
+/// Handle to a running separate-unit Fog of War worker backed by `Latest[FowWorldSnapshot]`
+/// and publishing `Latest[VisMatrix]`.
+pub type FowUnitHandle {
+    job_tx: Client[FowUnitJob],
+    unit_task: Task[u64],
+    world_latest: Latest[FowWorldSnapshot],
+    vis_latest: Latest[VisMatrix]
+}
+
+/// Spawn the P1 Fog of War worker in a separate unit (`task.spawn_unit`), wired to read
+/// the world through `Latest[FowWorldSnapshot]` and publish results to `Latest[VisMatrix]`.
+pub fn spawn_fow_unit(tasks: Tasks, cfg: FowConfig, world_latest: Latest[FowWorldSnapshot],
+    vis_latest: Latest[VisMatrix]) -> Result[FowUnitHandle, Capacity] waits {
+    let ready_res: Result[(Client[Client[FowUnitJob]], Inbox[Client[FowUnitJob]]), Capacity] =
+        conn.new(1u64, bytes 4096)
+    let (take ready_tx, take ready_rx) = ready_res?
+    let arg = FowWorkerArg(cfg, ready: take ready_tx)
+    let unit_task = match task.spawn_unit(tasks, bytes 67108864, take arg, fow_unit_main) {
+        Ok(take t) => take t,
+        Error((cap, _)) => return Error(cap)
+    }
+    let Ok(take job_tx) = conn.receive(ready_rx) else {
+        return Error(Capacity(requested: 0u64, available: 0u64))
+    }
+    Ok(FowUnitHandle(job_tx: take job_tx, unit_task: take unit_task, world_latest: latest.handle(
+        world_latest), vis_latest: latest.handle(vis_latest)))
+}
+
+/// Read the latest world snapshot from `Latest[FowWorldSnapshot]`, dispatch one staggered
+/// visibility slice to the separate FOW unit, and publish the resulting `VisMatrix` to
+/// `Latest[VisMatrix]`.
+pub fn pump_fow_unit_once(h: FowUnitHandle) -> Result[u64, Capacity] waits {
+    let snap = latest.read(h.world_latest)
+    let shared_world: Shared[FlatVoxelWorld] = clone(snap.world)
+    let rep_res: Result[(Client[VisMatrix], Inbox[VisMatrix]), Capacity] = conn.new(1u64,
+        bytes 1048576)
+    let (take rep_tx, take rep_rx) = rep_res?
+    let job = FowUnitJob(world: take shared_world, entities: clone(snap.entities),
+        now_ms: snap.now_ms, reply: take rep_tx)
+    let _ = conn.send(h.job_tx, take job)
+    match conn.receive(rep_rx) {
+        Ok(take mat) => {
+            let stamp = mat.stamp_ms
+            latest.publish(h.vis_latest, arc.new(take mat))
+            Ok(stamp)
+        },
+        Error(Capacity(c)) => Error(c),
+        Error(Closed) => Ok(0u64)
+    }
+}
+
+pub fn stop_fow_unit(take h: FowUnitHandle) -> u64 waits {
+    let FowUnitHandle(job_tx: take tx, unit_task: take ut, world_latest: take _w,
+        vis_latest: take _v) = take h
+    let _ = take tx
+    match task.join(take ut) {
+        Ok(n) => n,
+        _ => 0u64
+    }
+}

@@ -1,0 +1,254 @@
+// Mechanism 2: Client redundant input ring with tap-edge latching and ACK-driven adaptive
+// redundancy (4..16 commands), plus server input ring with lookahead DoS guards and
+// strict monotonicity.
+/// Client-side 64-tick input command ring.
+pub type ClientInputRing: send + cross {
+    cmds: Inline[types.InputCmd, 64],
+    present: Inline[bool, 64],
+    latest_tick: u32,
+    has_latest: bool,
+    last_acked_tick: u32,
+    has_acked: bool,
+    latched_buttons: u16,
+    latched_subtick_fire: u8
+}
+
+pub fn new_client_input_ring() -> ClientInputRing noalloc {
+    ClientInputRing(cmds: [types.empty_input_cmd(0); 64], present: [false; 64], latest_tick: 0,
+        has_latest: false, last_acked_tick: 0, has_acked: false, latched_buttons: 0,
+        latched_subtick_fire: 0)
+}
+
+/// Latch momentary button presses so clicks shorter than one tick are never dropped.
+pub fn latch_edge(mut ring: ClientInputRing, buttons: u16, subtick_fire: u8) noalloc {
+    ring.latched_buttons = ring.latched_buttons | buttons
+    if subtick_fire != 0u8 && ring.latched_subtick_fire == 0u8 {
+        ring.latched_subtick_fire = subtick_fire
+    }
+}
+
+/// Record a finalized fixed-tick input command, folding any latched edge presses.
+pub fn push_client_cmd(mut ring: ClientInputRing, cmd: types.InputCmd) -> types.InputCmd noalloc {
+    let mut merged = cmd
+    merged.move_x = types.clamp_move_axis(merged.move_x)
+    merged.move_y = types.clamp_move_axis(merged.move_y)
+    merged.buttons = merged.buttons | ring.latched_buttons
+    if merged.subtick_fire == 0u8 {
+        merged.subtick_fire = ring.latched_subtick_fire
+    }
+    ring.latched_buttons = 0u16
+    ring.latched_subtick_fire = 0u8
+    let t64: u64 = int.widen(merged.tick)
+    let idx: u64 = t64 & types.RING_MASK
+    ring.cmds[idx] = merged
+    ring.present[idx] = true
+    ring.latest_tick = merged.tick
+    ring.has_latest = true
+    merged
+}
+
+pub fn note_server_ack_input(mut ring: ClientInputRing, ack_input_tick: u32) noalloc {
+    if !ring.has_acked || ack_input_tick > ring.last_acked_tick {
+        ring.last_acked_tick = ack_input_tick
+        ring.has_acked = true
+    }
+}
+
+pub fn get_client_cmd(ring: ClientInputRing, tick: u32) -> Option[types.InputCmd] noalloc {
+    let t64: u64 = int.widen(tick)
+    let idx: u64 = t64 & types.RING_MASK
+    if ring.present[idx] && ring.cmds[idx].tick == tick {
+        Some(ring.cmds[idx])
+    } else {
+        None
+    }
+}
+
+/// Build an ACK-driven redundant InputBundle (newest-first: cmds[0] = end_tick, cmds[i] = end_tick - i).
+pub fn build_input_bundle(ring: ClientInputRing, interp_tick_offset: u8, interp_frac: u8,
+    nack_count: u8, nack_ids: Inline[u16, 16]) -> types.InputBundle {
+    let mut bundle = types.empty_input_bundle()
+    bundle.interp_tick_offset = interp_tick_offset
+    bundle.interp_frac = interp_frac
+    bundle.nack_count = nack_count
+    bundle.nack_ids = nack_ids
+    if !ring.has_latest {
+        return bundle
+    }
+    let end_tick = ring.latest_tick
+    bundle.end_tick = end_tick
+    let unacked: u64 = if ring.has_acked && end_tick >= ring.last_acked_tick {
+        let diff: u64 = int.widen(end_tick - ring.last_acked_tick)
+        diff + 2u64
+    } else {
+        let end64: u64 = int.widen(end_tick)
+        end64 + 1u64
+    }
+    let want: u64 = order.clamp(unacked, types.MIN_INPUT_CMD_COUNT, types.MAX_INPUT_CMD_COUNT)
+    let mut count: u64 = 0
+    for i in 0u64 .. want {
+        let i32_off: u32 = int.truncate(i)
+        if i32_off > end_tick {
+            break
+        }
+        let t: u32 = end_tick - i32_off
+        let t64: u64 = int.widen(t)
+        let idx: u64 = t64 & types.RING_MASK
+        if ring.present[idx] && ring.cmds[idx].tick == t {
+            bundle.cmds[count] = ring.cmds[idx]
+            count += 1u64
+        } else {
+            break
+        }
+    }
+    bundle.cmd_count = int.truncate(count)
+    bundle
+}
+
+/// Server-side 64-tick per-client input ring with DoS bounds and queue-depth tracking.
+pub type ServerInputRing: send + cross {
+    cmds: Inline[types.InputCmd, 64],
+    present: Inline[bool, 64],
+    interp_offsets: Inline[u8, 64],
+    interp_fracs: Inline[u8, 64],
+    last_consumed_tick: u32,
+    has_consumed: bool,
+    last_cmd: types.InputCmd,
+    highest_received_tick: u32,
+    has_received: bool,
+    total_consumed: u64,
+    total_starved: u64,
+    total_rejected: u64
+}
+
+pub fn new_server_input_ring() -> ServerInputRing noalloc {
+    ServerInputRing(cmds: [types.empty_input_cmd(0); 64], present: [false; 64],
+        interp_offsets: [0u8; 64], interp_fracs: [0u8; 64], last_consumed_tick: 0,
+        has_consumed: false, last_cmd: types.empty_input_cmd(0), highest_received_tick: 0,
+        has_received: false, total_consumed: 0, total_starved: 0, total_rejected: 0)
+}
+
+/// Ingest a client InputBundle on the server with strict DoS bounds and monotonicity.
+pub fn ingest_bundle(mut ring: ServerInputRing, server_tick: u32, bundle: types.InputBundle) ->
+    Result[u64, types.WireError] noalloc {
+    let count: u64 = int.widen(bundle.cmd_count)
+    if count == 0u64 || count > types.MAX_INPUT_CMD_COUNT {
+        ring.total_rejected += 1u64
+        return Error(InvalidValue)
+    }
+    let end_tick = bundle.end_tick
+    let past_u32: u32 = int.truncate(types.MAX_INPUT_PAST_TICKS)
+    let look_u32: u32 = int.truncate(types.MAX_INPUT_LOOKAHEAD_TICKS)
+    let min_allowed: u32 = if server_tick > past_u32 {
+        server_tick - past_u32
+    } else {
+        0u32
+    }
+    let max_allowed: u32 = int.saturating_add(server_tick, look_u32)
+    if end_tick < min_allowed || end_tick > max_allowed {
+        ring.total_rejected += 1u64
+        return Error(LookaheadRejected)
+    }
+    let mut inserted: u64 = 0
+    for i in 0u64 .. count {
+        let off: u32 = int.truncate(i)
+        if off > end_tick {
+            break
+        }
+        let t = end_tick - off
+        if ring.has_consumed && t <= ring.last_consumed_tick {
+            continue
+        }
+        let t64: u64 = int.widen(t)
+        let idx: u64 = t64 & types.RING_MASK
+        if ring.present[idx] && ring.cmds[idx].tick == t {
+            continue
+        }
+        let mut cmd = bundle.cmds[i]
+        cmd.tick = t
+        cmd.move_x = types.clamp_move_axis(cmd.move_x)
+        cmd.move_y = types.clamp_move_axis(cmd.move_y)
+        ring.cmds[idx] = cmd
+        ring.present[idx] = true
+        ring.interp_offsets[idx] = bundle.interp_tick_offset
+        ring.interp_fracs[idx] = bundle.interp_frac
+        if !ring.has_received || t > ring.highest_received_tick {
+            ring.highest_received_tick = t
+            ring.has_received = true
+        }
+        inserted += 1u64
+    }
+    Ok(inserted)
+}
+
+pub type ConsumedInput: key + send + cross {
+    cmd: types.InputCmd,
+    interp_tick_offset: u8,
+    interp_frac: u8,
+    starved: bool,
+    queue_depth_ticks: i32
+}
+
+pub fn contiguous_depth(ring: ServerInputRing, server_tick: u32) -> i32 noalloc {
+    let s64: u64 = int.widen(server_tick)
+    let idx0: u64 = s64 & types.RING_MASK
+    if !(ring.present[idx0] && ring.cmds[idx0].tick == server_tick) {
+        return -1i32
+    }
+    let mut depth: i32 = 0
+    for step in 1u64 .. 32u64 {
+        let t: u32 = int.wrapping_add(server_tick, int.truncate(step))
+        let t64: u64 = int.widen(t)
+        let idx: u64 = t64 & types.RING_MASK
+        if ring.present[idx] && ring.cmds[idx].tick == t {
+            depth += 1i32
+        } else {
+            break
+        }
+    }
+    depth
+}
+
+pub fn consume_server_tick(mut ring: ServerInputRing, server_tick: u32) -> ConsumedInput noalloc {
+    let depth = contiguous_depth(ring, server_tick)
+    let s64: u64 = int.widen(server_tick)
+    let idx: u64 = s64 & types.RING_MASK
+    ring.total_consumed += 1u64
+    if ring.present[idx] && ring.cmds[idx].tick == server_tick {
+        let cmd = ring.cmds[idx]
+        let off = ring.interp_offsets[idx]
+        let frac = ring.interp_fracs[idx]
+        ring.present[idx] = false
+        ring.last_consumed_tick = server_tick
+        ring.has_consumed = true
+        ring.last_cmd = cmd
+        ConsumedInput(cmd, interp_tick_offset: off, interp_frac: frac, starved: false,
+            queue_depth_ticks: depth)
+    } else {
+        ring.total_starved += 1u64
+        ring.last_consumed_tick = server_tick
+        ring.has_consumed = true
+        let mut ext = ring.last_cmd
+        ext.tick = server_tick
+        ext.buttons = ext.buttons & (types.BTN_ADS | types.BTN_CROUCH | types.BTN_PRONE |
+            types.BTN_SPRINT)
+        ext.subtick_fire = 0u8
+        ConsumedInput(cmd: ext, interp_tick_offset: 0u8, interp_frac: 0u8, starved: true,
+            queue_depth_ticks: depth)
+    }
+}
+
+/// Compute exact sub-tick fire instant in ticks: (tick - 1) + (subtick_fire - 1) / 255.0.
+pub fn subtick_fire_time(cmd: types.InputCmd) -> Option[f64] noalloc {
+    if cmd.subtick_fire == 0u8 {
+        None
+    } else {
+        let base: f64 = if cmd.tick > 0u32 {
+            float.from_int(cmd.tick - 1u32)
+        } else {
+            0.0
+        }
+        let sf: f64 = float.from_int(cmd.subtick_fire - 1u8)
+        Some(base + sf / 255.0)
+    }
+}

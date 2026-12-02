@@ -1,0 +1,34 @@
+name: Package laws
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HIRSEL_VERSION: v0.4.2-pre
+  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.2-pre-x86_64-unknown-linux-gnu.tar.gz
+  HIRSEL_TARGET_ARCHIVE_SHA256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
+
+jobs:
+  laws:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Hirsel toolchain
+        run: tools/install-hirsel
+      - name: Check the format, the package and its authority
+        run: |
+          hirsel fmt --check .
+          hirsel check . --frozen
+          hirsel audit . --frozen
+      - name: Run the package laws
+        run: hirsel test . --locked --rerun --test-timeout 300 -j 2

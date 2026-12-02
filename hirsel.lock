@@ -1,0 +1,34 @@
+# hirsel.lock: written by hirsel; do not edit.
+version = 2
+
+[[package]]
+id = "hirsel.ai/bitpack@1"
+version = "1.0.0"
+root = "sha256:c15a3ee5d495387bdc37d07334f2b7b774398262a12eaf069b9cd87e9131e52b"
+source = "git:https://github.com/hirsel-lang/bitpack.git#ac3460203515c5b200cd227d213c0d74e43de0ff"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/math3d@1"
+version = "1.0.0"
+root = "sha256:8b2d05b7ae111067a4686cb25186e7d10f81ecab05e6f06748d26fe8135aa56b"
+source = "via:hirsel.ai/voxel@1"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/netcode@1"
+version = "1.0.0"
+source = "member:."
+edges = ["hirsel.ai/bitpack@1", "hirsel.ai/voxel@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/voxel@1"
+version = "1.0.0"
+root = "sha256:5a8b85974cb331a78a1a1a00efc5663f2df43864f80d93489ded386f749c4275"
+source = "git:https://github.com/hirsel-lang/voxel.git#f4fc3e44b1263df88da909245a961e82f1b640e4"
+edges = ["hirsel.ai/math3d@1", "std@1"]
+
+[[package]]
+id = "std@1"
+source = "toolchain"
+edges = []

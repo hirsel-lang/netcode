@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+archive="$RUNNER_TEMP/$HIRSEL_TARGET_ARCHIVE"
+prefix="$RUNNER_TEMP/hirsel"
+curl --proto '=https' --tlsv1.2 -fsSL \
+    "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$HIRSEL_TARGET_ARCHIVE" \
+    -o "$archive"
+printf '%s  %s\n' "$HIRSEL_TARGET_ARCHIVE_SHA256" "$archive" | sha256sum --check --strict -
+mkdir "$prefix"
+tar -xzf "$archive" -C "$prefix"
+test -x "$prefix/hirsel"
+echo "$prefix" >> "$GITHUB_PATH"

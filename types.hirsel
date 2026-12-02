@@ -1,0 +1,387 @@
+// Shared caller configuration, wire protocol framing structures, and per-field
+// bitpack model IDs for hirsel.ai/netcode.
+// All scale, rate, MTU, downlink, duel-set, rewind, and FoW parameters live in NetConfig.
+// Structural protocol constants (wire format & ring mechanics, not game policy).
+pub const RING_SIZE: u64 = 64
+
+pub const RING_MASK: u64 = 63
+
+pub const SEQ_REPLAY_WINDOW: u64 = 256
+
+pub const MAX_INPUT_CMD_COUNT: u64 = 16
+
+pub const MIN_INPUT_CMD_COUNT: u64 = 4
+
+pub const MAX_INPUT_LOOKAHEAD_TICKS: u64 = 64
+
+pub const MAX_INPUT_PAST_TICKS: u64 = 64
+
+pub const MAX_NACKS_PER_PACKET: u64 = 16
+
+pub const MIN_ENTITY_DELTA_BYTES: u64 = 6
+
+pub const CH1_FRAG_MAX_BYTES: u64 = 240
+
+pub const CHALLENGE_PAD_BYTES: u64 = 512
+
+pub const COOKIE_BUCKET_TTL: u64 = 4
+
+pub const AEAD_TAG_BYTES: u64 = 16
+
+pub const OUTER_HEADER_BYTES: u64 = 7
+
+// Packet outer flags/type values.
+pub const PKT_CHALLENGE_REQ: u8 = 1
+
+pub const PKT_CHALLENGE_RESP: u8 = 2
+
+pub const PKT_CONNECT_REQ: u8 = 3
+
+pub const PKT_CONNECT_RESP: u8 = 4
+
+pub const PKT_INPUT: u8 = 5
+
+pub const PKT_SNAPSHOT: u8 = 6
+
+pub const PKT_DISCONNECT: u8 = 7
+
+// Entity delta modes (2 bits).
+pub const DELTA_FROM_ACKED: u8 = 0
+
+pub const DELTA_FULL_STATE: u8 = 1
+
+pub const DELTA_REMOVE: u8 = 2
+
+pub const DELTA_DUEL_FROM_ACKED: u8 = 3
+
+// Generic input action bit masks.
+pub const BTN_FIRE: u16 = 1
+
+pub const BTN_ADS: u16 = 2
+
+pub const BTN_JUMP: u16 = 4
+
+pub const BTN_CROUCH: u16 = 8
+
+pub const BTN_PRONE: u16 = 16
+
+pub const BTN_SPRINT: u16 = 32
+
+pub const BTN_RELOAD: u16 = 64
+
+pub const BTN_USE_SEAT: u16 = 128
+
+pub const BTN_MELEE: u16 = 256
+
+pub const BTN_GRENADE: u16 = 512
+
+pub const BTN_LEAN_L: u16 = 1024
+
+pub const BTN_LEAN_R: u16 = 2048
+
+// Viewer-entity slot flags.
+pub const SLOT_IN_SCOPE: u8 = 1
+
+pub const SLOT_VISIBLE: u8 = 2
+
+pub const SLOT_DIRTY_EVENT: u8 = 4
+
+pub const SLOT_IN_DUEL: u8 = 8
+
+pub const SLOT_SQUAD: u8 = 16
+
+pub const SLOT_SAME_VEHICLE: u8 = 32
+
+// Per-field bitpack model IDs (static model id per field kind for drop-in entropy coding).
+pub const MODEL_ACK_PREFIX: u16 = 1
+
+pub const MODEL_ACK_SEQ_DELTA: u16 = 2
+
+pub const MODEL_ACK_SEQ_FULL: u16 = 3
+
+pub const MODEL_ACK_BITS_BYTE: u16 = 4
+
+pub const MODEL_ACK_HOLD_32US: u16 = 5
+
+pub const MODEL_TICK_U32: u16 = 6
+
+pub const MODEL_INTERP_OFFSET: u16 = 7
+
+pub const MODEL_INTERP_FRAC: u16 = 8
+
+pub const MODEL_CMD_COUNT: u16 = 9
+
+pub const MODEL_YAW_U16: u16 = 10
+
+pub const MODEL_PITCH_I16: u16 = 11
+
+pub const MODEL_YAW_DELTA_I8: u16 = 12
+
+pub const MODEL_PITCH_DELTA_I8: u16 = 13
+
+pub const MODEL_MOVE_AXIS: u16 = 14
+
+pub const MODEL_BUTTONS_U16: u16 = 15
+
+pub const MODEL_WEAPON_SLOT: u16 = 16
+
+pub const MODEL_SUBTICK_FIRE: u16 = 17
+
+pub const MODEL_CHANGE_MASK: u16 = 18
+
+pub const MODEL_QUEUE_Q4: u16 = 19
+
+pub const MODEL_STARVED_BITS: u16 = 20
+
+pub const MODEL_ENTITY_ID: u16 = 21
+
+pub const MODEL_DELTA_MODE: u16 = 22
+
+pub const MODEL_BASE_TICK_TAG: u16 = 23
+
+pub const MODEL_POS_ABS_I32: u16 = 24
+
+pub const MODEL_POS_DELTA_I16: u16 = 25
+
+pub const MODEL_VEL_I16: u16 = 26
+
+pub const MODEL_YAW_PITCH_PACKED: u16 = 27
+
+pub const MODEL_ANIM_STANCE_HEALTH: u16 = 28
+
+pub const MODEL_VEHICLE_SEAT: u16 = 29
+
+pub const MODEL_EVENT_SEQ_TYPE: u16 = 30
+
+pub const MODEL_ENTITY_MASK: u16 = 31
+
+pub const MODEL_CH_COUNT: u16 = 32
+
+pub const MODEL_CH_SEQ: u16 = 33
+
+pub const MODEL_CH_BYTE: u16 = 34
+
+pub const MODEL_NACK_ID: u16 = 35
+
+pub const MODEL_OWN_FLAGS: u16 = 36
+
+pub const MODEL_AMMO_COOLDOWN: u16 = 37
+
+pub const MODEL_FRAG_IDX: u16 = 38
+
+pub const MODEL_BOOL_FLAG: u16 = 39
+
+pub const MODEL_DUEL_RANK: u16 = 40
+
+/// Caller-supplied configuration governing capacity, budgets, scheduling, rewind, and visibility.
+pub type NetConfig: key + send + cross {
+    max_entities: u64,
+    tick_hz: u32,
+    max_datagram_bytes: u64,
+    downlink_bps: u64,
+    burst_cap_bytes: u64,
+    ch0_budget_bytes: u64,
+    ch1_budget_bytes: u64,
+    duel_set_max: u64,
+    max_rewind_ms: u64,
+    fow_hz: u32,
+    fow_persist_ms: u64
+}
+
+/// Validate a caller NetConfig and compute max entities packable per single datagram.
+pub fn max_entities_per_packet(cfg: NetConfig) -> u64 noalloc {
+    let payload: u64 = if cfg.max_datagram_bytes > OUTER_HEADER_BYTES + AEAD_TAG_BYTES + 32u64 {
+        cfg.max_datagram_bytes - OUTER_HEADER_BYTES - AEAD_TAG_BYTES - 32u64
+    } else {
+        MIN_ENTITY_DELTA_BYTES
+    }
+    let est = payload / MIN_ENTITY_DELTA_BYTES
+    if est == 0u64 {
+        1u64
+    } else if est > 255u64 {
+        255u64
+    } else {
+        est
+    }
+}
+
+pub type WireError: key + send + cross = Truncated | Overflow | InvalidValue | InvalidPacketType
+    | ReplayRejected | AuthFailed | Oversize | BadCookie | LookaheadRejected | CapacityRefused
+
+/// Fixed-tick player input command.
+pub type InputCmd: key + send + cross {
+    tick: u32,
+    yaw_q16: u16,
+    pitch_q16: i16,
+    move_x: i8,
+    move_y: i8,
+    buttons: u16,
+    weapon_slot: u8,
+    subtick_fire: u8
+}
+
+pub fn empty_input_cmd(tick: u32) -> InputCmd noalloc {
+    InputCmd(tick, yaw_q16: 0, pitch_q16: 0, move_x: 0, move_y: 0, buttons: 0, weapon_slot: 0,
+        subtick_fire: 0)
+}
+
+/// Client->Server redundant input bundle carrying up to 16 fixed-tick commands and targeted NACK IDs.
+pub type InputBundle: key + send + cross {
+    end_tick: u32,
+    interp_tick_offset: u8,
+    interp_frac: u8,
+    cmd_count: u8,
+    nack_count: u8,
+    nack_ids: Inline[u16, 16],
+    cmds: Inline[InputCmd, 16]
+}
+
+pub fn empty_input_bundle() -> InputBundle noalloc {
+    InputBundle(end_tick: 0, interp_tick_offset: 0, interp_frac: 0, cmd_count: 0, nack_count: 0,
+        nack_ids: [0u16; 16], cmds: [empty_input_cmd(0); 16])
+}
+
+/// Quantized 24-byte canonical entity state (1 mm position, 1 cm/s velocity).
+pub type NetEntityState: key + send + cross {
+    pos_x_mm: i32,
+    pos_y_mm: i32,
+    pos_z_mm: i32,
+    vel_x_cms: i16,
+    vel_y_cms: i16,
+    vel_z_cms: i16,
+    yaw_pitch: u16,
+    anim_stance_health: u16,
+    vehicle_seat: u16,
+    event_seq_type: u16
+}
+
+pub fn empty_entity_state() -> NetEntityState noalloc {
+    NetEntityState(pos_x_mm: 0, pos_y_mm: 0, pos_z_mm: 0, vel_x_cms: 0, vel_y_cms: 0, vel_z_cms: 0,
+        yaw_pitch: 0, anim_stance_health: 100, vehicle_seat: 0, event_seq_type: 0)
+}
+
+/// Authoritative own-player state delivered in every snapshot for client prediction/rollback.
+pub type OwnPlayerState: key + send + cross {
+    ack_input_tick: u32,
+    pos_x_mm: i32,
+    pos_y_mm: i32,
+    pos_z_mm: i32,
+    vel_x_cms: i16,
+    vel_y_cms: i16,
+    vel_z_cms: i16,
+    stance_flags: u16,
+    vehicle_id: u16,
+    seat_idx: u8,
+    health: u8,
+    ammo: u16,
+    fire_cooldown_ticks: u8,
+    teleport_seq: u8,
+    veh_pos_x_mm: i32,
+    veh_pos_y_mm: i32,
+    veh_pos_z_mm: i32,
+    veh_vel_x_cms: i16,
+    veh_vel_y_cms: i16,
+    veh_vel_z_cms: i16,
+    veh_yaw_q16: u16
+}
+
+pub fn empty_own_player_state() -> OwnPlayerState noalloc {
+    OwnPlayerState(ack_input_tick: 0, pos_x_mm: 0, pos_y_mm: 0, pos_z_mm: 0, vel_x_cms: 0,
+        vel_y_cms: 0, vel_z_cms: 0, stance_flags: 0, vehicle_id: 0, seat_idx: 0, health: 100,
+        ammo: 30, fire_cooldown_ticks: 0, teleport_seq: 0, veh_pos_x_mm: 0, veh_pos_y_mm: 0,
+        veh_pos_z_mm: 0, veh_vel_x_cms: 0, veh_vel_y_cms: 0, veh_vel_z_cms: 0, veh_yaw_q16: 0)
+}
+
+/// Reliable Ch 0 control/combat event (fixed 16-byte record).
+pub type ControlEvent: key + send + cross {
+    seq: u16,
+    kind: u8,
+    flags: u8,
+    actor_id: u16,
+    target_id: u16,
+    param_a: u32,
+    param_b: u32
+}
+
+pub fn empty_control_event() -> ControlEvent noalloc {
+    ControlEvent(seq: 0, kind: 0, flags: 0, actor_id: 0, target_id: 0, param_a: 0, param_b: 0)
+}
+
+/// Reliable Ch 1 block fragment (preallocated inline payload, max 240 B).
+pub type BlockFragment: key + send + cross {
+    block_id: u16,
+    frag_idx: u8,
+    frag_count: u8,
+    payload_len: u16,
+    payload: Inline[u8, 240]
+}
+
+pub fn empty_block_fragment() -> BlockFragment noalloc {
+    BlockFragment(block_id: 0, frag_idx: 0, frag_count: 0, payload_len: 0, payload: [0u8; 240])
+}
+
+/// Decoded single entity record inside a snapshot packet.
+pub type SnapshotEntityRecord: key + send + cross {
+    entity_id: u16,
+    delta_mode: u8,
+    base_tick_tag: u8,
+    state: NetEntityState
+}
+
+pub fn empty_snapshot_entity_record() -> SnapshotEntityRecord noalloc {
+    SnapshotEntityRecord(entity_id: 0, delta_mode: DELTA_REMOVE, base_tick_tag: 0,
+        state: empty_entity_state())
+}
+
+/// Cleartext 7-byte outer AAD packet header.
+pub type PacketOuterHeader: key + send + cross {
+    pkt_type: u8,
+    conn_id: u16,
+    pkt_seq: u32
+}
+
+/// Compressed ACK + hold-time header carried inside AEAD ciphertext.
+pub type AckHeader: key + send + cross {
+    ack: u32,
+    ack_bits: u32,
+    ack_hold_32us: u16
+}
+
+/// Server->Client snapshot header (clock feedback + duel metadata).
+pub type SnapshotHeader: key + send + cross {
+    server_tick: u32,
+    input_queue_q4: i8,
+    input_starved_bits: u8,
+    duel_count: u8,
+    entity_count: u8
+}
+
+/// Pack 9-bit yaw [0, 360) deg + 7-bit pitch [-90, +90] deg into u16.
+pub fn pack_yaw_pitch(yaw_q16: u16, pitch_q16: i16) -> u16 noalloc {
+    let yaw9: u16 = yaw_q16 >> 7u16
+    let p_i32: i32 = int.widen(pitch_q16)
+    let p_shifted: i32 = p_i32 + 32768i32
+    let pitch_u: u32 = int.truncate(p_shifted)
+    let pitch7: u16 = int.truncate((pitch_u >> 9u32) & 127u32)
+    (yaw9 << 7u16) | pitch7
+}
+
+/// Unpack 9-bit yaw + 7-bit pitch back to (yaw_q16, pitch_q16).
+pub fn unpack_yaw_pitch(packed: u16) -> (u16, i16) noalloc {
+    let yaw9: u16 = (packed >> 7u16) & 511u16
+    let pitch7: u32 = int.widen(packed & 127u16)
+    let yaw_q16: u16 = yaw9 << 7u16
+    let p_u: u32 = pitch7 << 9u32
+    let p_i: i32 = int.truncate(p_u)
+    let pitch_centered: i32 = p_i - 32768i32
+    (yaw_q16, int.truncate(pitch_centered))
+}
+
+/// Clamp i8 movement axis so -128 maps to -127.
+pub fn clamp_move_axis(v: i8) -> i8 noalloc {
+    if v == -128i8 {
+        -127i8
+    } else {
+        v
+    }
+}

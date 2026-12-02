@@ -1,0 +1,1077 @@
+// Wire framing, SipHash-2-4 stateless handshake cookies, 256-slot replay protection,
+// prefix-compressed 32-bit ACK header, per-field symbol codecs via hirsel.ai/bitpack
+// (`write_symbol`/`read_symbol` against static per-field Models), Ch0/Ch1 preallocated
+// reliable framing, and AEAD sealing via packet.Sealer/packet.Opener.
+fn map_bp_err(e: bitpack.Error) -> types.WireError noalloc {
+    match e {
+        Truncated => Truncated,
+        Overflow => Overflow,
+        _ => InvalidValue
+    }
+}
+
+fn m_u1(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 1u64)
+}
+
+fn m_u2(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 3u64)
+}
+
+fn m_u3(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 7u64)
+}
+
+fn m_u4(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 15u64)
+}
+
+fn m_u5(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 31u64)
+}
+
+fn m_u7(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 127u64)
+}
+
+fn m_u8(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 255u64)
+}
+
+fn m_u10(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 1023u64)
+}
+
+fn m_u16(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 65535u64)
+}
+
+fn m_u32(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 4294967295u64)
+}
+
+fn m_u6(id: u16) -> bitpack.Model noalloc {
+    bitpack.model(int.widen(id), 63u64)
+}
+
+fn m_entity_id(max_entities: u64) -> bitpack.Model noalloc {
+    let max_sym = if max_entities > 0u64 {
+        max_entities - 1u64
+    } else {
+        0u64
+    }
+    bitpack.model(int.widen(types.MODEL_ENTITY_ID), max_sym)
+}
+
+pub fn write_sym(mut w: bitpack.Writer, v: u64, m: bitpack.Model) -> Result[(), types.WireError] {
+    match bitpack.write_symbol(mut w, v, m) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(map_bp_err(e))
+    }
+}
+
+pub fn read_sym(mut r: bitpack.Reader, m: bitpack.Model) -> Result[u64, types.WireError] noalloc {
+    match bitpack.read_symbol(mut r, m) {
+        Ok(v) => Ok(v),
+        Error(e) => Error(map_bp_err(e))
+    }
+}
+
+fn write_sym_i32(mut w: bitpack.Writer, v: i32, bits: u32, m: bitpack.Model) -> Result[(),
+    types.WireError] {
+    let u: u32 = int.truncate(v)
+    let u64v: u64 = int.widen(u)
+    let raw: u64 = if bits == 32u32 {
+        u64v
+    } else {
+        let b64: u64 = int.widen(bits)
+        let mask: u64 = (1u64 << b64) - 1u64
+        u64v & mask
+    }
+    write_sym(mut w, raw, m)
+}
+
+fn read_sym_i32(mut r: bitpack.Reader, bits: u32, m: bitpack.Model) -> Result[i32,
+    types.WireError] noalloc {
+    let v = read_sym(mut r, m)?
+    if bits == 32u32 {
+        let u: u32 = int.truncate(v)
+        return Ok(int.truncate(u))
+    }
+    let bm1: u64 = int.widen(bits - 1u32)
+    let sign_bit: u64 = 1u64 << bm1
+    if (v & sign_bit) != 0u64 {
+        let b64: u64 = int.widen(bits)
+        let mask: u64 = (1u64 << b64) - 1u64
+        Ok(int.truncate(v | ~mask))
+    } else {
+        Ok(int.truncate(v))
+    }
+}
+
+// ============================================================================
+// SipHash-2-4 Stateless Anti-Spoof Handshake Cookie (4-bucket ~4.2 s TTL)
+// ============================================================================
+fn sip_round(a0: u64, a1: u64, a2: u64, a3: u64) -> (u64, u64, u64, u64) noalloc {
+    let mut v0 = int.wrapping_add(a0, a1)
+    let mut v1 = int.rotate_left(a1, 13u32) ^ v0
+    v0 = int.rotate_left(v0, 32u32)
+    let mut v2 = int.wrapping_add(a2, a3)
+    let mut v3 = int.rotate_left(a3, 16u32) ^ v2
+    v0 = int.wrapping_add(v0, v3)
+    v3 = int.rotate_left(v3, 21u32) ^ v0
+    v2 = int.wrapping_add(v2, v1)
+    v1 = int.rotate_left(v1, 17u32) ^ v2
+    v2 = int.rotate_left(v2, 32u32)
+    (v0, v1, v2, v3)
+}
+
+pub fn siphash24_3words(k0: u64, k1: u64, m0: u64, m1: u64, m2: u64) -> u64 noalloc {
+    let v0_0: u64 = k0 ^ 0x736f6d6570736575u64
+    let v1_0: u64 = k1 ^ 0x646f72616e646f6du64
+    let v2_0: u64 = k0 ^ 0x6c7967656e657261u64
+    let v3_0: u64 = k1 ^ 0x7465646279746573u64
+    let (a0, a1, a2, a3) = sip_round(v0_0, v1_0, v2_0, v3_0 ^ m0)
+    let (b0, b1, b2, b3) = sip_round(a0, a1, a2, a3)
+    let (c0, c1, c2, c3) = sip_round(b0 ^ m0, b1, b2, b3 ^ m1)
+    let (d0, d1, d2, d3) = sip_round(c0, c1, c2, c3)
+    let (e0, e1, e2, e3) = sip_round(d0 ^ m1, d1, d2, d3 ^ m2)
+    let (f0, f1, f2, f3) = sip_round(e0, e1, e2, e3)
+    let last_word: u64 = 24u64 << 56u64
+    let (g0, g1, g2, g3) = sip_round(f0 ^ m2, f1, f2, f3 ^ last_word)
+    let (h0, h1, h2, h3) = sip_round(g0, g1, g2, g3)
+    let (r10, r11, r12, r13) = sip_round(h0 ^ last_word, h1, h2 ^ 0xffu64, h3)
+    let (r20, r21, r22, r23) = sip_round(r10, r11, r12, r13)
+    let (r30, r31, r32, r33) = sip_round(r20, r21, r22, r23)
+    let (r40, r41, r42, r43) = sip_round(r30, r31, r32, r33)
+    r40 ^ r41 ^ r42 ^ r43
+}
+
+fn addr_words(peer: Addr) -> (u64, u64, u64) {
+    let port_w: u64 = int.widen(peer.port)
+    match net.v4_bits(peer.ip) {
+        Some(ip4) => (port_w, int.widen(ip4), 4u64),
+        None => match net.v6_bits(peer.ip) {
+            Some((hi, lo)) => (port_w | (6u64 << 16u64), hi, lo),
+            None => (port_w, 0u64, 0u64)
+        }
+    }
+}
+
+pub fn compute_challenge_cookie(k0: u64, k1: u64, now_ns: u64, peer: Addr) -> u64 {
+    let bucket_u16: u64 = ((now_ns / 1000u64) >> 20u64) & 65535u64
+    let (pw, ip_hi, ip_lo) = addr_words(peer)
+    let tag = siphash24_3words(k0, k1, (bucket_u16 << 32u64) | pw, ip_hi, ip_lo)
+    (tag & ~65535u64) | bucket_u16
+}
+
+pub fn verify_challenge_cookie(k0: u64, k1: u64, now_ns: u64, peer: Addr, cookie: u64) -> bool {
+    let cur_bucket: u64 = ((now_ns / 1000u64) >> 20u64) & 65535u64
+    let pkt_bucket: u64 = cookie & 65535u64
+    let age: u64 = (cur_bucket + 65536u64 - pkt_bucket) & 65535u64
+    if age > types.COOKIE_BUCKET_TTL {
+        return false
+    }
+    let (pw, ip_hi, ip_lo) = addr_words(peer)
+    let expected_tag = siphash24_3words(k0, k1, (pkt_bucket << 32u64) | pw, ip_hi, ip_lo)
+    let expected_cookie = (expected_tag & ~65535u64) | pkt_bucket
+    expected_cookie == cookie
+}
+
+pub fn encode_challenge_request(mut out: Bytes, client_nonce: u64) -> Result[u64,
+    types.WireError] noalloc {
+    if list.capacity(out) - list.len(out) < types.CHALLENGE_PAD_BYTES {
+        return Error(Overflow)
+    }
+    let _ = list.push_within(mut out, types.PKT_CHALLENGE_REQ)
+    for shift in 0u64 .. 8u64 {
+        let _ = list.push_within(mut out, int.truncate((client_nonce >> (shift * 8u64)) & 255u64))
+    }
+    let pad = types.CHALLENGE_PAD_BYTES - 9u64
+    for _ in 0u64 .. pad {
+        let _ = list.push_within(mut out, 0u8)
+    }
+    Ok(types.CHALLENGE_PAD_BYTES)
+}
+
+pub fn decode_challenge_request(src: Bytes) -> Result[u64, types.WireError] noalloc {
+    if list.len(src) < types.CHALLENGE_PAD_BYTES {
+        return Error(Truncated)
+    }
+    if src[0] != types.PKT_CHALLENGE_REQ {
+        return Error(InvalidPacketType)
+    }
+    Ok(list.word_le(src, 1))
+}
+
+pub fn encode_challenge_response(mut out: Bytes, client_nonce: u64, cookie: u64) -> Result[u64,
+    types.WireError] noalloc {
+    if list.capacity(out) - list.len(out) < 17u64 {
+        return Error(Overflow)
+    }
+    let _ = list.push_within(mut out, types.PKT_CHALLENGE_RESP)
+    for s in 0u64 .. 8u64 {
+        let _ = list.push_within(mut out, int.truncate((client_nonce >> (s * 8u64)) & 255u64))
+    }
+    for s in 0u64 .. 8u64 {
+        let _ = list.push_within(mut out, int.truncate((cookie >> (s * 8u64)) & 255u64))
+    }
+    Ok(17u64)
+}
+
+pub fn decode_challenge_response(src: Bytes) -> Result[(u64, u64), types.WireError] noalloc {
+    if list.len(src) < 17u64 {
+        return Error(Truncated)
+    }
+    if src[0] != types.PKT_CHALLENGE_RESP {
+        return Error(InvalidPacketType)
+    }
+    Ok((list.word_le(src, 1), list.word_le(src, 9)))
+}
+
+// ============================================================================
+// Overflow-Safe 256-Slot Replay Protection
+// ============================================================================
+const REPLAY_EMPTY: u64 = 18446744073709551615u64
+
+pub type ReplayProtector: send + cross {
+    most_recent: u64,
+    has_any: bool,
+    ring: Inline[u64, 256]
+}
+
+pub fn new_replay_protector() -> ReplayProtector noalloc {
+    ReplayProtector(most_recent: 0u64, has_any: false, ring: [REPLAY_EMPTY; 256])
+}
+
+pub fn replay_check(rp: ReplayProtector, seq: u64) -> bool noalloc {
+    if !rp.has_any {
+        return true
+    }
+    if seq > rp.most_recent {
+        return true
+    }
+    if rp.most_recent >= types.SEQ_REPLAY_WINDOW && seq <= rp.most_recent -
+        types.SEQ_REPLAY_WINDOW {
+        return false
+    }
+    let slot = seq & 255u64
+    rp.ring[slot] != seq
+}
+
+pub fn replay_advance(mut rp: ReplayProtector, seq: u64) noalloc {
+    if !rp.has_any {
+        rp.most_recent = seq
+        rp.has_any = true
+        rp.ring[seq & 255u64] = seq
+        return
+    }
+    if seq > rp.most_recent {
+        let gap = seq - rp.most_recent
+        if gap >= types.SEQ_REPLAY_WINDOW {
+            for i in 0u64 .. types.SEQ_REPLAY_WINDOW {
+                rp.ring[i] = REPLAY_EMPTY
+            }
+        } else {
+            for s in 1u64 .. gap {
+                rp.ring[(rp.most_recent + s) & 255u64] = REPLAY_EMPTY
+            }
+        }
+        rp.most_recent = seq
+    }
+    rp.ring[seq & 255u64] = seq
+}
+
+pub fn expand_seq_u32(expected: u64, wire_seq: u32) -> u64 noalloc {
+    let w: u64 = int.widen(wire_seq)
+    let hi: u64 = expected & ~4294967295u64
+    let cand = hi | w
+    if cand + 2147483648u64 < expected {
+        cand + 4294967296u64
+    } else if cand > expected + 2147483648u64 && hi >= 4294967296u64 {
+        cand - 4294967296u64
+    } else {
+        cand
+    }
+}
+
+// ============================================================================
+// Outer 7-byte AAD Header + AEAD Sealing via packet.Sealer / packet.Opener
+// ============================================================================
+pub fn write_outer_header(mut out: Bytes, hdr: types.PacketOuterHeader) -> Result[(),
+    types.WireError] noalloc {
+    if list.capacity(out) - list.len(out) < types.OUTER_HEADER_BYTES {
+        return Error(Overflow)
+    }
+    let _ = list.push_within(mut out, hdr.pkt_type)
+    let _ = list.push_within(mut out, int.truncate(hdr.conn_id & 255u16))
+    let _ = list.push_within(mut out, int.truncate((hdr.conn_id >> 8u16) & 255u16))
+    let _ = list.push_within(mut out, int.truncate(hdr.pkt_seq & 255u32))
+    let _ = list.push_within(mut out, int.truncate((hdr.pkt_seq >> 8u32) & 255u32))
+    let _ = list.push_within(mut out, int.truncate((hdr.pkt_seq >> 16u32) & 255u32))
+    let _ = list.push_within(mut out, int.truncate((hdr.pkt_seq >> 24u32) & 255u32))
+    Ok(())
+}
+
+pub fn read_outer_header(src: Bytes) -> Result[types.PacketOuterHeader, types.WireError] noalloc {
+    if list.len(src) < types.OUTER_HEADER_BYTES {
+        return Error(Truncated)
+    }
+    let pkt_type = src[0]
+    let conn_id: u16 = list.word_le(src, 1)
+    let pkt_seq: u32 = list.word_le(src, 3)
+    Ok(types.PacketOuterHeader(pkt_type, conn_id, pkt_seq))
+}
+
+pub fn seal_packet(mut sealer: packet.Sealer, hdr: types.PacketOuterHeader, seq64: u64,
+    max_datagram_bytes: u64, plain: Bytes, empty_extra: Bytes, mut out: Bytes) -> Result[u64,
+    types.WireError] {
+    let total = types.OUTER_HEADER_BYTES + list.len(plain) + types.AEAD_TAG_BYTES
+    if total > max_datagram_bytes {
+        return Error(Oversize)
+    }
+    list.clear(mut out)
+    write_outer_header(mut out, hdr)?
+    match packet.seal_into(mut sealer, seq64, plain, 0u64, mut out, 0u64, empty_extra) {
+        Ok(_) => Ok(list.len(out)),
+        Error(_) => Error(Overflow)
+    }
+}
+
+pub fn open_packet(opener: packet.Opener, mut rp: ReplayProtector, max_datagram_bytes: u64,
+    wire_pkt: Bytes, empty_extra: Bytes, mut plain_out: Bytes) -> Result[(types.PacketOuterHeader,
+    u64), types.WireError] {
+    if list.len(wire_pkt) < types.OUTER_HEADER_BYTES + types.AEAD_TAG_BYTES {
+        return Error(Truncated)
+    }
+    if list.len(wire_pkt) > max_datagram_bytes {
+        return Error(Oversize)
+    }
+    let hdr = read_outer_header(wire_pkt)?
+    let seq64 = expand_seq_u32(rp.most_recent, hdr.pkt_seq)
+    if !replay_check(rp, seq64) {
+        return Error(ReplayRejected)
+    }
+    list.clear(mut plain_out)
+    match packet.open_into(opener, 0u64, seq64, wire_pkt, 0u64, types.OUTER_HEADER_BYTES,
+        empty_extra, mut plain_out) {
+        Ok(_) => {
+            replay_advance(mut rp, seq64)
+            Ok((hdr, seq64))
+        },
+        Error(_) => Error(AuthFailed)
+    }
+}
+
+pub fn make_token_crypto_pair(token: Bytes) -> Result[(packet.Sealer, packet.Opener, packet.Sealer,
+    packet.Opener), types.WireError] {
+    let mut c_sched = match schedule.quic_initial(Client, token) {
+        Ok(take s) => take s,
+        Error(_) => return Error(AuthFailed)
+    }
+    let mut s_sched = match schedule.quic_initial(Server, token) {
+        Ok(take s) => take s,
+        Error(_) => return Error(AuthFailed)
+    }
+    let c_sealer = match schedule.sealer(mut c_sched, Initial, 0u64, 0u64) {
+        Ok(take s) => take s,
+        Error(_) => return Error(AuthFailed)
+    }
+    let c_opener = match schedule.opener(c_sched, Initial) {
+        Ok(take o) => take o,
+        Error(_) => return Error(AuthFailed)
+    }
+    let s_sealer = match schedule.sealer(mut s_sched, Initial, 0u64, 0u64) {
+        Ok(take s) => take s,
+        Error(_) => return Error(AuthFailed)
+    }
+    let s_opener = match schedule.opener(s_sched, Initial) {
+        Ok(take o) => take o,
+        Error(_) => return Error(AuthFailed)
+    }
+    Ok((take c_sealer, take c_opener, take s_sealer, take s_opener))
+}
+
+// ============================================================================
+// Prefix-Compressed 32-bit ACK Header + Sequence Tracker
+// ============================================================================
+pub type SequenceAckTracker: send + cross {
+    highest_recv: u32,
+    has_recv: bool,
+    recv_bits: u32,
+    last_recv_ns: u64
+}
+
+pub fn new_seq_ack_tracker() -> SequenceAckTracker noalloc {
+    SequenceAckTracker(highest_recv: 0u32, has_recv: false, recv_bits: 0u32, last_recv_ns: 0u64)
+}
+
+pub fn record_received_seq(mut tr: SequenceAckTracker, seq: u32, now_ns: u64) noalloc {
+    tr.last_recv_ns = now_ns
+    if !tr.has_recv {
+        tr.highest_recv = seq
+        tr.has_recv = true
+        tr.recv_bits = 1u32
+        return
+    }
+    if seq > tr.highest_recv {
+        let shift = seq - tr.highest_recv
+        if shift >= 32u32 {
+            tr.recv_bits = 1u32
+        } else {
+            tr.recv_bits = (tr.recv_bits << shift) | 1u32
+        }
+        tr.highest_recv = seq
+    } else {
+        let diff = tr.highest_recv - seq
+        if diff < 32u32 {
+            tr.recv_bits = tr.recv_bits | (1u32 << diff)
+        }
+    }
+}
+
+pub fn build_ack_header(tr: SequenceAckTracker, now_ns: u64) -> types.AckHeader noalloc {
+    let hold: u16 = if !tr.has_recv || now_ns < tr.last_recv_ns {
+        65535u16
+    } else {
+        let d = (now_ns - tr.last_recv_ns) / 32000u64
+        if d >= 65535u64 {
+            65535u16
+        } else {
+            int.truncate(d)
+        }
+    }
+    types.AckHeader(ack: tr.highest_recv, ack_bits: tr.recv_bits, ack_hold_32us: hold)
+}
+
+pub fn write_ack_header(mut w: bitpack.Writer, pkt_seq: u32, ack: types.AckHeader) -> Result[(),
+    types.WireError] {
+    let seq_delta_fits = pkt_seq >= ack.ack && (pkt_seq - ack.ack) <= 255u32
+    let b0: u8 = int.truncate(ack.ack_bits & 255u32)
+    let b1: u8 = int.truncate((ack.ack_bits >> 8u32) & 255u32)
+    let b2: u8 = int.truncate((ack.ack_bits >> 16u32) & 255u32)
+    let b3: u8 = int.truncate((ack.ack_bits >> 24u32) & 255u32)
+    let mut prefix: u64 = 0u64
+    if seq_delta_fits {
+        prefix = prefix | 1u64
+    }
+    if b0 != 255u8 {
+        prefix = prefix | 2u64
+    }
+    if b1 != 255u8 {
+        prefix = prefix | 4u64
+    }
+    if b2 != 255u8 {
+        prefix = prefix | 8u64
+    }
+    if b3 != 255u8 {
+        prefix = prefix | 16u64
+    }
+    write_sym(mut w, prefix, m_u8(types.MODEL_ACK_PREFIX))?
+    if seq_delta_fits {
+        write_sym(mut w, int.widen(pkt_seq - ack.ack), m_u8(types.MODEL_ACK_SEQ_DELTA))?
+    } else {
+        write_sym(mut w, int.widen(ack.ack), m_u32(types.MODEL_ACK_SEQ_FULL))?
+    }
+    if b0 != 255u8 {
+        write_sym(mut w, int.widen(b0), m_u8(types.MODEL_ACK_BITS_BYTE))?
+    }
+    if b1 != 255u8 {
+        write_sym(mut w, int.widen(b1), m_u8(types.MODEL_ACK_BITS_BYTE))?
+    }
+    if b2 != 255u8 {
+        write_sym(mut w, int.widen(b2), m_u8(types.MODEL_ACK_BITS_BYTE))?
+    }
+    if b3 != 255u8 {
+        write_sym(mut w, int.widen(b3), m_u8(types.MODEL_ACK_BITS_BYTE))?
+    }
+    write_sym(mut w, int.widen(ack.ack_hold_32us), m_u16(types.MODEL_ACK_HOLD_32US))
+}
+
+pub fn read_ack_header(mut r: bitpack.Reader, pkt_seq: u32) -> Result[types.AckHeader,
+    types.WireError] noalloc {
+    let prefix = read_sym(mut r, m_u8(types.MODEL_ACK_PREFIX))?
+    let ack_seq: u32 = if (prefix & 1u64) != 0u64 {
+        let delta: u32 = int.truncate(read_sym(mut r, m_u8(types.MODEL_ACK_SEQ_DELTA))?)
+        int.wrapping_sub(pkt_seq, delta)
+    } else {
+        int.truncate(read_sym(mut r, m_u32(types.MODEL_ACK_SEQ_FULL))?)
+    }
+    let b0: u32 = if (prefix & 2u64) != 0u64 {
+        int.truncate(read_sym(mut r, m_u8(types.MODEL_ACK_BITS_BYTE))?)
+    } else {
+        255u32
+    }
+    let b1: u32 = if (prefix & 4u64) != 0u64 {
+        int.truncate(read_sym(mut r, m_u8(types.MODEL_ACK_BITS_BYTE))?)
+    } else {
+        255u32
+    }
+    let b2: u32 = if (prefix & 8u64) != 0u64 {
+        int.truncate(read_sym(mut r, m_u8(types.MODEL_ACK_BITS_BYTE))?)
+    } else {
+        255u32
+    }
+    let b3: u32 = if (prefix & 16u64) != 0u64 {
+        int.truncate(read_sym(mut r, m_u8(types.MODEL_ACK_BITS_BYTE))?)
+    } else {
+        255u32
+    }
+    let hold: u16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_ACK_HOLD_32US))?)
+    let ack_bits = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    Ok(types.AckHeader(ack: ack_seq, ack_bits, ack_hold_32us: hold))
+}
+
+// ============================================================================
+// Mechanism 2 Codec: Redundant InputBundle (with targeted NACK entity IDs)
+// ============================================================================
+pub fn write_input_bundle(mut w: bitpack.Writer, max_entities: u64, b: types.InputBundle) -> Result[
+    (), types.WireError] {
+    let count: u64 = int.widen(b.cmd_count)
+    let nacks: u64 = int.widen(b.nack_count)
+    if count == 0u64 || count > types.MAX_INPUT_CMD_COUNT || nacks > types.MAX_NACKS_PER_PACKET {
+        return Error(InvalidValue)
+    }
+    write_sym(mut w, int.widen(b.end_tick), m_u32(types.MODEL_TICK_U32))?
+    write_sym(mut w, int.widen(b.interp_tick_offset), m_u8(types.MODEL_INTERP_OFFSET))?
+    write_sym(mut w, int.widen(b.interp_frac), m_u8(types.MODEL_INTERP_FRAC))?
+    write_sym(mut w, int.widen(b.cmd_count - 1u8), m_u4(types.MODEL_CMD_COUNT))?
+    write_sym(mut w, nacks, m_u5(types.MODEL_CH_COUNT))?
+    let eid_m = m_entity_id(max_entities)
+    for ni in 0u64 .. nacks {
+        write_sym(mut w, int.widen(b.nack_ids[ni]), eid_m)?
+    }
+    let c0 = b.cmds[0]
+    write_sym(mut w, int.widen(c0.yaw_q16), m_u16(types.MODEL_YAW_U16))?
+    write_sym_i32(mut w, int.widen(c0.pitch_q16), 16u32, m_u16(types.MODEL_PITCH_I16))?
+    write_sym_i32(mut w, int.widen(types.clamp_move_axis(c0.move_x)), 8u32, m_u8(
+        types.MODEL_MOVE_AXIS))?
+    write_sym_i32(mut w, int.widen(types.clamp_move_axis(c0.move_y)), 8u32, m_u8(
+        types.MODEL_MOVE_AXIS))?
+    write_sym(mut w, int.widen(c0.buttons), m_u16(types.MODEL_BUTTONS_U16))?
+    write_sym(mut w, int.widen(c0.weapon_slot), m_u8(types.MODEL_WEAPON_SLOT))?
+    let has_sub0 = c0.subtick_fire != 0u8
+    write_sym(mut w, if has_sub0 {
+        1u64
+    } else {
+        0u64
+    }, m_u1(types.MODEL_BOOL_FLAG))?
+    if has_sub0 {
+        write_sym(mut w, int.widen(c0.subtick_fire), m_u8(types.MODEL_SUBTICK_FIRE))?
+    }
+    let mut prev = c0
+    for i in 1u64 .. count {
+        let cur = b.cmds[i]
+        let same_all = cur.yaw_q16 == prev.yaw_q16 && cur.pitch_q16 == prev.pitch_q16 &&
+            cur.move_x == prev.move_x && cur.move_y == prev.move_y && cur.buttons == prev.buttons &&
+            cur.weapon_slot == prev.weapon_slot && cur.subtick_fire == prev.subtick_fire
+        if same_all {
+            write_sym(mut w, 1u64, m_u1(types.MODEL_BOOL_FLAG))?
+        } else {
+            write_sym(mut w, 0u64, m_u1(types.MODEL_BOOL_FLAG))?
+            let dyaw_u: u32 = int.widen(int.wrapping_sub(cur.yaw_q16, prev.yaw_q16))
+            let dyaw: i32 = int.truncate(dyaw_u)
+            let dyaw_signed: i32 = if dyaw > 32767i32 {
+                dyaw - 65536i32
+            } else {
+                dyaw
+            }
+            let cp: i32 = int.widen(cur.pitch_q16)
+            let pp: i32 = int.widen(prev.pitch_q16)
+            let dpitch: i32 = cp - pp
+            let mut m: u64 = 0u64
+            if dyaw_signed != 0i32 {
+                if dyaw_signed >= -127i32 && dyaw_signed <= 127i32 {
+                    m = m | 1u64
+                } else {
+                    m = m | 2u64
+                }
+            }
+            if dpitch != 0i32 {
+                if dpitch >= -127i32 && dpitch <= 127i32 {
+                    m = m | 4u64
+                } else {
+                    m = m | 8u64
+                }
+            }
+            if cur.move_x != prev.move_x || cur.move_y != prev.move_y {
+                m = m | 16u64
+            }
+            if cur.buttons != prev.buttons {
+                m = m | 32u64
+            }
+            if cur.weapon_slot != prev.weapon_slot || cur.subtick_fire != prev.subtick_fire {
+                m = m | 64u64
+            }
+            write_sym(mut w, m, m_u7(types.MODEL_CHANGE_MASK))?
+            if (m & 1u64) != 0u64 {
+                write_sym_i32(mut w, dyaw_signed, 8u32, m_u8(types.MODEL_YAW_DELTA_I8))?
+            } else if (m & 2u64) != 0u64 {
+                write_sym(mut w, int.widen(cur.yaw_q16), m_u16(types.MODEL_YAW_U16))?
+            }
+            if (m & 4u64) != 0u64 {
+                write_sym_i32(mut w, dpitch, 8u32, m_u8(types.MODEL_PITCH_DELTA_I8))?
+            } else if (m & 8u64) != 0u64 {
+                write_sym_i32(mut w, int.widen(cur.pitch_q16), 16u32, m_u16(types.MODEL_PITCH_I16))?
+            }
+            if (m & 16u64) != 0u64 {
+                write_sym_i32(mut w, int.widen(types.clamp_move_axis(cur.move_x)), 8u32, m_u8(
+                    types.MODEL_MOVE_AXIS))?
+                write_sym_i32(mut w, int.widen(types.clamp_move_axis(cur.move_y)), 8u32, m_u8(
+                    types.MODEL_MOVE_AXIS))?
+            }
+            if (m & 32u64) != 0u64 {
+                write_sym(mut w, int.widen(cur.buttons), m_u16(types.MODEL_BUTTONS_U16))?
+            }
+            if (m & 64u64) != 0u64 {
+                write_sym(mut w, int.widen(cur.weapon_slot), m_u8(types.MODEL_WEAPON_SLOT))?
+                write_sym(mut w, int.widen(cur.subtick_fire), m_u8(types.MODEL_SUBTICK_FIRE))?
+            }
+        }
+        prev = cur
+    }
+    Ok(())
+}
+
+pub fn read_input_bundle(mut r: bitpack.Reader, max_entities: u64) -> Result[types.InputBundle,
+    types.WireError] noalloc {
+    let mut b = types.empty_input_bundle()
+    b.end_tick = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
+    b.interp_tick_offset = int.truncate(read_sym(mut r, m_u8(types.MODEL_INTERP_OFFSET))?)
+    b.interp_frac = int.truncate(read_sym(mut r, m_u8(types.MODEL_INTERP_FRAC))?)
+    let count_m1 = read_sym(mut r, m_u4(types.MODEL_CMD_COUNT))?
+    b.cmd_count = int.truncate(count_m1 + 1u64)
+    let nacks = read_sym(mut r, m_u5(types.MODEL_CH_COUNT))?
+    if nacks > types.MAX_NACKS_PER_PACKET {
+        return Error(InvalidValue)
+    }
+    b.nack_count = int.truncate(nacks)
+    let eid_m = m_entity_id(max_entities)
+    for ni in 0u64 .. nacks {
+        b.nack_ids[ni] = int.truncate(read_sym(mut r, eid_m)?)
+    }
+    let mut c0 = types.empty_input_cmd(b.end_tick)
+    c0.yaw_q16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_U16))?)
+    c0.pitch_q16 = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_PITCH_I16))?)
+    c0.move_x = types.clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(
+        types.MODEL_MOVE_AXIS))?))
+    c0.move_y = types.clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(
+        types.MODEL_MOVE_AXIS))?))
+    c0.buttons = int.truncate(read_sym(mut r, m_u16(types.MODEL_BUTTONS_U16))?)
+    c0.weapon_slot = int.truncate(read_sym(mut r, m_u8(types.MODEL_WEAPON_SLOT))?)
+    if read_sym(mut r, m_u1(types.MODEL_BOOL_FLAG))? != 0u64 {
+        c0.subtick_fire = int.truncate(read_sym(mut r, m_u8(types.MODEL_SUBTICK_FIRE))?)
+    }
+    b.cmds[0] = c0
+    let count: u64 = int.widen(b.cmd_count)
+    let mut prev = c0
+    for i in 1u64 .. count {
+        let mut cur = prev
+        let off: u32 = int.truncate(i)
+        cur.tick = int.wrapping_sub(b.end_tick, off)
+        let same_flag = read_sym(mut r, m_u1(types.MODEL_BOOL_FLAG))?
+        if same_flag == 0u64 {
+            let m = read_sym(mut r, m_u7(types.MODEL_CHANGE_MASK))?
+            if (m & 1u64) != 0u64 {
+                let d = read_sym_i32(mut r, 8u32, m_u8(types.MODEL_YAW_DELTA_I8))?
+                cur.yaw_q16 = int.wrapping_add(prev.yaw_q16, int.truncate(d))
+            } else if (m & 2u64) != 0u64 {
+                cur.yaw_q16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_U16))?)
+            }
+            if (m & 4u64) != 0u64 {
+                let d = read_sym_i32(mut r, 8u32, m_u8(types.MODEL_PITCH_DELTA_I8))?
+                let pp: i32 = int.widen(prev.pitch_q16)
+                cur.pitch_q16 = int.truncate(pp + d)
+            } else if (m & 8u64) != 0u64 {
+                cur.pitch_q16 = int.truncate(read_sym_i32(mut r, 16u32, m_u16(
+                    types.MODEL_PITCH_I16))?)
+            }
+            if (m & 16u64) != 0u64 {
+                cur.move_x = types.clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(
+                    types.MODEL_MOVE_AXIS))?))
+                cur.move_y = types.clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(
+                    types.MODEL_MOVE_AXIS))?))
+            }
+            if (m & 32u64) != 0u64 {
+                cur.buttons = int.truncate(read_sym(mut r, m_u16(types.MODEL_BUTTONS_U16))?)
+            }
+            if (m & 64u64) != 0u64 {
+                cur.weapon_slot = int.truncate(read_sym(mut r, m_u8(types.MODEL_WEAPON_SLOT))?)
+                cur.subtick_fire = int.truncate(read_sym(mut r, m_u8(types.MODEL_SUBTICK_FIRE))?)
+            }
+        }
+        b.cmds[i] = cur
+        prev = cur
+    }
+    Ok(b)
+}
+
+// ============================================================================
+// Mechanism 3 & 4 Codecs: OwnPlayerState, NetEntityState Delta, Ch0/Ch1
+// ============================================================================
+pub fn write_own_player_state(mut w: bitpack.Writer, own: types.OwnPlayerState) -> Result[(),
+    types.WireError] {
+    write_sym(mut w, int.widen(own.ack_input_tick), m_u32(types.MODEL_TICK_U32))?
+    write_sym_i32(mut w, own.pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    write_sym_i32(mut w, own.pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    write_sym_i32(mut w, own.pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    write_sym_i32(mut w, int.widen(own.vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+    write_sym_i32(mut w, int.widen(own.vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+    write_sym_i32(mut w, int.widen(own.vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+    write_sym(mut w, int.widen(own.stance_flags), m_u16(types.MODEL_OWN_FLAGS))?
+    write_sym(mut w, int.widen(own.vehicle_id & 1023u16), m_u10(types.MODEL_VEHICLE_SEAT))?
+    write_sym(mut w, int.widen(own.seat_idx & 15u8), m_u4(types.MODEL_VEHICLE_SEAT))?
+    write_sym(mut w, int.widen(own.health), m_u8(types.MODEL_ANIM_STANCE_HEALTH))?
+    write_sym(mut w, int.widen(own.ammo & 1023u16), m_u10(types.MODEL_AMMO_COOLDOWN))?
+    write_sym(mut w, int.widen(own.fire_cooldown_ticks & 63u8), m_u6(types.MODEL_AMMO_COOLDOWN))?
+    write_sym(mut w, int.widen(own.teleport_seq), m_u8(types.MODEL_OWN_FLAGS))?
+    if own.vehicle_id != 0u16 {
+        write_sym_i32(mut w, own.veh_pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        write_sym_i32(mut w, own.veh_pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        write_sym_i32(mut w, own.veh_pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        write_sym_i32(mut w, int.widen(own.veh_vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+        write_sym_i32(mut w, int.widen(own.veh_vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+        write_sym_i32(mut w, int.widen(own.veh_vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+        write_sym(mut w, int.widen(own.veh_yaw_q16), m_u16(types.MODEL_YAW_U16))?
+    }
+    Ok(())
+}
+
+pub fn read_own_player_state(mut r: bitpack.Reader) -> Result[types.OwnPlayerState,
+    types.WireError] noalloc {
+    let mut own = types.empty_own_player_state()
+    own.ack_input_tick = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
+    own.pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    own.pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    own.pos_z_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    own.vel_x_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+    own.vel_y_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+    own.vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+    own.stance_flags = int.truncate(read_sym(mut r, m_u16(types.MODEL_OWN_FLAGS))?)
+    own.vehicle_id = int.truncate(read_sym(mut r, m_u10(types.MODEL_VEHICLE_SEAT))?)
+    own.seat_idx = int.truncate(read_sym(mut r, m_u4(types.MODEL_VEHICLE_SEAT))?)
+    own.health = int.truncate(read_sym(mut r, m_u8(types.MODEL_ANIM_STANCE_HEALTH))?)
+    own.ammo = int.truncate(read_sym(mut r, m_u10(types.MODEL_AMMO_COOLDOWN))?)
+    own.fire_cooldown_ticks = int.truncate(read_sym(mut r, m_u6(types.MODEL_AMMO_COOLDOWN))?)
+    own.teleport_seq = int.truncate(read_sym(mut r, m_u8(types.MODEL_OWN_FLAGS))?)
+    if own.vehicle_id != 0u16 {
+        own.veh_pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        own.veh_pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        own.veh_pos_z_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        own.veh_vel_x_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+        own.veh_vel_y_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+        own.veh_vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+        own.veh_yaw_q16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_U16))?)
+    }
+    Ok(own)
+}
+
+pub fn write_entity_record(mut w: bitpack.Writer, max_entities: u64, entity_id: u16, delta_mode: u8,
+    base_tick_tag: u8, cur: types.NetEntityState, base: types.NetEntityState) -> Result[(),
+    types.WireError] {
+    write_sym(mut w, int.widen(entity_id), m_entity_id(max_entities))?
+    write_sym(mut w, int.widen(delta_mode & 3u8), m_u2(types.MODEL_DELTA_MODE))?
+    if delta_mode == types.DELTA_REMOVE {
+        return Ok(())
+    }
+    if delta_mode == types.DELTA_FULL_STATE {
+        write_sym_i32(mut w, cur.pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        write_sym_i32(mut w, cur.pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        write_sym_i32(mut w, cur.pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        let has_vel = cur.vel_x_cms != 0i16 || cur.vel_y_cms != 0i16 || cur.vel_z_cms != 0i16
+        let has_veh = cur.vehicle_seat != 0u16
+        let has_evt = cur.event_seq_type != 0u16
+        let flags: u64 = (if has_vel {
+            1u64
+        } else {
+            0u64
+        }) | (if has_veh {
+            2u64
+        } else {
+            0u64
+        }) | (if has_evt {
+            4u64
+        } else {
+            0u64
+        })
+        write_sym(mut w, flags, m_u3(types.MODEL_ENTITY_MASK))?
+        if has_vel {
+            write_sym_i32(mut w, int.widen(cur.vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+            write_sym_i32(mut w, int.widen(cur.vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+            write_sym_i32(mut w, int.widen(cur.vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+        }
+        write_sym(mut w, int.widen(cur.yaw_pitch), m_u16(types.MODEL_YAW_PITCH_PACKED))?
+        write_sym(mut w, int.widen(cur.anim_stance_health), m_u16(types.MODEL_ANIM_STANCE_HEALTH))?
+        if has_veh {
+            write_sym(mut w, int.widen(cur.vehicle_seat), m_u16(types.MODEL_VEHICLE_SEAT))?
+        }
+        if has_evt {
+            write_sym(mut w, int.widen(cur.event_seq_type), m_u16(types.MODEL_EVENT_SEQ_TYPE))?
+        }
+        return Ok(())
+    }
+    write_sym(mut w, int.widen(base_tick_tag), m_u8(types.MODEL_BASE_TICK_TAG))?
+    let cx64: i64 = int.widen(cur.pos_x_mm)
+    let bx64: i64 = int.widen(base.pos_x_mm)
+    let cy64: i64 = int.widen(cur.pos_y_mm)
+    let by64: i64 = int.widen(base.pos_y_mm)
+    let cz64: i64 = int.widen(cur.pos_z_mm)
+    let bz64: i64 = int.widen(base.pos_z_mm)
+    let dx: i64 = cx64 - bx64
+    let dy: i64 = cy64 - by64
+    let dz: i64 = cz64 - bz64
+    let pos_changed = dx != 0i64 || dy != 0i64 || dz != 0i64
+    let pos_small = dx >= -32767i64 && dx <= 32767i64 && dy >= -32767i64 && dy <= 32767i64 && dz >=
+        -32767i64 && dz <= 32767i64
+    let mut mask: u64 = 0u64
+    if pos_changed {
+        if pos_small {
+            mask = mask | 1u64
+        } else {
+            mask = mask | 2u64
+        }
+    }
+    if cur.vel_x_cms != base.vel_x_cms || cur.vel_y_cms != base.vel_y_cms || cur.vel_z_cms !=
+        base.vel_z_cms {
+        mask = mask | 4u64
+    }
+    if cur.yaw_pitch != base.yaw_pitch {
+        mask = mask | 8u64
+    }
+    if cur.anim_stance_health != base.anim_stance_health {
+        mask = mask | 16u64
+    }
+    if cur.vehicle_seat != base.vehicle_seat {
+        mask = mask | 32u64
+    }
+    if cur.event_seq_type != base.event_seq_type {
+        mask = mask | 64u64
+    }
+    write_sym(mut w, mask, m_u7(types.MODEL_ENTITY_MASK))?
+    if (mask & 1u64) != 0u64 {
+        write_sym_i32(mut w, int.truncate(dx), 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
+        write_sym_i32(mut w, int.truncate(dy), 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
+        write_sym_i32(mut w, int.truncate(dz), 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
+    } else if (mask & 2u64) != 0u64 {
+        write_sym_i32(mut w, cur.pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        write_sym_i32(mut w, cur.pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        write_sym_i32(mut w, cur.pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    }
+    if (mask & 4u64) != 0u64 {
+        write_sym_i32(mut w, int.widen(cur.vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+        write_sym_i32(mut w, int.widen(cur.vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+        write_sym_i32(mut w, int.widen(cur.vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
+    }
+    if (mask & 8u64) != 0u64 {
+        write_sym(mut w, int.widen(cur.yaw_pitch), m_u16(types.MODEL_YAW_PITCH_PACKED))?
+    }
+    if (mask & 16u64) != 0u64 {
+        write_sym(mut w, int.widen(cur.anim_stance_health), m_u16(types.MODEL_ANIM_STANCE_HEALTH))?
+    }
+    if (mask & 32u64) != 0u64 {
+        write_sym(mut w, int.widen(cur.vehicle_seat), m_u16(types.MODEL_VEHICLE_SEAT))?
+    }
+    if (mask & 64u64) != 0u64 {
+        write_sym(mut w, int.widen(cur.event_seq_type), m_u16(types.MODEL_EVENT_SEQ_TYPE))?
+    }
+    Ok(())
+}
+
+pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBaselines) -> Result[(
+    types.SnapshotEntityRecord, bool), types.WireError] noalloc {
+    let eid64 = read_sym(mut r, m_entity_id(baselines.max_entities))?
+    if eid64 >= baselines.max_entities {
+        return Error(InvalidValue)
+    }
+    let entity_id: u16 = int.truncate(eid64)
+    let delta_mode: u8 = int.truncate(read_sym(mut r, m_u2(types.MODEL_DELTA_MODE))?)
+    if delta_mode == types.DELTA_REMOVE {
+        return Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8,
+            state: types.empty_entity_state()), true))
+    }
+    if delta_mode == types.DELTA_FULL_STATE {
+        let mut st = types.empty_entity_state()
+        st.pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        st.pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        st.pos_z_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        let flags = read_sym(mut r, m_u3(types.MODEL_ENTITY_MASK))?
+        if (flags & 1u64) != 0u64 {
+            st.vel_x_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+            st.vel_y_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+            st.vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+        }
+        st.yaw_pitch = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_PITCH_PACKED))?)
+        st.anim_stance_health = int.truncate(read_sym(mut r, m_u16(
+            types.MODEL_ANIM_STANCE_HEALTH))?)
+        if (flags & 2u64) != 0u64 {
+            st.vehicle_seat = int.truncate(read_sym(mut r, m_u16(types.MODEL_VEHICLE_SEAT))?)
+        }
+        if (flags & 4u64) != 0u64 {
+            st.event_seq_type = int.truncate(read_sym(mut r, m_u16(types.MODEL_EVENT_SEQ_TYPE))?)
+        }
+        return Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8, state: st),
+            true))
+    }
+    let base_tick_tag: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_BASE_TICK_TAG))?)
+    let (found, base) = match baseline.find_client_baseline(baselines, entity_id, base_tick_tag) {
+        Some(b) => (true, b),
+        None => (false, types.empty_entity_state())
+    }
+    let mut st = base
+    let mask = read_sym(mut r, m_u7(types.MODEL_ENTITY_MASK))?
+    if (mask & 1u64) != 0u64 {
+        let dx = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
+        let dy = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
+        let dz = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
+        st.pos_x_mm = int.wrapping_add(base.pos_x_mm, dx)
+        st.pos_y_mm = int.wrapping_add(base.pos_y_mm, dy)
+        st.pos_z_mm = int.wrapping_add(base.pos_z_mm, dz)
+    } else if (mask & 2u64) != 0u64 {
+        st.pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        st.pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+        st.pos_z_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    }
+    if (mask & 4u64) != 0u64 {
+        st.vel_x_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+        st.vel_y_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+        st.vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+    }
+    if (mask & 8u64) != 0u64 {
+        st.yaw_pitch = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_PITCH_PACKED))?)
+    }
+    if (mask & 16u64) != 0u64 {
+        st.anim_stance_health = int.truncate(read_sym(mut r, m_u16(
+            types.MODEL_ANIM_STANCE_HEALTH))?)
+    }
+    if (mask & 32u64) != 0u64 {
+        st.vehicle_seat = int.truncate(read_sym(mut r, m_u16(types.MODEL_VEHICLE_SEAT))?)
+    }
+    if (mask & 64u64) != 0u64 {
+        st.event_seq_type = int.truncate(read_sym(mut r, m_u16(types.MODEL_EVENT_SEQ_TYPE))?)
+    }
+    Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag, state: st), found))
+}
+
+pub fn write_control_event(mut w: bitpack.Writer, ev: types.ControlEvent) -> Result[(),
+    types.WireError] {
+    write_sym(mut w, int.widen(ev.seq), m_u16(types.MODEL_CH_SEQ))?
+    write_sym(mut w, int.widen(ev.kind), m_u8(types.MODEL_CH_BYTE))?
+    write_sym(mut w, int.widen(ev.flags), m_u8(types.MODEL_CH_BYTE))?
+    write_sym(mut w, int.widen(ev.actor_id), m_u16(types.MODEL_ENTITY_ID))?
+    write_sym(mut w, int.widen(ev.target_id), m_u16(types.MODEL_ENTITY_ID))?
+    write_sym(mut w, int.widen(ev.param_a), m_u32(types.MODEL_TICK_U32))?
+    write_sym(mut w, int.widen(ev.param_b), m_u32(types.MODEL_TICK_U32))
+}
+
+pub fn read_control_event(mut r: bitpack.Reader) -> Result[types.ControlEvent,
+    types.WireError] noalloc {
+    let seq: u16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_CH_SEQ))?)
+    let kind: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_CH_BYTE))?)
+    let flags: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_CH_BYTE))?)
+    let actor_id: u16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_ENTITY_ID))?)
+    let target_id: u16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_ENTITY_ID))?)
+    let param_a: u32 = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
+    let param_b: u32 = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
+    Ok(types.ControlEvent(seq, kind, flags, actor_id, target_id, param_a, param_b))
+}
+
+pub fn write_block_fragment(mut w: bitpack.Writer, frag: types.BlockFragment) -> Result[(),
+    types.WireError] {
+    let plen64: u64 = int.widen(frag.payload_len)
+    if plen64 > types.CH1_FRAG_MAX_BYTES || frag.frag_count == 0u8 || frag.frag_idx >=
+        frag.frag_count {
+        return Error(InvalidValue)
+    }
+    write_sym(mut w, int.widen(frag.block_id), m_u16(types.MODEL_CH_SEQ))?
+    write_sym(mut w, int.widen(frag.frag_idx), m_u8(types.MODEL_FRAG_IDX))?
+    write_sym(mut w, int.widen(frag.frag_count), m_u8(types.MODEL_FRAG_IDX))?
+    write_sym(mut w, plen64, m_u8(types.MODEL_CH_COUNT))?
+    for i in 0u64 .. plen64 {
+        write_sym(mut w, int.widen(frag.payload[i]), m_u8(types.MODEL_CH_BYTE))?
+    }
+    Ok(())
+}
+
+pub fn read_block_fragment(mut r: bitpack.Reader) -> Result[types.BlockFragment,
+    types.WireError] noalloc {
+    let mut f = types.empty_block_fragment()
+    f.block_id = int.truncate(read_sym(mut r, m_u16(types.MODEL_CH_SEQ))?)
+    f.frag_idx = int.truncate(read_sym(mut r, m_u8(types.MODEL_FRAG_IDX))?)
+    f.frag_count = int.truncate(read_sym(mut r, m_u8(types.MODEL_FRAG_IDX))?)
+    let plen: u64 = read_sym(mut r, m_u8(types.MODEL_CH_COUNT))?
+    if plen > types.CH1_FRAG_MAX_BYTES || f.frag_count == 0u8 || f.frag_idx >= f.frag_count {
+        return Error(InvalidValue)
+    }
+    f.payload_len = int.truncate(plen)
+    for i in 0u64 .. plen {
+        f.payload[i] = int.truncate(read_sym(mut r, m_u8(types.MODEL_CH_BYTE))?)
+    }
+    Ok(f)
+}
+
+pub fn write_snapshot_header(mut w: bitpack.Writer, hdr: types.SnapshotHeader) -> Result[(),
+    types.WireError] {
+    write_sym(mut w, int.widen(hdr.server_tick), m_u32(types.MODEL_TICK_U32))?
+    write_sym_i32(mut w, int.widen(hdr.input_queue_q4), 8u32, m_u8(types.MODEL_QUEUE_Q4))?
+    write_sym(mut w, int.widen(hdr.input_starved_bits & 31u8), m_u5(types.MODEL_STARVED_BITS))?
+    write_sym(mut w, int.widen(hdr.duel_count), m_u8(types.MODEL_DUEL_RANK))?
+    write_sym(mut w, int.widen(hdr.entity_count), m_u8(types.MODEL_CH_COUNT))
+}
+
+pub fn read_snapshot_header(mut r: bitpack.Reader) -> Result[types.SnapshotHeader,
+    types.WireError] noalloc {
+    let server_tick: u32 = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
+    let input_queue_q4: i8 = int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_QUEUE_Q4))?)
+    let input_starved_bits: u8 = int.truncate(read_sym(mut r, m_u5(types.MODEL_STARVED_BITS))?)
+    let duel_count: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_DUEL_RANK))?)
+    let entity_count: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_CH_COUNT))?)
+    Ok(types.SnapshotHeader(server_tick, input_queue_q4, input_starved_bits, duel_count,
+        entity_count))
+}
+
+/// Preallocated zero-allocation Ch 1 block reassembler.
+pub type BlockReassembler: send + cross {
+    active_block_id: u16,
+    expected_frags: u8,
+    received_mask: u64,
+    total_bytes: u32,
+    buf: Inline[u8, 4096],
+    complete: bool
+}
+
+pub fn new_block_reassembler() -> BlockReassembler noalloc {
+    BlockReassembler(active_block_id: 0u16, expected_frags: 0u8, received_mask: 0u64,
+        total_bytes: 0u32, buf: [0u8; 4096], complete: false)
+}
+
+pub fn ingest_block_fragment(mut re: BlockReassembler, frag: types.BlockFragment) -> bool noalloc {
+    if frag.frag_count == 0u8 || frag.frag_count > 16u8 || frag.frag_idx >= frag.frag_count {
+        return false
+    }
+    if re.expected_frags == 0u8 || re.active_block_id != frag.block_id {
+        re.active_block_id = frag.block_id
+        re.expected_frags = frag.frag_count
+        re.received_mask = 0u64
+        re.total_bytes = 0u32
+        re.complete = false
+    }
+    let fi64: u64 = int.widen(frag.frag_idx)
+    let off: u64 = fi64 * types.CH1_FRAG_MAX_BYTES
+    let plen: u64 = int.widen(frag.payload_len)
+    if off + plen > 4096u64 {
+        return false
+    }
+    for i in 0u64 .. plen {
+        re.buf[off + i] = frag.payload[i]
+    }
+    let bit: u64 = 1u64 << fi64
+    if (re.received_mask & bit) == 0u64 {
+        re.received_mask = re.received_mask | bit
+        let plen32: u32 = int.widen(frag.payload_len)
+        re.total_bytes += plen32
+    }
+    let exp64: u64 = int.widen(re.expected_frags)
+    let full_mask: u64 = (1u64 << exp64) - 1u64
+    re.complete = (re.received_mask & full_mask) == full_mask
+    re.complete
+}

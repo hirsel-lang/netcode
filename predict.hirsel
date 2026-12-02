@@ -1,0 +1,614 @@
+// Mechanism 5 + P3: Deterministic client-side prediction, 64-tick rollback history,
+// camera-safe exponential VisualCorrection, 3-role vehicle seat/turret reconciliation
+// with timeline switch blending, and P3 per-entity schedule-derived remote interpolation.
+const TELEPORT_SNAP_M: f32 = 4.0f32
+
+const ERROR_SNAP_ZERO_M: f32 = 0.0005f32
+
+const HALF_LIFE_INFANTRY_S: f64 = 0.060
+
+const HALF_LIFE_VEHICLE_S: f64 = 0.100
+
+const SWITCH_BLEND_S: f64 = 0.150
+
+const INFANTRY_SPEED_MPS: f32 = 6.0f32
+
+const SPRINT_MULT: f32 = 1.45f32
+
+const CROUCH_MULT: f32 = 0.55f32
+
+const GRAVITY_MPS2: f32 = 18.0f32
+
+const JUMP_VEL_MPS: f32 = 6.5f32
+
+const VEHICLE_ACCEL_MPS2: f32 = 14.0f32
+
+const VEHICLE_MAX_SPEED_MPS: f32 = 30.0f32
+
+const VEHICLE_TURN_RATE_RAD: f32 = 1.8f32
+
+const PI_F64: f64 = 3.141592653589793
+
+const TWO_PI_F64: f64 = 6.283185307179586
+
+pub type SeatRole: key + send + cross = Infantry | VehicleDriver | VehicleGunner
+
+pub fn seat_role_of(vehicle_id: u16, seat_idx: u8) -> SeatRole noalloc {
+    if vehicle_id == 0u16 {
+        Infantry
+    } else if seat_idx == 0u8 {
+        VehicleDriver
+    } else {
+        VehicleGunner
+    }
+}
+
+pub type TimelineSwitch: key + send + cross = NoSwitch | ToPredicted | ToInterpolated
+
+pub type PredictedState: send + cross {
+    tick: u32,
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    vel_x: f32,
+    vel_y: f32,
+    vel_z: f32,
+    stance_flags: u16,
+    vehicle_id: u16,
+    seat_idx: u8,
+    ammo: u16,
+    fire_cooldown_ticks: u8,
+    teleport_seq: u8,
+    veh_pos_x: f32,
+    veh_pos_y: f32,
+    veh_pos_z: f32,
+    veh_vel_x: f32,
+    veh_vel_y: f32,
+    veh_vel_z: f32,
+    veh_yaw_rad: f32,
+    turret_yaw_local: f32,
+    turret_pitch_local: f32
+}
+
+pub fn empty_predicted_state(tick: u32) -> PredictedState noalloc {
+    PredictedState(tick, pos_x: 0.0f32, pos_y: 0.0f32, pos_z: 0.0f32, vel_x: 0.0f32, vel_y: 0.0f32,
+        vel_z: 0.0f32, stance_flags: 0, vehicle_id: 0, seat_idx: 0, ammo: 30,
+        fire_cooldown_ticks: 0, teleport_seq: 0, veh_pos_x: 0.0f32, veh_pos_y: 0.0f32,
+        veh_pos_z: 0.0f32, veh_vel_x: 0.0f32, veh_vel_y: 0.0f32, veh_vel_z: 0.0f32,
+        veh_yaw_rad: 0.0f32, turret_yaw_local: 0.0f32, turret_pitch_local: 0.0f32)
+}
+
+pub fn yaw_q16_to_rad(yaw_q16: u16) -> f32 noalloc {
+    let y: f64 = float.from_int(yaw_q16)
+    float.narrow((y / 65536.0) * TWO_PI_F64)
+}
+
+pub fn pitch_q16_to_rad(pitch_q16: i16) -> f32 noalloc {
+    let p: f64 = float.from_int(pitch_q16)
+    float.narrow((p / 32768.0) * (PI_F64 * 0.5))
+}
+
+pub fn rad_to_yaw_q16(rad: f32) -> u16 noalloc {
+    let mut r = float.widen(rad)
+    while float.lt(r, 0.0f64) {
+        r = r + TWO_PI_F64
+    }
+    while float.ge(r, TWO_PI_F64) {
+        r = r - TWO_PI_F64
+    }
+    let res: Result[u64, FloatError] = float.to_int(float.round((r / TWO_PI_F64) * 65536.0))
+    match res {
+        Ok(v) => int.truncate(v & 65535u64),
+        Error(_) => 0u16
+    }
+}
+
+pub fn angle_diff_rad(from_rad: f32, target_rad: f32) -> f32 noalloc {
+    let mut d = float.widen(target_rad) - float.widen(from_rad)
+    while float.gt(d, PI_F64) {
+        d = d - TWO_PI_F64
+    }
+    while float.lt(d, -PI_F64) {
+        d = d + TWO_PI_F64
+    }
+    float.narrow(d)
+}
+
+fn f32_from_i32_mm(v: i32) -> f32 noalloc {
+    let f: f32 = float.from_int(v)
+    f * 0.001f32
+}
+
+fn f32_from_i16_cms(v: i16) -> f32 noalloc {
+    let f: f32 = float.from_int(v)
+    f * 0.01f32
+}
+
+fn i32_mm_from_f32(v: f32) -> i32 noalloc {
+    let r: Result[i32, FloatError] = float.to_int(float.round(float.widen(v) * 1000.0))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i32
+    }
+}
+
+fn i16_cms_from_f32(v: f32) -> i16 {
+    let r: Result[i16, FloatError] = float.to_int(float.clamp(float.round(float.widen(v) * 100.0),
+        -32767.0, 32767.0))
+    match r {
+        Ok(x) => x,
+        Error(_) => 0i16
+    }
+}
+
+pub fn state_from_own_player(own: types.OwnPlayerState) -> PredictedState noalloc {
+    PredictedState(tick: own.ack_input_tick, pos_x: f32_from_i32_mm(own.pos_x_mm),
+        pos_y: f32_from_i32_mm(own.pos_y_mm), pos_z: f32_from_i32_mm(own.pos_z_mm),
+        vel_x: f32_from_i16_cms(own.vel_x_cms), vel_y: f32_from_i16_cms(own.vel_y_cms),
+        vel_z: f32_from_i16_cms(own.vel_z_cms), stance_flags: own.stance_flags,
+        vehicle_id: own.vehicle_id, seat_idx: own.seat_idx, ammo: own.ammo,
+        fire_cooldown_ticks: own.fire_cooldown_ticks, teleport_seq: own.teleport_seq,
+        veh_pos_x: f32_from_i32_mm(own.veh_pos_x_mm), veh_pos_y: f32_from_i32_mm(own.veh_pos_y_mm),
+        veh_pos_z: f32_from_i32_mm(own.veh_pos_z_mm), veh_vel_x: f32_from_i16_cms(
+        own.veh_vel_x_cms), veh_vel_y: f32_from_i16_cms(own.veh_vel_y_cms),
+        veh_vel_z: f32_from_i16_cms(own.veh_vel_z_cms), veh_yaw_rad: yaw_q16_to_rad(
+        own.veh_yaw_q16), turret_yaw_local: 0.0f32, turret_pitch_local: 0.0f32)
+}
+
+pub fn own_player_from_state(st: PredictedState, health: u8) -> types.OwnPlayerState {
+    types.OwnPlayerState(ack_input_tick: st.tick, pos_x_mm: i32_mm_from_f32(st.pos_x),
+        pos_y_mm: i32_mm_from_f32(st.pos_y), pos_z_mm: i32_mm_from_f32(st.pos_z),
+        vel_x_cms: i16_cms_from_f32(st.vel_x), vel_y_cms: i16_cms_from_f32(st.vel_y),
+        vel_z_cms: i16_cms_from_f32(st.vel_z), stance_flags: st.stance_flags,
+        vehicle_id: st.vehicle_id, seat_idx: st.seat_idx, health, ammo: st.ammo,
+        fire_cooldown_ticks: st.fire_cooldown_ticks, teleport_seq: st.teleport_seq,
+        veh_pos_x_mm: i32_mm_from_f32(st.veh_pos_x), veh_pos_y_mm: i32_mm_from_f32(st.veh_pos_y),
+        veh_pos_z_mm: i32_mm_from_f32(st.veh_pos_z), veh_vel_x_cms: i16_cms_from_f32(st.veh_vel_x),
+        veh_vel_y_cms: i16_cms_from_f32(st.veh_vel_y), veh_vel_z_cms: i16_cms_from_f32(
+        st.veh_vel_z), veh_yaw_q16: rad_to_yaw_q16(st.veh_yaw_rad))
+}
+
+/// Shared deterministic fixed-tick simulation step (bit-exact across x86_64 & ARM64).
+pub fn step_sim(st: PredictedState, cmd: types.InputCmd, dt_s: f32) -> PredictedState {
+    let mut next = st
+    next.tick = cmd.tick
+    if next.fire_cooldown_ticks > 0u8 {
+        next.fire_cooldown_ticks -= 1u8
+    }
+    if (cmd.buttons & types.BTN_FIRE) != 0u16 && next.fire_cooldown_ticks == 0u8 && next.ammo >
+        0u16 {
+        next.ammo -= 1u16
+        next.fire_cooldown_ticks = 6u8
+    }
+    if (cmd.buttons & types.BTN_RELOAD) != 0u16 {
+        next.ammo = 30u16
+    }
+    let role = seat_role_of(next.vehicle_id, next.seat_idx)
+    match role {
+        Infantry => {
+            let yaw = float.widen(yaw_q16_to_rad(cmd.yaw_q16))
+            let (sy, cy) = float.sin_cos(yaw)
+            let fwd_x = float.narrow(cy)
+            let fwd_z = float.narrow(sy)
+            let right_x = -fwd_z
+            let right_z = fwd_x
+            let mx_f: f32 = float.from_int(types.clamp_move_axis(cmd.move_x))
+            let my_f: f32 = float.from_int(types.clamp_move_axis(cmd.move_y))
+            let mx = mx_f / 127.0f32
+            let my = my_f / 127.0f32
+            let mut speed = INFANTRY_SPEED_MPS
+            if (cmd.buttons & types.BTN_SPRINT) != 0u16 {
+                speed = speed * SPRINT_MULT
+            } else if (cmd.buttons & types.BTN_CROUCH) != 0u16 {
+                speed = speed * CROUCH_MULT
+            }
+            next.stance_flags = cmd.buttons & (types.BTN_CROUCH | types.BTN_PRONE |
+                types.BTN_SPRINT | types.BTN_ADS | types.BTN_LEAN_L | types.BTN_LEAN_R)
+            let mut dir_x = fwd_x * my + right_x * mx
+            let mut dir_z = fwd_z * my + right_z * mx
+            let mag = float.sqrt(dir_x * dir_x + dir_z * dir_z)
+            if float.gt(mag, 1.0f32) {
+                dir_x = dir_x / mag
+                dir_z = dir_z / mag
+            }
+            next.vel_x = dir_x * speed
+            next.vel_z = dir_z * speed
+            if float.le(next.pos_y, 0.001f32) && (cmd.buttons & types.BTN_JUMP) != 0u16 {
+                next.vel_y = JUMP_VEL_MPS
+            }
+            next.vel_y = next.vel_y - GRAVITY_MPS2 * dt_s
+            next.pos_x = next.pos_x + next.vel_x * dt_s
+            next.pos_y = next.pos_y + next.vel_y * dt_s
+            next.pos_z = next.pos_z + next.vel_z * dt_s
+            if float.lt(next.pos_y, 0.0f32) {
+                next.pos_y = 0.0f32
+                next.vel_y = 0.0f32
+            }
+        },
+        VehicleDriver => {
+            let st_f: f32 = float.from_int(types.clamp_move_axis(cmd.move_x))
+            let th_f: f32 = float.from_int(types.clamp_move_axis(cmd.move_y))
+            let steer = st_f / 127.0f32
+            let throttle = th_f / 127.0f32
+            next.veh_yaw_rad = next.veh_yaw_rad + steer * VEHICLE_TURN_RATE_RAD * dt_s
+            let (sy, cy) = float.sin_cos(float.widen(next.veh_yaw_rad))
+            let fx = float.narrow(cy)
+            let fz = float.narrow(sy)
+            let drag = 0.96f32
+            next.veh_vel_x = next.veh_vel_x * drag + fx * throttle * VEHICLE_ACCEL_MPS2 * dt_s
+            next.veh_vel_z = next.veh_vel_z * drag + fz * throttle * VEHICLE_ACCEL_MPS2 * dt_s
+            let spd = float.sqrt(next.veh_vel_x * next.veh_vel_x + next.veh_vel_z * next.veh_vel_z)
+            if float.gt(spd, VEHICLE_MAX_SPEED_MPS) {
+                let scale = VEHICLE_MAX_SPEED_MPS / spd
+                next.veh_vel_x = next.veh_vel_x * scale
+                next.veh_vel_z = next.veh_vel_z * scale
+            }
+            next.veh_pos_x = next.veh_pos_x + next.veh_vel_x * dt_s
+            next.veh_pos_z = next.veh_pos_z + next.veh_vel_z * dt_s
+            next.pos_x = next.veh_pos_x
+            next.pos_y = next.veh_pos_y + 1.0f32
+            next.pos_z = next.veh_pos_z
+            next.vel_x = next.veh_vel_x
+            next.vel_y = next.veh_vel_y
+            next.vel_z = next.veh_vel_z
+        },
+        VehicleGunner => {
+            next.turret_yaw_local = yaw_q16_to_rad(cmd.yaw_q16)
+            next.turret_pitch_local = pitch_q16_to_rad(cmd.pitch_q16)
+        }
+    }
+    next
+}
+
+pub type VisualCorrection: send + cross {
+    err_pos_x: f32,
+    err_pos_y: f32,
+    err_pos_z: f32,
+    err_veh_yaw: f32,
+    blend_remaining_s: f64,
+    active_switch: TimelineSwitch
+}
+
+pub fn new_visual_correction() -> VisualCorrection noalloc {
+    VisualCorrection(err_pos_x: 0.0f32, err_pos_y: 0.0f32, err_pos_z: 0.0f32, err_veh_yaw: 0.0f32,
+        blend_remaining_s: 0.0, active_switch: NoSwitch)
+}
+
+pub fn decay_visual_correction(mut vc: VisualCorrection, dt_s: f64, is_vehicle: bool) {
+    if float.le(dt_s, 0.0f64) {
+        return
+    }
+    let half_life = if is_vehicle {
+        HALF_LIFE_VEHICLE_S
+    } else {
+        HALF_LIFE_INFANTRY_S
+    }
+    let curve_keep = float.pow(0.5, dt_s / half_life)
+    let mut keep = curve_keep
+    if float.gt(vc.blend_remaining_s, 0.0f64) {
+        let prev = vc.blend_remaining_s
+        vc.blend_remaining_s = float.max(0.0, vc.blend_remaining_s - dt_s)
+        let policy_keep = if float.gt(prev, 0.0f64) {
+            vc.blend_remaining_s / prev
+        } else {
+            0.0
+        }
+        keep = float.max(curve_keep, policy_keep)
+        if float.le(vc.blend_remaining_s, 0.0f64) {
+            vc.active_switch = NoSwitch
+        }
+    }
+    let kf = float.narrow(keep)
+    vc.err_pos_x = vc.err_pos_x * kf
+    vc.err_pos_y = vc.err_pos_y * kf
+    vc.err_pos_z = vc.err_pos_z * kf
+    vc.err_veh_yaw = vc.err_veh_yaw * kf
+    let mag = float.sqrt(vc.err_pos_x * vc.err_pos_x + vc.err_pos_y * vc.err_pos_y + vc.err_pos_z *
+        vc.err_pos_z)
+    if float.lt(mag, ERROR_SNAP_ZERO_M) {
+        vc.err_pos_x = 0.0f32
+        vc.err_pos_y = 0.0f32
+        vc.err_pos_z = 0.0f32
+    }
+}
+
+pub type ClientPredictor: send + cross {
+    dt_s: f32,
+    history: Inline[PredictedState, 64],
+    valid: Inline[bool, 64],
+    current: PredictedState,
+    prev_tick_state: PredictedState,
+    confirmed_tick: u32,
+    has_confirmed: bool,
+    visual: VisualCorrection,
+    last_rendered_x: f32,
+    last_rendered_y: f32,
+    last_rendered_z: f32,
+    last_rendered_veh_yaw: f32,
+    rollback_count: u64,
+    replayed_ticks: u64
+}
+
+pub fn new_client_predictor(tick_hz: u32) -> ClientPredictor noalloc {
+    let hz_f: f32 = if tick_hz == 0u32 {
+        60.0f32
+    } else {
+        float.from_int(tick_hz)
+    }
+    let empty = empty_predicted_state(0)
+    ClientPredictor(dt_s: 1.0f32 / hz_f, history: [empty; 64], valid: [false; 64], current: empty,
+        prev_tick_state: empty, confirmed_tick: 0, has_confirmed: false,
+        visual: new_visual_correction(), last_rendered_x: 0.0f32, last_rendered_y: 0.0f32,
+        last_rendered_z: 0.0f32, last_rendered_veh_yaw: 0.0f32, rollback_count: 0,
+        replayed_ticks: 0)
+}
+
+pub fn predict_tick(mut p: ClientPredictor, cmd: types.InputCmd) -> PredictedState {
+    p.prev_tick_state = p.current
+    p.current = step_sim(p.current, cmd, p.dt_s)
+    let t64: u64 = int.widen(cmd.tick)
+    let idx: u64 = t64 & types.RING_MASK
+    p.history[idx] = p.current
+    p.valid[idx] = true
+    p.current
+}
+
+pub fn rendered_position(mut p: ClientPredictor, alpha: f32) -> (f32, f32, f32, f32) {
+    let a = float.clamp_f32(alpha, 0.0f32, 1.0f32)
+    let base_x = p.prev_tick_state.pos_x + (p.current.pos_x - p.prev_tick_state.pos_x) * a
+    let base_y = p.prev_tick_state.pos_y + (p.current.pos_y - p.prev_tick_state.pos_y) * a
+    let base_z = p.prev_tick_state.pos_z + (p.current.pos_z - p.prev_tick_state.pos_z) * a
+    let dyaw = angle_diff_rad(p.prev_tick_state.veh_yaw_rad, p.current.veh_yaw_rad)
+    let base_yaw = p.prev_tick_state.veh_yaw_rad + dyaw * a
+    let rx = base_x + p.visual.err_pos_x
+    let ry = base_y + p.visual.err_pos_y
+    let rz = base_z + p.visual.err_pos_z
+    let ryaw = base_yaw + p.visual.err_veh_yaw
+    p.last_rendered_x = rx
+    p.last_rendered_y = ry
+    p.last_rendered_z = rz
+    p.last_rendered_veh_yaw = ryaw
+    (rx, ry, rz, ryaw)
+}
+
+fn states_match(a: PredictedState, b: PredictedState) -> bool noalloc {
+    let dx = float.abs(a.pos_x - b.pos_x)
+    let dy = float.abs(a.pos_y - b.pos_y)
+    let dz = float.abs(a.pos_z - b.pos_z)
+    let dvx = float.abs(a.vel_x - b.vel_x)
+    let dvy = float.abs(a.vel_y - b.vel_y)
+    let dvz = float.abs(a.vel_z - b.vel_z)
+    float.le(dx, 0.001f32) && float.le(dy, 0.001f32) && float.le(dz, 0.001f32) && float.le(dvx,
+        0.01f32) && float.le(dvy, 0.01f32) && float.le(dvz, 0.01f32) && a.stance_flags ==
+        b.stance_flags && a.vehicle_id == b.vehicle_id && a.seat_idx == b.seat_idx &&
+        a.teleport_seq == b.teleport_seq
+}
+
+/// 4-stage rollback reconciliation (Check -> Prepare -> Replay -> Repair).
+pub fn reconcile_authoritative(mut p: ClientPredictor, own: types.OwnPlayerState,
+    inputs: input.ClientInputRing, render_alpha: f32) -> bool {
+    let auth_tick = own.ack_input_tick
+    let auth_state = state_from_own_player(own)
+    let client_tick = p.current.tick
+    if auth_tick > client_tick || (client_tick - auth_tick) > 63u32 {
+        p.current = auth_state
+        p.prev_tick_state = auth_state
+        let a64: u64 = int.widen(auth_tick)
+        let idx: u64 = a64 & types.RING_MASK
+        p.history[idx] = auth_state
+        p.valid[idx] = true
+        p.confirmed_tick = auth_tick
+        p.has_confirmed = true
+        p.visual = new_visual_correction()
+        return true
+    }
+    let a64: u64 = int.widen(auth_tick)
+    let auth_idx: u64 = a64 & types.RING_MASK
+    if p.valid[auth_idx] && p.history[auth_idx].tick == auth_tick && states_match(auth_state,
+        p.history[auth_idx]) {
+        p.confirmed_tick = auth_tick
+        p.has_confirmed = true
+        return false
+    }
+    let prev_vis_x = p.last_rendered_x
+    let prev_vis_y = p.last_rendered_y
+    let prev_vis_z = p.last_rendered_z
+    let prev_vis_yaw = p.last_rendered_veh_yaw
+    let prev_role = seat_role_of(p.current.vehicle_id, p.current.seat_idx)
+    let new_role = seat_role_of(auth_state.vehicle_id, auth_state.seat_idx)
+    let teleported = auth_state.teleport_seq != p.current.teleport_seq
+    let mut sim = auth_state
+    p.history[auth_idx] = sim
+    p.valid[auth_idx] = true
+    let mut replayed: u64 = 0
+    if client_tick > auth_tick {
+        let steps: u64 = int.widen(client_tick - auth_tick)
+        for s in 1u64 ..= steps {
+            let t: u32 = auth_tick + int.truncate(s)
+            let cmd = match input.get_client_cmd(inputs, t) {
+                Some(c) => c,
+                None => types.empty_input_cmd(t)
+            }
+            sim = step_sim(sim, cmd, p.dt_s)
+            let t64: u64 = int.widen(t)
+            let hi: u64 = t64 & types.RING_MASK
+            p.history[hi] = sim
+            p.valid[hi] = true
+            replayed += 1u64
+        }
+    }
+    p.current = sim
+    if client_tick > 0u32 {
+        let pm1_64: u64 = int.widen(client_tick - 1u32)
+        let prev_idx: u64 = pm1_64 & types.RING_MASK
+        if p.valid[prev_idx] && p.history[prev_idx].tick == client_tick - 1u32 {
+            p.prev_tick_state = p.history[prev_idx]
+        } else {
+            p.prev_tick_state = sim
+        }
+    } else {
+        p.prev_tick_state = sim
+    }
+    p.confirmed_tick = auth_tick
+    p.has_confirmed = true
+    p.rollback_count += 1u64
+    p.replayed_ticks += replayed
+    let a = float.clamp_f32(render_alpha, 0.0f32, 1.0f32)
+    let new_x = p.prev_tick_state.pos_x + (p.current.pos_x - p.prev_tick_state.pos_x) * a
+    let new_y = p.prev_tick_state.pos_y + (p.current.pos_y - p.prev_tick_state.pos_y) * a
+    let new_z = p.prev_tick_state.pos_z + (p.current.pos_z - p.prev_tick_state.pos_z) * a
+    let new_yaw = p.prev_tick_state.veh_yaw_rad + angle_diff_rad(p.prev_tick_state.veh_yaw_rad,
+        p.current.veh_yaw_rad) * a
+    let ex = prev_vis_x - new_x
+    let ey = prev_vis_y - new_y
+    let ez = prev_vis_z - new_z
+    let err_dist = float.sqrt(ex * ex + ey * ey + ez * ez)
+    if teleported || float.gt(err_dist, TELEPORT_SNAP_M) {
+        p.visual = new_visual_correction()
+    } else {
+        p.visual.err_pos_x = ex
+        p.visual.err_pos_y = ey
+        p.visual.err_pos_z = ez
+        p.visual.err_veh_yaw = angle_diff_rad(new_yaw, prev_vis_yaw)
+        if prev_role != new_role {
+            p.visual.blend_remaining_s = SWITCH_BLEND_S
+            p.visual.active_switch = match new_role {
+                VehicleDriver => ToPredicted,
+                VehicleGunner => ToInterpolated,
+                Infantry => ToPredicted
+            }
+        }
+    }
+    true
+}
+
+/// P3 per-entity remote interpolation buffer with schedule-derived delay and smooth class slewing.
+pub type RemoteInterpBuffer: send + cross {
+    ticks: Inline[u32, 8],
+    states: Inline[types.NetEntityState, 8],
+    valid: Inline[bool, 8],
+    cursor: u8,
+    count: u8,
+    in_duel_set: bool,
+    interp_delay_q8: u16,
+    target_delay_q8: u16,
+    cadence_q8: u16,
+    last_server_tick: u32
+}
+
+pub fn empty_remote_interp_buffer() -> RemoteInterpBuffer noalloc {
+    RemoteInterpBuffer(ticks: [0u32; 8], states: [types.empty_entity_state(); 8], valid: [false; 8],
+        cursor: 0, count: 0, in_duel_set: false, interp_delay_q8: priority.DELAY_Q8_DUEL,
+        target_delay_q8: priority.DELAY_Q8_DUEL, cadence_q8: 256u16, last_server_tick: 0)
+}
+
+pub fn push_remote_sample(mut buf: RemoteInterpBuffer, server_tick: u32,
+    state: types.NetEntityState, is_duel: bool) {
+    if buf.count > 0u8 && server_tick > buf.last_server_tick {
+        let diff64: u64 = int.widen(server_tick - buf.last_server_tick)
+        let gap: u64 = order.min(diff64, 24u64)
+        let gap_q8: u64 = gap * 256u64
+        let old_q8: u64 = int.widen(buf.cadence_q8)
+        buf.cadence_q8 = int.truncate((old_q8 * 3u64 + gap_q8) >> 2u64)
+    }
+    buf.in_duel_set = is_duel
+    buf.last_server_tick = server_tick
+    if is_duel {
+        buf.target_delay_q8 = priority.DELAY_Q8_DUEL
+    } else {
+        let cad64: u64 = int.widen(buf.cadence_q8)
+        let dmin64: u64 = int.widen(priority.DELAY_Q8_MIN)
+        let dmax64: u64 = int.widen(priority.DELAY_Q8_MAX)
+        buf.target_delay_q8 = int.truncate(order.clamp(cad64 * 2u64, dmin64, dmax64))
+    }
+    let cur64: u64 = int.widen(buf.cursor)
+    let idx: u64 = cur64 & 7u64
+    buf.ticks[idx] = server_tick
+    buf.states[idx] = state
+    buf.valid[idx] = true
+    buf.cursor = int.truncate((idx + 1u64) & 7u64)
+    if buf.count < 8u8 {
+        buf.count += 1u8
+    }
+}
+
+pub fn step_remote_delay_slew(mut buf: RemoteInterpBuffer) noalloc {
+    buf.interp_delay_q8 = priority.slew_delay_q8(buf.interp_delay_q8, buf.target_delay_q8)
+}
+
+pub fn sample_remote_entity(buf: RemoteInterpBuffer, server_est_tick: f64) -> Option[(f32, f32, f32,
+    u32, u8)] {
+    if buf.count == 0u8 {
+        return None
+    }
+    let d_q8: f64 = float.from_int(buf.interp_delay_q8)
+    let delay_ticks = d_q8 / 256.0
+    let render_t = float.max(0.0, server_est_tick - delay_ticks)
+    let n: u64 = int.widen(buf.count)
+    let mut has_lo = false
+    let mut lo_i: u64 = 0
+    let mut lo_t: u32 = 0
+    let mut has_hi = false
+    let mut hi_i: u64 = 0
+    let mut hi_t: u32 = 4294967295u32
+    for i in 0u64 .. n {
+        if !buf.valid[i] {
+            continue
+        }
+        let t = buf.ticks[i]
+        let tf: f64 = float.from_int(t)
+        if float.le(tf, render_t) {
+            if !has_lo || t >= lo_t {
+                has_lo = true
+                lo_t = t
+                lo_i = i
+            }
+        }
+        if float.ge(tf, render_t) {
+            if !has_hi || t <= hi_t {
+                has_hi = true
+                hi_t = t
+                hi_i = i
+            }
+        }
+    }
+    let r_base: Result[u32, FloatError] = float.to_int(float.floor(render_t))
+    let base_tick: u32 = match r_base {
+        Ok(v) => v,
+        Error(_) => 0u32
+    }
+    let frac_f = render_t - float.floor(render_t)
+    let r_frac: Result[u8, FloatError] = float.to_int(float.clamp(float.round(frac_f * 255.0), 0.0,
+        255.0))
+    let frac_u8: u8 = match r_frac {
+        Ok(v) => v,
+        Error(_) => 0u8
+    }
+    if has_lo && has_hi {
+        let s0 = buf.states[lo_i]
+        let s1 = buf.states[hi_i]
+        let alpha = if hi_t > lo_t {
+            let lo_f: f64 = float.from_int(lo_t)
+            let span_f: f64 = float.from_int(hi_t - lo_t)
+            float.narrow(float.clamp((render_t - lo_f) / span_f, 0.0, 1.0))
+        } else {
+            0.0f32
+        }
+        let x0 = f32_from_i32_mm(s0.pos_x_mm)
+        let y0 = f32_from_i32_mm(s0.pos_y_mm)
+        let z0 = f32_from_i32_mm(s0.pos_z_mm)
+        let x1 = f32_from_i32_mm(s1.pos_x_mm)
+        let y1 = f32_from_i32_mm(s1.pos_y_mm)
+        let z1 = f32_from_i32_mm(s1.pos_z_mm)
+        return Some((x0 + (x1 - x0) * alpha, y0 + (y1 - y0) * alpha, z0 + (z1 - z0) * alpha,
+            base_tick, frac_u8))
+    }
+    let chosen = if has_lo {
+        lo_i
+    } else {
+        hi_i
+    }
+    let st = buf.states[chosen]
+    Some((f32_from_i32_mm(st.pos_x_mm), f32_from_i32_mm(st.pos_y_mm), f32_from_i32_mm(st.pos_z_mm),
+        base_tick, frac_u8))
+}

@@ -1,0 +1,146 @@
+// Mechanism 6 + P3 Lag-Compensation Rewind Policy:
+// `hirsel.ai/physics` owns the 64-tick hitbox PoseRing and the ray-vs-hitbox rewind query.
+// `hirsel.ai/netcode` owns the policy:
+//   1. Exact per-target rewind tick derived from the viewer's P3 send schedule (duel set vs
+//      accumulator class, including smooth class-change slewing) with zero extra wire bits.
+//   2. Caller-configured maximum rewind cap (`max_rewind_ms`) converted to `max_rewind_ticks`,
+//      plus server-measured RTT plausibility (`srtt/2 + interp_delay + jitter_slack`), passed
+//      directly to `hirsel.ai/physics`.
+//   3. Hybrid ballistic catch-up duration capped by `max_rewind_ms`.
+pub const JITTER_SLACK_NS: u64 = 40000000
+
+/// Rewind parameters computed by netcode policy and passed to `hirsel.ai/physics` queries.
+pub type RewindQueryPolicy: send + cross {
+    target_id: u16,
+    rewind_tick: f64,
+    base_tick: u32,
+    subtick_alpha: f32,
+    max_rewind_ticks: u32,
+    was_clamped: bool
+}
+
+/// Pure rewind-policy function: given the current `tick`, a target's interpolation delay
+/// (`target_interp_delay_ticks`), and the caller's maximum rewind window (`max_rewind_ticks`),
+/// returns the clamped rewind tick to pass to an external hitbox/physics rewind query.
+pub fn rewind_tick_for_target(tick: u32, target_interp_delay_ticks: f64, max_rewind_ticks: u32) ->
+    f64 {
+    let t_f: f64 = float.from_int(tick)
+    let cap_f: f64 = float.from_int(max_rewind_ticks)
+    let clamped_delay = float.clamp(target_interp_delay_ticks, 0.0, cap_f)
+    float.max(0.0, t_f - clamped_delay)
+}
+
+/// Convert caller-configured `max_rewind_ms` and `tick_hz` into integer `max_rewind_ticks`.
+pub fn max_rewind_ticks_for_config(max_rewind_ms: u64, tick_hz: u32) -> u32 noalloc {
+    let hz: u64 = if tick_hz == 0u32 {
+        60u64
+    } else {
+        int.widen(tick_hz)
+    }
+    int.truncate((max_rewind_ms * hz) / 1000u64)
+}
+
+/// Convert client-reported `(end_tick, interp_tick_offset, interp_frac)` to raw view tick.
+pub fn decode_client_view_tick(end_tick: u32, interp_tick_offset: u8, interp_frac: u8) ->
+    f64 noalloc {
+    let off: u32 = int.widen(interp_tick_offset)
+    let base: u32 = if end_tick >= off {
+        end_tick - off
+    } else {
+        0u32
+    }
+    let base_f: f64 = float.from_int(base)
+    let frac_f: f64 = float.from_int(interp_frac)
+    base_f + (frac_f / 255.0)
+}
+
+/// Clamp a requested rewind time by both caller `max_rewind_ms` ceiling and server-measured
+/// plausibility (`srtt/2 + interp_delay + jitter_slack`).
+pub fn clamp_rewind_time(server_tick: u32, requested_view_tick: f64, srtt_ns: u64,
+    interp_delay_ticks: f64, max_rewind_ms: u64, tick_hz: u32) -> (f64, u32, bool) {
+    let s_f: f64 = float.from_int(server_tick)
+    let hz_f: f64 = if tick_hz == 0u32 {
+        60.0
+    } else {
+        float.from_int(tick_hz)
+    }
+    let tick_dt_ns: f64 = 1000000000.0 / hz_f
+    let max_hard_u32 = max_rewind_ticks_for_config(max_rewind_ms, tick_hz)
+    let max_hard: f64 = float.from_int(max_hard_u32)
+    let srtt_f: f64 = float.from_int(srtt_ns)
+    let slack_f: f64 = float.from_int(JITTER_SLACK_NS)
+    let max_plausible = ((srtt_f * 0.5 + slack_f) / tick_dt_ns) + interp_delay_ticks
+    let max_back = float.min(max_hard, max_plausible)
+    let earliest = float.max(0.0, s_f - max_back)
+    let clamped = float.clamp(requested_view_tick, earliest, s_f)
+    let was_clamped = float.lt(requested_view_tick, earliest) || float.gt(requested_view_tick, s_f)
+    (clamped, max_hard_u32, was_clamped)
+}
+
+fn build_policy(target_id: u16, clamped: f64, max_hard: u32, was_clamped: bool) ->
+    RewindQueryPolicy {
+    let r_base: Result[u32, FloatError] = float.to_int(float.floor(float.max(0.0, clamped)))
+    let base_tick: u32 = match r_base {
+        Ok(v) => v,
+        Error(_) => 0u32
+    }
+    let base_f: f64 = float.from_int(base_tick)
+    let alpha = float.narrow(float.clamp(clamped - base_f, 0.0, 1.0))
+    RewindQueryPolicy(target_id, rewind_tick: clamped, base_tick, subtick_alpha: alpha,
+        max_rewind_ticks: max_hard, was_clamped)
+}
+
+/// Compute P3 per-target rewind policy for `(shooter_id, target_id)` using the exact
+/// schedule-derived interpolation delay that `shooter_id`'s viewer used for `target_id`.
+pub fn p3_target_rewind_policy(sched: priority.PriorityScheduler, cfg: types.NetConfig,
+    server_tick: u32, shooter_id: u16, target_id: u16, shooter_end_tick: u32, shooter_srtt_ns: u64,
+    subtick_fire: u8) -> RewindQueryPolicy {
+    let target_delay = priority.viewer_target_interp_delay_ticks(sched, shooter_id, target_id)
+    let hz_f: f64 = if cfg.tick_hz == 0u32 {
+        60.0
+    } else {
+        float.from_int(cfg.tick_hz)
+    }
+    let tick_dt_ns: f64 = 1000000000.0 / hz_f
+    let srtt_f: f64 = float.from_int(shooter_srtt_ns)
+    let half_rtt_ticks = (srtt_f * 0.5) / tick_dt_ns
+    let fire_frac: f64 = if subtick_fire == 0u8 {
+        0.0f64
+    } else {
+        let sf: f64 = float.from_int(subtick_fire - 1u8)
+        (sf / 255.0) - 1.0
+    }
+    let s_f: f64 = float.from_int(server_tick)
+    let end_f: f64 = float.from_int(shooter_end_tick)
+    let view_base = float.min(end_f, s_f) + fire_frac
+    let raw_req = view_base - half_rtt_ticks - target_delay
+    let (clamped, max_hard, was_clamped) = clamp_rewind_time(server_tick, raw_req, shooter_srtt_ns,
+        target_delay, cfg.max_rewind_ms, cfg.tick_hz)
+    build_policy(target_id, clamped, max_hard, was_clamped)
+}
+
+/// Compute rewind policy from an explicit client-reported `(interp_tick_offset, interp_frac)`,
+/// strictly clamped by caller `cfg.max_rewind_ms` and server-measured RTT plausibility.
+pub fn explicit_rewind_policy(sched: priority.PriorityScheduler, cfg: types.NetConfig,
+    server_tick: u32, shooter_id: u16, target_id: u16, shooter_end_tick: u32,
+    interp_tick_offset: u8, interp_frac: u8, shooter_srtt_ns: u64) -> RewindQueryPolicy {
+    let raw_req = decode_client_view_tick(shooter_end_tick, interp_tick_offset, interp_frac)
+    let target_delay = priority.viewer_target_interp_delay_ticks(sched, shooter_id, target_id)
+    let (clamped, max_hard, was_clamped) = clamp_rewind_time(server_tick, raw_req, shooter_srtt_ns,
+        target_delay, cfg.max_rewind_ms, cfg.tick_hz)
+    build_policy(target_id, clamped, max_hard, was_clamped)
+}
+
+/// Compute hybrid ballistic catch-up duration in seconds, capped by `cfg.max_rewind_ms`.
+pub fn ballistic_catchup_seconds(cfg: types.NetConfig, server_tick: u32, rewind_tick: f64) -> f64 {
+    let hz_f: f64 = if cfg.tick_hz == 0u32 {
+        60.0
+    } else {
+        float.from_int(cfg.tick_hz)
+    }
+    let dt_s = 1.0 / hz_f
+    let s_f: f64 = float.from_int(server_tick)
+    let raw_s = float.max(0.0, s_f - rewind_tick) * dt_s
+    let cap_ms_f: f64 = float.from_int(cfg.max_rewind_ms)
+    float.min(raw_s, cap_ms_f / 1000.0)
+}
