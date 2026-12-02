@@ -15,6 +15,9 @@ env:
   HIRSEL_TARGET_ARCHIVE_SHA256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
 
 jobs:
+  released-toolchain:
+    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+
   laws:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
