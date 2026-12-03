@@ -1,40 +1,47 @@
-# hirsel.lock: written by hirsel; do not edit.
-version = 2
-
-[[package]]
-id = "hirsel.ai/bitpack@1"
-version = "1.0.0"
-root = "sha256:fd8965f3285d418d92a77a72f13fec1166fd287a48ddbdaaf9a6a02c5b851416"
-source = "git:https://github.com/hirsel-lang/bitpack.git#0d14540a5197a5ca7c7786be5d10043b02a8585d"
-edges = ["std@1"]
-
-[[package]]
-id = "hirsel.ai/math3d@1"
-version = "1.0.0"
-root = "sha256:ce0b1fa72f5ac4ca8fe4d39c47cb15dc090b562eb2d14783adcd2dee587d23bf"
-source = "via:hirsel.ai/voxel@1"
-edges = ["std@1"]
-
-[[package]]
-id = "hirsel.ai/netcode@1"
-version = "1.0.0"
-source = "member:."
-edges = ["hirsel.ai/bitpack@1", "hirsel.ai/voxel@1", "std@1"]
-
-[[package]]
-id = "hirsel.ai/netcode_io@1"
-version = "1.0.0"
-source = "member:io"
-edges = ["hirsel.ai/netcode@1", "std@1"]
-
-[[package]]
-id = "hirsel.ai/voxel@1"
-version = "1.0.0"
-root = "sha256:916bf208ae2ea4cacad8edc2ed93d368cd9d8bcff0af8727082f0f6498618197"
-source = "git:https://github.com/hirsel-lang/voxel.git#a513615f5da741294c9a14fd4b10c3324d7aadda"
-edges = ["hirsel.ai/bitpack@1", "hirsel.ai/math3d@1", "std@1"]
-
-[[package]]
-id = "std@1"
-source = "toolchain"
-edges = []
+// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("hirsel.ai/bitpack@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:fd8965f3285d418d92a77a72f13fec1166fd287a48ddbdaaf9a6a02c5b851416",
+                source: Git(url: "https://github.com/hirsel-lang/bitpack.git", rev: "0d14540a5197a5ca7c7786be5d10043b02a8585d"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/math3d@1", LockRow(
+            kind: Published(
+                version: "1.1.0",
+                root: "sha256:98970fa94c946649f019c142083c6948e9928a69bd777f779bfac306c65c576d",
+                source: Via("hirsel.ai/voxel@1"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/netcode@1", LockRow(
+            kind: Member(
+                version: "1.0.1",
+                dir: ".",
+            ),
+            edges: ["hirsel.ai/bitpack@1", "hirsel.ai/voxel@1", "std@1"],
+        )),
+        ("hirsel.ai/netcode_io@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "io",
+            ),
+            edges: ["hirsel.ai/netcode@1", "std@1"],
+        )),
+        ("hirsel.ai/voxel@1", LockRow(
+            kind: Published(
+                version: "1.1.0",
+                root: "sha256:097b92f7b337ed1ff21efc536f0621922b764fad01a87a39488d98c8ad8000d9",
+                source: Git(url: "https://github.com/hirsel-lang/voxel.git", rev: "a1e770826d8e1765e99ed0158b5075315d0303e4"),
+            ),
+            edges: ["hirsel.ai/bitpack@1", "hirsel.ai/math3d@1", "std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)

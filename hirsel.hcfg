@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["io"],
     root_package: Some(Package(
         name: "hirsel.ai/netcode",
-        version: "1.0.0",
+        version: "1.0.1",
         min_hirsel: "0.4.4",
         description: Some(
             "Effect-free realtime multiplayer transport packets, priority-accumulated delta replication, duel-set scheduling, lag-compensation policy, and voxel Fog of War."),
@@ -28,9 +28,9 @@ pkg_v1.Workspace(
                 rev: "0d14540a5197a5ca7c7786be5d10043b02a8585d", reference: Some("refs/heads/main"),
                 dir: None), authority: [])),
             ("voxel", Published(package: "hirsel.ai/voxel", major: 1,
-                root: "sha256:916bf208ae2ea4cacad8edc2ed93d368cd9d8bcff0af8727082f0f6498618197",
+                root: "sha256:097b92f7b337ed1ff21efc536f0621922b764fad01a87a39488d98c8ad8000d9",
                 locator: Git(url: "https://github.com/hirsel-lang/voxel.git",
-                rev: "a513615f5da741294c9a14fd4b10c3324d7aadda", reference: Some("refs/heads/main"),
+                rev: "a1e770826d8e1765e99ed0158b5075315d0303e4", reference: Some("refs/heads/main"),
                 dir: None), authority: [])),
         ],
         tests: Some(Tests(
