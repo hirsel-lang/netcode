@@ -5,11 +5,13 @@
 // through the functions below, chosen statically like every netcode carrier.
 //
 // Capacity. The application room is the QUIC datagram room less the session's quarter stream
-// ID varint. `ready` refuses play unless the room holds `need`. Afterwards every `send`
-// re-reads it: a path change or a collapse of the path MTU (quic resets to its 1,200-byte
-// base until it reprobes) shrinks it. While it is short, `send` sends nothing and reports
-// `Blocked`; when it stays short past `grace_ns`, the carrier closes with
-// `Path(room, need)` and play must end with an MTU error.
+// ID varint. The carrier reads it once when built (at `Ready`) and then follows quic's
+// `DatagramRoomChanged` events through `take_quic_event`; a path change or a lost path MTU
+// (quic falls back to its 1,200-byte base, then reprobes) shrinks it. `ready` refuses play
+// unless the room holds `need`. While the room is short, `send` sends nothing and reports
+// `Blocked`. The grace deadline starts when the room first falls short and is cancelled when
+// it recovers; at the deadline `poll` (or `send`) closes the carrier with `Path(room, need)`,
+// whether or not anything waits to be sent, and play must end with an MTU error.
 //
 // Expiry. Received datagrams wait in a bounded queue (`netcode.datagram.Queue`) with its own
 // age limit. Sent datagrams wait in quic, which drops them as `DatagramLate` past the
@@ -23,6 +25,7 @@ pub type Carrier: send {
     session: webtransport.SessionHandle,
     need: u64,
     grace_ns: u64,
+    room: u64,
     short_since: Option[u64],
     tag: u64,
     priority: quic.Priority,
@@ -31,19 +34,67 @@ pub type Carrier: send {
     shut: Option[netcode.datagram.Close]
 }
 
-/// A carrier for session `s`: datagrams of up to `need` bytes, a receive queue of `slots`
-/// datagrams aged out after `max_age_ns`, a capacity grace of `grace_ns`, and `tag` marking
-/// this carrier's queued sends so `cancel` can withdraw them.
-pub fn carrier(s: webtransport.SessionHandle, need: u64, slots: u64, max_age_ns: u64, grace_ns: u64,
-    tag: u64, priority: quic.Priority) -> Carrier {
-    Carrier(session: s, need, grace_ns, short_since: None, tag, priority,
+/// A carrier for session `s` at `now_ns`, built when the session is Ready: datagrams of up to
+/// `need` bytes, a receive queue of `slots` datagrams aged out after `max_age_ns`, a capacity
+/// grace of `grace_ns`, and `tag` marking this carrier's queued sends so `cancel` can withdraw
+/// them. The room is read from quic once here; `take_quic_event` keeps it current.
+pub fn carrier(q: quic.Endpoint, s: webtransport.SessionHandle, need: u64, slots: u64,
+    max_age_ns: u64, grace_ns: u64, tag: u64, priority: quic.Priority, now_ns: u64) -> Carrier {
+    let webtransport.SessionHandle(conn, ..) = s
+    let mut c = Carrier(session: s, need, grace_ns, room: 0, short_since: None, tag, priority,
         inbox: netcode.datagram.new_queue(slots, need, max_age_ns),
         sent: netcode.datagram.zero_counters(), shut: None)
+    set_room(mut c, quic.max_datagram_payload(q, conn), now_ns)
+    c
 }
 
-/// Application bytes one datagram on the carrier's session can hold now.
-pub fn room(q: quic.Endpoint, c: Carrier) -> u64 {
-    let webtransport.SessionHandle(conn, id) = c.session
+/// Application bytes one datagram on the carrier's session can hold, as of the last room
+/// quic reported.
+pub fn room(c: Carrier) -> u64 {
+    c.room
+}
+
+/// When the short room closes the carrier, if the room is short and the carrier open.
+pub fn deadline(c: Carrier) -> Option[u64] {
+    if let Some(_) = c.shut {
+        return None
+    }
+    match c.short_since {
+        Some(t) => Some(t + c.grace_ns + 1),
+        None => None,
+    }
+}
+
+/// Take a quic event at `now_ns`: `DatagramRoomChanged` for this carrier's connection updates
+/// the room and the grace deadline. Every session on a connection shares its room, so the
+/// caller hands each quic event to every carrier.
+pub fn take_quic_event(mut c: Carrier, event: quic.Event, now_ns: u64) {
+    if let DatagramRoomChanged(c: conn, room: total) = event {
+        let webtransport.SessionHandle(conn: mine, ..) = c.session
+        if conn == mine {
+            set_room(mut c, total, now_ns)
+        }
+    }
+}
+
+/// Close the carrier with `Path(room, need)` once the room has stayed short past the grace.
+/// Returns the terminal reason once closed.
+pub fn poll(mut wt: webtransport.Endpoint, mut q: quic.Endpoint, mut c: Carrier, now_ns: u64) ->
+    Result[(), netcode.datagram.Close] {
+    if let Some(why) = c.shut {
+        return Error(why)
+    }
+    if let Some(since) = c.short_since {
+        if now_ns - since > c.grace_ns {
+            let r = c.room
+            return Error(path_close(mut wt, mut q, mut c, r))
+        }
+    }
+    Ok(())
+}
+
+fn set_room(mut c: Carrier, total: u64, now_ns: u64) {
+    let webtransport.SessionHandle(id: id, ..) = c.session
     let quic.StreamId(sid) = id
     let quarter = sid / 4
     let width: u64 = if quarter < 64 {
@@ -55,11 +106,17 @@ pub fn room(q: quic.Endpoint, c: Carrier) -> u64 {
     } else {
         8
     }
-    let total = quic.max_datagram_payload(q, conn)
-    if total < width {
+    c.room = if total < width {
         0
     } else {
         total - width
+    }
+    if c.room < c.need {
+        if let None = c.short_since {
+            c.short_since = Some(now_ns)
+        }
+    } else {
+        c.short_since = None
     }
 }
 
@@ -70,7 +127,7 @@ pub fn ready(mut wt: webtransport.Endpoint, mut q: quic.Endpoint, mut c: Carrier
     if let Some(why) = c.shut {
         return Error(why)
     }
-    let r = room(q, c)
+    let r = c.room
     if r < c.need {
         return Error(path_close(mut wt, mut q, mut c, r))
     }
@@ -133,28 +190,15 @@ pub fn recv(mut c: Carrier, mut b: netcode.datagram.Batch, now_ns: u64) ->
 /// A datagram over `need` is refused and counted `oversize`. `Moved(k)` reports the `k` queued,
 /// a prefix of the admissible datagrams; `Blocked` reports none queued because the room is
 /// short (within the grace), quic's send buffer is full or the batch is empty; `Closed`
-/// reports the terminal reason. Once the room stays short past the grace the carrier closes the
-/// session with `MTU_CLOSE` and reports `Closed(Path(room, need))`.
+/// reports the terminal reason, including `Path(room, need)` once the grace has passed.
 pub fn send(mut wt: webtransport.Endpoint, mut q: quic.Endpoint, mut c: Carrier,
     b: netcode.datagram.Batch, now_ns: u64) -> netcode.datagram.Progress {
-    if let Some(why) = c.shut {
+    if let Error(why) = poll(mut wt, mut q, mut c, now_ns) {
         return Closed(why)
     }
-    let r = room(q, c)
-    if r < c.need {
-        let since = match c.short_since {
-            Some(t) => t,
-            None => {
-                c.short_since = Some(now_ns)
-                now_ns
-            },
-        }
-        if now_ns - since > c.grace_ns {
-            return Closed(path_close(mut wt, mut q, mut c, r))
-        }
+    if c.room < c.need {
         return Blocked
     }
-    c.short_since = None
     let mut n = 0u64
     for i in 0u64 .. netcode.datagram.count(b) {
         let d = netcode.datagram.bytes_of(b, i)
@@ -172,7 +216,9 @@ pub fn send(mut wt: webtransport.Endpoint, mut q: quic.Endpoint, mut c: Carrier,
                 },
                 Error(Quic(Limit)) => break,
                 Error(Quic(TooLarge(_))) => {
-                    c.short_since = Some(now_ns)
+                    // quic shrank the room before its event reached us: take it now.
+                    let webtransport.SessionHandle(conn, ..) = c.session
+                    set_room(mut c, quic.max_datagram_payload(q, conn), now_ns)
                     break
                 },
                 Error(_) => {

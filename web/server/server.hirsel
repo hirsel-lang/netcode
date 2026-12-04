@@ -213,6 +213,11 @@ pub fn main(a: Args, net: Net, clock: Clock, random: Random, out: Stdout) -> Res
     loop {
         let now = host.mono_ns(clock)
         result.unwrap(quic.drive(mut q, clock, mut socket, mut raw, now + 1000000))
+        if let Some(mut c) = carrier {
+            for event in raw {
+                netcode_wt.session.take_quic_event(mut c, event, now)
+            }
+        }
         webtransport.receive(mut wt, mut q, host.mono_ns(clock), raw, mut events)
         let _ = webtransport.poll(mut wt, mut q, host.mono_ns(clock), mut events)
         list.clear(mut raw)
@@ -229,10 +234,10 @@ pub fn main(a: Args, net: Net, clock: Clock, random: Random, out: Stdout) -> Res
                         Accept(protocol: None, headers: list.new())))
                 },
                 Ready(s: s, ..) => {
-                    let mut c = netcode_wt.session.carrier(s, PAYLOAD, 64, 250000000, grace_ms *
-                        1000000, 1, quic.Priority(urgency: 3, then_high: 0, order: 0, then: 0))
+                    let mut c = netcode_wt.session.carrier(q, s, PAYLOAD, 64, 250000000, grace_ms *
+                        1000000, 1, quic.Priority(urgency: 3, then_high: 0, order: 0, then: 0), t)
                     match netcode_wt.session.ready(mut wt, mut q, mut c) {
-                        Ok(()) => line(out, "carrier ok room \(netcode_wt.session.room(q, c))"),
+                        Ok(()) => line(out, "carrier ok room \(netcode_wt.session.room(c))"),
                         Error(why) => line(out, "carrier refused \(close_text(why))"),
                     }
                     carrier = Some(c)
@@ -242,7 +247,7 @@ pub fn main(a: Args, net: Net, clock: Clock, random: Random, out: Stdout) -> Res
         }
         list.clear(mut events)
         if let Some(mut c) = carrier {
-            let room = netcode_wt.session.room(q, c)
+            let room = netcode_wt.session.room(c)
             if room != last_room {
                 last_room = room
                 line(out, "room \(room) at \((t - t0) / 1000000) ms")
@@ -262,6 +267,12 @@ pub fn main(a: Args, net: Net, clock: Clock, random: Random, out: Stdout) -> Res
                 }
                 if stop {
                     netcode_wt.session.close(mut wt, mut q, mut c, 8, string.as_bytes("server bye"))
+                }
+                if let None = netcode_wt.session.closed(c) {
+                    // The carrier closes a short path at its deadline even with nothing to send.
+                    if let Error(why) = netcode_wt.session.poll(mut wt, mut q, mut c, t) {
+                        line(out, "carrier closed \(close_text(why))")
+                    }
                 }
                 if let Some(why) = netcode_wt.session.closed(c) {
                     // Keep driving quic for LINGER_NS so the close reaches the peer, then report.

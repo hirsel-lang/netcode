@@ -19,11 +19,12 @@ The workspace contains:
   for native sessions. Its binding needs `Secret`.
 - `hirsel.ai/netcode_wt` (`wt/`) carries `netcode.datagram` batches over one WebTransport
   session (`hirsel.ai/webtransport` over `hirsel.ai/quic`): one application datagram of up to
-  1,200 bytes per WebTransport datagram, never split, joined or truncated. `session.ready`
-  refuses play when the room after HTTP/3 framing is short, and `session.send` re-reads the
-  room on every call. When the room stays short past the grace period, the carrier closes the
-  session with `MTU_CLOSE` (`0x4D54`, reason `mtu room=<r> need=<n>`). The caller owns the
-  endpoints, so the package itself performs no effects.
+  1,200 bytes per WebTransport datagram, never split, joined or truncated. The carrier reads
+  the room after HTTP/3 framing at `Ready` and follows quic's `DatagramRoomChanged` events
+  (`session.take_quic_event`). `session.ready` refuses play when the room is short. When the
+  room stays short past the grace period, `session.poll` or `session.send` closes the session
+  with `MTU_CLOSE` (`0x4D54`, reason `mtu room=<r> need=<n>`), even when nothing is waiting to
+  be sent. The caller owns the endpoints, so the package itself performs no effects.
 - `web/datagram_pump.mjs` is the browser half: it moves WebTransport datagrams through a
   preallocated ring to and from the game's Wasm queue as length-prefixed records, applies
   backpressure from `desiredSize`, and rejects `closed` with an `MtuError` on a short path.
