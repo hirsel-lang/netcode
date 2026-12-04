@@ -329,6 +329,21 @@ fn rank_better(a: RankedEntity, b: RankedEntity) -> bool noalloc {
     a.score > b.score || (a.score == b.score && a.entity_id < b.entity_id)
 }
 
+fn sort_ranked(mut candidates: List[RankedEntity], len: u64) {
+    list.heap_sort_by_index(mut candidates, 0u64, len, fn(items: List[RankedEntity], i: u64,
+        j: u64) -> Order {
+        let a = items[i]
+        let b = items[j]
+        if a.score == b.score {
+            order.compare(a.entity_id, b.entity_id)
+        } else {
+            order.compare(b.score, a.score)
+        }
+    }, fn(mut items: List[RankedEntity], i: u64, j: u64) {
+        list.swap(mut items, i, j)
+    })
+}
+
 /// Check bit `(viewer, target)` in a flat row-major visibility bit matrix (`words_per_row = ceil(n/64)`).
 pub fn vis_matrix_get(matrix: List[u64], max_entities: u64, viewer: u16, target: u16) ->
     bool noalloc {
@@ -519,18 +534,10 @@ pub fn schedule_viewer_tick(mut sched: PriorityScheduler, viewer: u16, server_ti
     // top accumulator entities.
     let mut sel_len: u64 = 0
     let take_aged = order.min(sched.max_per_pkt, aged_len)
+    if take_aged > 0u64 {
+        sort_ranked(mut sched.scratch_aged, aged_len)
+    }
     for i in 0u64 .. take_aged {
-        let mut best_j = i
-        for j in (i + 1u64) .. aged_len {
-            if rank_better(sched.scratch_aged[j], sched.scratch_aged[best_j]) {
-                best_j = j
-            }
-        }
-        if best_j != i {
-            let tmp = sched.scratch_aged[i]
-            sched.scratch_aged[i] = sched.scratch_aged[best_j]
-            sched.scratch_aged[best_j] = tmp
-        }
         sched.scratch_selected[sel_len] = sched.scratch_aged[i]
         sel_len += 1u64
     }
@@ -544,18 +551,10 @@ pub fn schedule_viewer_tick(mut sched: PriorityScheduler, viewer: u16, server_ti
     }
     let rem_cap = sched.max_per_pkt - sel_len
     let take_accum = order.min(rem_cap, accum_len)
+    if take_accum > 0u64 {
+        sort_ranked(mut sched.scratch_accum, accum_len)
+    }
     for i in 0u64 .. take_accum {
-        let mut best_j = i
-        for j in (i + 1u64) .. accum_len {
-            if rank_better(sched.scratch_accum[j], sched.scratch_accum[best_j]) {
-                best_j = j
-            }
-        }
-        if best_j != i {
-            let tmp = sched.scratch_accum[i]
-            sched.scratch_accum[i] = sched.scratch_accum[best_j]
-            sched.scratch_accum[best_j] = tmp
-        }
         sched.scratch_selected[sel_len] = sched.scratch_accum[i]
         sel_len += 1u64
     }

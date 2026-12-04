@@ -2074,3 +2074,68 @@ fn ggpo_delayed_checkpoint(seed: u64) {
     }
     assert(predictor.rollback_count == 1u64 && predictor.replayed_ticks == 7u64)
 }
+
+/// Rank a full match with overlapping duel and age tiers, then fill the packet
+/// with accumulator candidates. Every tied entity keeps its ascending ID order.
+@test
+fn law_snapshot_rank_tiers_preserve_exact_prefix() -> Result[(), ()] {
+    let mut cfg = test_config_254()
+    cfg.duel_set_max = 2u64
+    cfg.max_datagram_bytes = 480u64
+    let mut sched = result.unwrap(
+        priority.new_priority_scheduler(cfg, types.ViewerSlice(start: 0u64, end: 1u64)))
+    let mut member = priority.empty_kinematics()
+    member.active = true
+    member.team = 1u8
+    let mut kinematics: List[priority.EntityKinematics] = list.with_capacity(cfg.max_entities)
+    list.fill(mut kinematics, cfg.max_entities, member)
+    kinematics[1u64].team = 2u8
+    kinematics[2u64].team = 2u8
+    let tick = 100u32
+    let mut slot = priority.empty_viewer_entity_slot()
+    slot.last_sent_tick = tick
+    slot.last_sent_valid = 1u8
+    slot.flags = types.SLOT_IN_SCOPE
+    for id in 0u64 .. cfg.max_entities {
+        let _ = columns.set(mut sched.slots, id, slot)
+    }
+    slot.last_sent_tick = 60u32
+    for id in [1u64, 5u64, 9u64] {
+        let _ = columns.set(mut sched.slots, id, slot)
+    }
+    slot.last_sent_tick = 50u32
+    let _ = columns.set(mut sched.slots, 6u64, slot)
+    slot.last_sent_tick = tick
+    slot.accum_prio = 10000u32
+    let _ = columns.set(mut sched.slots, 12u64, slot)
+    let _ = columns.set(mut sched.slots, 200u64, slot)
+    let (selected, duel) = result.unwrap(bound bytes 0 {
+        priority.schedule_viewer_tick(mut sched, 0u16, tick, kinematics, list.new(), false,
+            cfg.max_entities)
+    })
+    let prefix = [6u16, 1u16, 5u16, 9u16, 2u16, 12u16, 200u16]
+    if duel != 2u64 || selected != types.max_entities_per_packet(cfg) || selected <= 7u64 {
+        return Error(())
+    }
+    for i in 0u64 .. 7u64 {
+        let rank = sched.scratch_selected[i]
+        if rank.entity_id != prefix[i] || rank.is_duel != (i == 1u64 || i == 4u64) {
+            return Error(())
+        }
+    }
+    let mut i = 7u64
+    for id in 3u16 .. 254u16 {
+        if i >= selected {
+            break
+        }
+        if id == 5u16 || id == 6u16 || id == 9u16 || id == 12u16 || id == 200u16 {
+            continue
+        }
+        let rank = sched.scratch_selected[i]
+        if rank.entity_id != id || rank.is_duel {
+            return Error(())
+        }
+        i += 1u64
+    }
+    holds(i == selected)
+}
