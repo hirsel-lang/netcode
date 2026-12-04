@@ -17,7 +17,8 @@ jobs:
         .
         io
         session
-      package-allow: '{"io":"Net,Clock,Tasks","session":"Secret"}'
+        wt
+      package-allow: '{"io":"Net,Clock,Tasks","session":"Secret","wt":"Random,Secret"}'
 
   laws:
     runs-on: ubuntu-24.04
@@ -34,8 +35,10 @@ jobs:
           hirsel check . --frozen
           hirsel check io --frozen
           hirsel check session --frozen
+          hirsel check wt --frozen
           hirsel audit . --frozen
           hirsel audit io --frozen
           hirsel audit session --frozen
+          hirsel audit wt --frozen
       - name: Run the package laws
         run: hirsel test --workspace . --locked --rerun --test-timeout 300 -j 2

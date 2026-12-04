@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["io", "session", "web/fixture"],
+    members: ["io", "session", "web/fixture", "wt"],
     root_package: Some(Package(
         name: "hirsel.ai/netcode",
         version: "1.3.0",

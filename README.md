@@ -17,6 +17,17 @@ The workspace contains:
   needs `Net`, `Clock` for receive timestamps, and `Tasks` for the worker.
 - `hirsel.ai/netcode_session` (`session/`) imports directional traffic secrets
   for native sessions. Its binding needs `Secret`.
+- `hirsel.ai/netcode_wt` (`wt/`) carries `netcode.datagram` batches over one WebTransport
+  session (`hirsel.ai/webtransport` over `hirsel.ai/quic`): one application datagram of up to
+  1,200 bytes per WebTransport datagram, never split, joined or truncated. `session.ready`
+  refuses play when the room after HTTP/3 framing is short, and `session.send` re-reads the
+  room on every call. When the room stays short past the grace period, the carrier closes the
+  session with `MTU_CLOSE` (`0x4D54`, reason `mtu room=<r> need=<n>`). The caller owns the
+  endpoints, so the package itself performs no effects.
+- `web/datagram_pump.mjs` is the browser half: it moves WebTransport datagrams through a
+  preallocated ring to and from the game's Wasm queue as length-prefixed records, applies
+  backpressure from `desiredSize`, and rejects `closed` with an `MtuError` on a short path.
+  A resolved datagram write only means the browser accepted it.
 - `web/fixture/` exercises the datagram contract in a freestanding Wasm module.
 
 ## Architecture
