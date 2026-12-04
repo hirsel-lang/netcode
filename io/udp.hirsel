@@ -17,3 +17,84 @@ pub fn udp_send_one(mut sock: UdpSocket, to: Addr, max_datagram_bytes: u64, data
     }
     host.udp_send(mut sock, data, tx_scratch, Never)
 }
+
+/// Sends every datagram of `b` to `to`, in order, with the caller's ECN and DSCP markings.
+/// The packets are slices of `b.data`, so no byte is copied; equal-length runs leave as GSO
+/// trains. `tx_scratch` holds one entry per datagram. Refuses a datagram over `b.payload`, or
+/// one outside `b.data`, with `Oversize`, and a batch larger than `tx_scratch` with `Exhausted`,
+/// before touching the socket. `Moved(k)` reports the `k` datagrams the host committed, a prefix
+/// of the batch; `Blocked` reports none committed by `until`, or an empty batch.
+pub fn udp_send_batch(mut sock: UdpSocket, to: Addr, b: netcode.datagram.Batch, ecn: u8, dscp: u8,
+    mut tx_scratch: List[UdpTx], until: Until) -> Result[netcode.datagram.Progress,
+    NetError] waits {
+    let n = netcode.datagram.count(b)
+    for i in 0u64 .. n {
+        let netcode.datagram.Item(at, len, ..) = b.items[i]
+        if len > b.payload || at + len > list.len(b.data) {
+            let narrow: Option[u32] = int.try_narrow(b.payload)
+            let max = match narrow {
+                Some(limit) => limit,
+                None => 0xffffffffu32,
+            }
+            return Error(Oversize(max))
+        }
+    }
+    list.clear(mut tx_scratch)
+    if n > list.capacity(tx_scratch) {
+        return Error(Exhausted)
+    }
+    if n == 0 {
+        return Ok(Blocked)
+    }
+    for i in 0u64 .. n {
+        let netcode.datagram.Item(at, len, ..) = b.items[i]
+        let _ = list.push_within(mut tx_scratch, UdpTx(to, at, len, ecn, dscp))
+    }
+    match host.udp_send(mut sock, b.data, tx_scratch, until) {
+        Ok(k) => Ok(Moved(k)),
+        Error(TimedOut) => Ok(Blocked),
+        Error(err) => Error(err),
+    }
+}
+
+/// Receives one host batch from the connected `peer` directly into `b.data` and appends one item
+/// per admitted datagram, stamped with the receive time and `generation`. Datagrams from another
+/// source are counted `stale`, ones over `b.payload` `oversize` and ones the host truncated to
+/// `b.data`'s spare capacity `truncated`; none is delivered in part, and their bytes stay unused
+/// in `b.data`. `pkt_scratch` bounds the batch and may not exceed `b`'s spare item capacity
+/// (`Exhausted`). `Moved(n)` reports admitted datagrams; `Blocked` reports none by `until`.
+pub fn udp_recv_batch(mut sock: UdpSocket, peer: Addr, mut b: netcode.datagram.Batch,
+    generation: u32, mut counters: netcode.datagram.Counters, mut pkt_scratch: List[UdpPacket],
+    clock: Clock, until: Until) -> Result[netcode.datagram.Progress, NetError] waits {
+    list.clear(mut pkt_scratch)
+    if list.capacity(pkt_scratch) > list.capacity(b.items) - list.len(b.items) {
+        return Error(Exhausted)
+    }
+    let got = match host.udp_recv(mut sock, mut b.data, mut pkt_scratch, until) {
+        Ok(k) => k,
+        Error(TimedOut) => return Ok(Blocked),
+        Error(err) => return Error(err),
+    }
+    let now = host.mono_ns(clock)
+    let mut n = 0u64
+    for i in 0u64 .. got {
+        let UdpPacket(peer: from, at, len, truncated, ..) = pkt_scratch[i]
+        if from != peer {
+            counters.stale += 1
+        } else if truncated {
+            counters.truncated += 1
+        } else if len > b.payload {
+            counters.oversize += 1
+        } else {
+            if let Ok(()) = netcode.datagram.adopt(mut b, at, len, now, generation) {
+                n += 1
+            }
+        }
+    }
+    counters.moved += n
+    if n == 0 {
+        Ok(Blocked)
+    } else {
+        Ok(Moved(n))
+    }
+}
