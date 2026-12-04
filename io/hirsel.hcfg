@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/netcode_io",
-    version: "1.0.0",
+    version: "1.0.1",
     min_hirsel: "0.4.4",
     description: Some("Socket and worker-unit glue for hirsel.ai/netcode: one-datagram UDP send with ECN and DSCP and a separate-unit Fog of War worker over Latest snapshots."),
     charge: ChargeV1,

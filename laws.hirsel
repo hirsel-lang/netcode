@@ -1255,15 +1255,23 @@ fn ref_record_mode(r: transport.NetServer, client_id: u16, cand: priority.Ranked
 }
 
 fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
-    own: types.OwnPlayerState, ks: List[priority.EntityKinematics], count: u64) -> Result[
-    RefSnapshot, types.WireError] {
+    own: types.OwnPlayerState, ks: List[priority.EntityKinematics], count: u64,
+    trailer_bytes: u64) -> Result[RefSnapshot, types.WireError] {
     let local: u64 = int.widen(client_id)
     let none = RefSnapshot(seq: 0u32, plain: list.new(), chosen: 0u64, skipped_then_kept: false)
     if !r.peers[local].active {
         return Ok(none)
     }
     let avail = priority.refill_bucket(mut r.scheduler.buckets[local], now_ns)
-    let wire_cap = order.min(avail, r.config.max_datagram_bytes)
+    if trailer_bytes > r.config.max_datagram_bytes {
+        return Error(Oversize)
+    }
+    let full_cap = order.min(avail, r.config.max_datagram_bytes)
+    let wire_cap = if full_cap >= trailer_bytes {
+        full_cap - trailer_bytes
+    } else {
+        0u64
+    }
     if wire_cap < 96u64 {
         return Ok(none)
     }
@@ -1281,6 +1289,9 @@ fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
     ref_write_prefix(mut pw, r, local, seq, ack_hdr, own, avg_q4, starved_bits, duel_len, ch0_count,
         ch1_active, 0u8)?
     let mut used = bitpack.bits_written(pw)
+    if (used + 7u64) / 8u64 + types.OUTER_HEADER_BYTES + types.AEAD_TAG_BYTES > wire_cap {
+        return Error(Oversize)
+    }
     let mut kept: List[priority.RankedEntity] = list.new()
     let mut skipped = false
     let mut skipped_then_kept = false
@@ -1321,8 +1332,7 @@ fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
             base)?
     }
     let plain = bitpack.finish(take w)
-    if types.OUTER_HEADER_BYTES + list.len(plain) + types.AEAD_TAG_BYTES >
-        r.config.max_datagram_bytes {
+    if types.OUTER_HEADER_BYTES + list.len(plain) + types.AEAD_TAG_BYTES > wire_cap {
         return Error(Oversize)
     }
     Ok(RefSnapshot(seq, plain: take plain, chosen, skipped_then_kept))
@@ -1391,9 +1401,19 @@ fn law_single_pass_snapshot_matches_reference_greedy() -> Result[(), ()] {
         let now_ns = t64 * dt_ns + std.rand.below(mut pcg, dt_ns)
         let own = types.empty_own_player_state()
         let mut rsrv: transport.NetServer = clone(srv)
-        let got = transport.server_build_snapshot_plain(mut srv, 0u16, now_ns, own, ks, vis_empty,
-            false, count)
-        let want = reference_snapshot(mut rsrv, 0u16, now_ns, own, ks, count)
+        let trailer: u64 = match tick % 4u32 {
+            0u32 => 0u64,
+            1u32 => 26u64,
+            _ => std.rand.below(mut pcg, 75u64)
+        }
+        let got = if trailer == 0u64 {
+            transport.server_build_snapshot_plain(mut srv, 0u16, now_ns, own, ks, vis_empty, false,
+                count)
+        } else {
+            transport.server_build_snapshot_plain_with_trailer(mut srv, 0u16, now_ns, own, ks,
+                vis_empty, false, count, trailer)
+        }
+        let want = reference_snapshot(mut rsrv, 0u16, now_ns, own, ks, count, trailer)
         match (got, want) {
             (Ok((seq, plain_len, chosen)), Ok(rs)) => {
                 compared += 1u64
@@ -2138,4 +2158,153 @@ fn law_snapshot_rank_tiers_preserve_exact_prefix() -> Result[(), ()] {
         i += 1u64
     }
     holds(i == selected)
+}
+
+/// Snapshot reservations are plaintext bytes authenticated by the normal sealer.
+/// Exercise either limiting budget, their ties, and both sides of the admission
+/// boundary after an actual token refill.
+@test
+fn law_snapshot_trailer_wire_and_token_accounting() -> Result[(), ()] {
+    let own = types.empty_own_player_state()
+    let vis: List[u64] = list.new()
+    for trailer_len in [0u64, 1u64, 7u64, 26u64, 65u64, 127u64] {
+        let mut trailer: Bytes = list.with_capacity(trailer_len + 1u64)
+        for i in 0u64 .. trailer_len {
+            list.push(mut trailer, int.truncate(29u64 * i + 83u64))
+        }
+        for cap in [95u64 + trailer_len, 96u64 + trailer_len, 1174u64, 1199u64, 1200u64] {
+            for mtu_is_limit in [false, true] {
+                let mut cfg = test_config_254()
+                cfg.max_datagram_bytes = if mtu_is_limit {
+                    cap
+                } else {
+                    1200u64
+                }
+                let tokens = if mtu_is_limit {
+                    1200u64
+                } else {
+                    cap
+                }
+                let ks = make_bot_kinematics(cfg.max_entities, cfg.max_entities, 1u32)
+                let mut srv = result.unwrap(transport.new_net_server(cfg,
+                    types.ViewerSlice(start: 0u64, end: 2u64), 1u64, 2u64))
+                let addr = Addr(ip: net.LOCALHOST_V4, port: 52000u16)
+                transport.activate_peer(mut srv, 0u16, 3u16, addr)
+                srv.server_tick = 1u32
+                baseline.begin_world_tick(mut srv.world_ring, 1u32)
+                for e in 0u64 .. cfg.max_entities {
+                    baseline.set_world_entity(mut srv.world_ring, 1u32, int.truncate(e),
+                        entity_state_from_kin(ks[e], 1u32))
+                }
+                srv.scheduler.buckets[0].tokens_bytes = float.from_int(tokens - 1u64)
+                srv.scheduler.buckets[0].rate_bps = 1000.0
+                srv.scheduler.buckets[0].last_refill_ns = 1000000u64
+                srv.scheduler.buckets[0].initialized = true
+                for inactive in [1u16, 2u16] {
+                    let ignored = transport.server_build_snapshot_plain_with_trailer(mut srv,
+                        inactive, 2000000u64, own, ks, vis, false, cfg.max_entities, trailer_len)
+                    assert(ignored == Ok((0u32, 0u64, 0u64)))
+                    assert(!srv.scheduler.buckets[1].initialized)
+                }
+                let impossible = transport.server_build_snapshot_plain_with_trailer(mut srv, 0u16,
+                    2000000u64, own, ks, vis, false, cfg.max_entities, 0xFFFFFFFFFFFFFFFFu64)
+                assert(impossible == Error(Oversize))
+                let (seq, plain_len, chosen) = result.unwrap(
+                    transport.server_build_snapshot_plain_with_trailer(mut srv, 0u16, 2000000u64,
+                    own, ks, vis, false, cfg.max_entities, trailer_len))
+                if cap < 96u64 + trailer_len {
+                    assert(seq == 0u32 && plain_len == 0u64 && chosen == 0u64)
+                    assert(srv.peers[0].next_send_seq == 1u64)
+                    assert(srv.peers[0].bytes_sent_total == 0u64 &&
+                        srv.peers[0].packets_sent_total == 0u64)
+                    assert(float.eq(srv.scheduler.buckets[0].tokens_bytes, float.from_int(tokens)))
+                    continue
+                }
+                let (take cs, take co, take ss, take so) = result.unwrap(
+                    wire.make_token_crypto_pair(b"netcode-trailer-law"))
+                let _ = take cs
+                let _ = take so
+                let mut snapshot_sealer = take ss
+                let mut bad: Bytes = clone(trailer)
+                list.push(mut bad, 0u8)
+                assert(transport.server_seal_snapshot_with_trailer(mut srv, mut snapshot_sealer,
+                    0u16, seq, bad) == Error(InvalidValue))
+                assert(transport.server_seal_snapshot_with_trailer(mut srv, mut snapshot_sealer,
+                    1u16, seq, trailer) == Error(InvalidValue))
+                let size = result.unwrap(transport.server_seal_snapshot_with_trailer(mut srv,
+                    mut snapshot_sealer, 0u16, seq, trailer))
+                assert(size == plain_len + trailer_len + types.OUTER_HEADER_BYTES +
+                    types.AEAD_TAG_BYTES && size <= cap)
+                if cap >= 1174u64 {
+                    assert(chosen >= 20u64 && size > cap - 32u64)
+                }
+                assert(srv.peers[0].bytes_sent_total == size && srv.peers[0].packets_sent_total ==
+                    1u64)
+                assert(float.eq(srv.scheduler.buckets[0].tokens_bytes, float.from_int(tokens -
+                    size)))
+                let mut opened: Bytes = list.with_capacity(1200)
+                let mut replay = wire.new_replay_protector()
+                let (hdr, _) = result.unwrap(
+                    wire.open_packet(co, mut replay, 1200u64, srv.scratch.sealed, b"", mut opened))
+                assert(hdr.pkt_type == types.PKT_SNAPSHOT && hdr.pkt_seq == seq && hdr.conn_id ==
+                    3u16)
+                assert(list.len(opened) == plain_len + trailer_len)
+                for i in 0u64 .. plain_len {
+                    assert(opened[i] == srv.scratch.plain[i])
+                }
+                for i in 0u64 .. trailer_len {
+                    assert(opened[plain_len + i] == trailer[i])
+                }
+                if trailer_len > 0u64 {
+                    let mut tampered: Bytes = clone(srv.scratch.sealed)
+                    let at = types.OUTER_HEADER_BYTES + plain_len
+                    tampered[at] = tampered[at] ^ 1u8
+                    let mut fresh = wire.new_replay_protector()
+                    assert(wire.open_packet(co, mut fresh, 1200u64, tampered, b"", mut opened) ==
+                        Error(AuthFailed))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn law_snapshot_trailer_mandatory_prefix_error_preserves_send_state() -> Result[(), ()] {
+    let cfg = test_config_254()
+    let mut srv = result.unwrap(
+        transport.new_net_server(cfg, types.ViewerSlice(start: 0u64, end: 1u64), 1u64, 2u64))
+    transport.activate_peer(mut srv, 0u16, 3u16, Addr(ip: net.LOCALHOST_V4, port: 52000u16))
+    let mut frag = types.empty_block_fragment()
+    frag.block_id = 1u16
+    frag.frag_count = 1u8
+    frag.payload_len = 240u16
+    let _ = result.unwrap(transport.queue_block_fragment(mut srv, 0u16, frag))
+    let own = types.empty_own_player_state()
+    let ks: List[priority.EntityKinematics] = list.new()
+    let vis: List[u64] = list.new()
+    for cap_is_limit in [true, false] {
+        srv.config.max_datagram_bytes = if cap_is_limit {
+            122u64
+        } else {
+            1200u64
+        }
+        let tokens: f64 = if cap_is_limit {
+            1200.0
+        } else {
+            122.0
+        }
+        srv.scheduler.buckets[0].tokens_bytes = tokens
+        let rejected = transport.server_build_snapshot_plain_with_trailer(mut srv, 0u16, 1000000u64,
+            own, ks, vis, false, 0u64, 26u64)
+        assert(rejected == Error(Oversize))
+        assert(srv.peers[0].next_send_seq == 1u64 && srv.peers[0].bytes_sent_total == 0u64 &&
+            srv.peers[0].packets_sent_total == 0u64 && srv.peers[0].ch1_len == 1u64)
+        assert(float.eq(srv.scheduler.buckets[0].tokens_bytes, tokens))
+    }
+    srv.scheduler.buckets[0].tokens_bytes = 1200.0
+    let (seq, len, _) = result.unwrap(transport.server_build_snapshot_plain_with_trailer(mut srv,
+        0u16, 1000000u64, own, ks, vis, false, 0u64, 26u64))
+    assert(seq == 1u32 && len >= 240u64 && srv.peers[0].ch1_len == 0u64)
+    Ok(())
 }

@@ -47,6 +47,12 @@ pub fn new_packet_scratch(cfg: types.NetConfig) -> PacketScratch {
         sealed: list.with_capacity(cfg.max_datagram_bytes), empty_extra: list.with_capacity(0u64))
 }
 
+pub type SnapshotToSeal: send {
+    viewer: u16,
+    sequence: u32,
+    trailer_bytes: u64,
+}
+
 /// Preallocated replication engine for the viewers in `viewers`, sized from caller `NetConfig`.
 /// Several servers with disjoint slices of `0..cfg.max_entities` share one world ring each and
 /// together produce the same per-viewer snapshots as one server over the full range.
@@ -61,7 +67,8 @@ pub type NetServer: send {
     world_ring: baseline.WorldSnapshotRing,
     baselines: baseline.ServerBaselines,
     scheduler: priority.PriorityScheduler,
-    scratch: PacketScratch
+    scratch: PacketScratch,
+    snapshot_to_seal: Option[SnapshotToSeal]
 }
 
 /// Allocate a server owning the viewers in `viewers` (`0..cfg.max_entities` for every viewer).
@@ -80,7 +87,8 @@ pub fn new_net_server(cfg: types.NetConfig, viewers: types.ViewerSlice, cookie_k
     list.fill(mut ch1_queue, ch1_total, types.empty_block_fragment())
     Ok(NetServer(config: cfg, viewers, server_tick: 0u32, cookie_k0, cookie_k1, peers: take peers,
         ch1_queue: take ch1_queue, world_ring: baseline.new_world_snapshot_ring(cfg.max_entities),
-        baselines: take baselines, scheduler: take scheduler, scratch: new_packet_scratch(cfg)))
+        baselines: take baselines, scheduler: take scheduler, scratch: new_packet_scratch(cfg),
+        snapshot_to_seal: None))
 }
 
 pub fn activate_peer(mut srv: NetServer, client_id: u16, conn_id: u16, peer_addr: Addr) noalloc {
@@ -205,6 +213,9 @@ fn emit_snapshot(mut srv: NetServer, mut w: bitpack.Writer, local: u64, client_i
         let cap = srv.config.ch1_queue_capacity
         wire.write_block_fragment(mut w, srv.ch1_queue[local * cap + srv.peers[local].ch1_head])?
     }
+    if bitpack.bits_written(w) > max_plain_bits {
+        return Error(Oversize)
+    }
     baseline.begin_sent_manifest(mut srv.baselines, client_id, seq, srv.server_tick)
     let min_bits = wire.min_entity_record_bits(srv.config.max_entities)
     let max_per_pkt = srv.baselines.max_per_pkt
@@ -252,6 +263,19 @@ fn emit_snapshot(mut srv: NetServer, mut w: bitpack.Writer, local: u64, client_i
 pub fn server_build_snapshot_plain(mut srv: NetServer, client_id: u16, now_ns: u64,
     own_state: types.OwnPlayerState, kinematics: List[priority.EntityKinematics], vis_matrix: List[
     u64], use_fow: bool, entity_count: u64) -> Result[(u32, u64, u64), types.WireError] {
+    server_build_snapshot_plain_with_trailer(mut srv, client_id, now_ns, own_state, kinematics,
+        vis_matrix, use_fow, entity_count, 0u64)
+}
+
+/// Build a snapshot while reserving exactly `trailer_bytes` of application plaintext.
+/// The returned plaintext length covers only the encoded snapshot. For a built
+/// packet the token debit and sent-byte counter already include the trailer.
+/// Pass the trailer to `server_seal_snapshot_with_trailer` before another build.
+pub fn server_build_snapshot_plain_with_trailer(mut srv: NetServer, client_id: u16, now_ns: u64,
+    own_state: types.OwnPlayerState, kinematics: List[priority.EntityKinematics], vis_matrix: List[
+    u64], use_fow: bool, entity_count: u64, trailer_bytes: u64) -> Result[(u32, u64, u64),
+    types.WireError] {
+    srv.snapshot_to_seal = None
     let local = match types.slice_local(srv.viewers, client_id) {
         Some(l) => l,
         None => return Ok((0u32, 0u64, 0u64))
@@ -259,14 +283,16 @@ pub fn server_build_snapshot_plain(mut srv: NetServer, client_id: u16, now_ns: u
     if !srv.peers[local].active {
         return Ok((0u32, 0u64, 0u64))
     }
+    if trailer_bytes > srv.config.max_datagram_bytes {
+        return Error(Oversize)
+    }
     let avail_wire = priority.refill_bucket(mut srv.scheduler.buckets[local], now_ns)
     let wire_cap = order.min(avail_wire, srv.config.max_datagram_bytes)
-    if wire_cap < 96u64 {
+    if wire_cap < trailer_bytes || wire_cap - trailer_bytes < 96u64 {
         return Ok((0u32, 0u64, 0u64))
     }
-    let max_plain: u64 = wire_cap - types.OUTER_HEADER_BYTES - types.AEAD_TAG_BYTES
+    let max_plain = wire_cap - trailer_bytes - types.OUTER_HEADER_BYTES - types.AEAD_TAG_BYTES
     let seq: u32 = int.truncate(srv.peers[local].next_send_seq)
-    srv.peers[local].next_send_seq += 1u64
     let ack_hdr = wire.build_ack_header(srv.peers[local].ack_tracker, now_ns)
     let (avg_q4, starved_bits, _) = clock.queue_telemetry(srv.peers[local].queue_mon)
     let (sel_len, duel_len) = priority.schedule_viewer_tick(mut srv.scheduler, client_id,
@@ -281,6 +307,7 @@ pub fn server_build_snapshot_plain(mut srv: NetServer, client_id: u16, now_ns: u
         starved_bits, sel_len, duel_len, ch0_count, ch1_active, max_plain * 8u64)
     srv.scratch.plain = bitpack.finish(take w)
     let (chosen_count, header_end_bit) = res?
+    srv.peers[local].next_send_seq += 1u64
     wire.patch_snapshot_entity_count(mut srv.scratch.plain, header_end_bit,
         int.truncate(chosen_count))
     if ch0_count > 0u64 {
@@ -296,18 +323,31 @@ pub fn server_build_snapshot_plain(mut srv: NetServer, client_id: u16, now_ns: u
         srv.peers[local].ch1_len -= 1u64
     }
     let plain_len = list.len(srv.scratch.plain)
-    let wire_len = types.OUTER_HEADER_BYTES + plain_len + types.AEAD_TAG_BYTES
-    if wire_len > srv.config.max_datagram_bytes {
-        return Error(Oversize)
-    }
+    let wire_len = types.OUTER_HEADER_BYTES + plain_len + trailer_bytes + types.AEAD_TAG_BYTES
     priority.spend_bucket(mut srv.scheduler.buckets[local], wire_len)
     srv.peers[local].bytes_sent_total += wire_len
     srv.peers[local].packets_sent_total += 1u64
+    srv.snapshot_to_seal = Some(SnapshotToSeal(viewer: client_id, sequence: seq, trailer_bytes))
     Ok((seq, plain_len, chosen_count))
 }
 
 pub fn server_seal_snapshot(mut srv: NetServer, mut sealer: packet.Sealer, client_id: u16,
     pkt_seq: u32) -> Result[u64, types.WireError] {
+    server_seal_snapshot_with_trailer(mut srv, mut sealer, client_id, pkt_seq, b"")
+}
+
+/// Append the caller's exact reserved trailer to the encoded snapshot and seal
+/// them together. A mismatched viewer, sequence or length refuses before sealing.
+/// This call leaves the plaintext scratch at its original snapshot length.
+pub fn server_seal_snapshot_with_trailer(mut srv: NetServer, mut sealer: packet.Sealer,
+    client_id: u16, pkt_seq: u32, trailer: Bytes) -> Result[u64, types.WireError] {
+    let Some(pending) = srv.snapshot_to_seal else {
+        return Error(InvalidValue)
+    }
+    if pending.viewer != client_id || pending.sequence != pkt_seq || pending.trailer_bytes !=
+        list.len(trailer) {
+        return Error(InvalidValue)
+    }
     let local = match types.slice_local(srv.viewers, client_id) {
         Some(l) => l,
         None => return Error(InvalidValue)
@@ -319,8 +359,17 @@ pub fn server_seal_snapshot(mut srv: NetServer, mut sealer: packet.Sealer, clien
     if counter == 0u64 || wire_seq != pkt_seq {
         return Error(InvalidValue)
     }
-    wire.seal_packet(mut sealer, hdr, counter, srv.config.max_datagram_bytes, srv.scratch.plain,
-        srv.scratch.empty_extra, mut srv.scratch.sealed)
+    let plain_len = list.len(srv.scratch.plain)
+    if pending.trailer_bytes > list.capacity(srv.scratch.plain) - plain_len {
+        return Error(CapacityRefused)
+    }
+    for byte in trailer {
+        assert(list.push_within(mut srv.scratch.plain, byte))
+    }
+    let sealed = wire.seal_packet(mut sealer, hdr, counter, srv.config.max_datagram_bytes,
+        srv.scratch.plain, srv.scratch.empty_extra, mut srv.scratch.sealed)
+    list.truncate(mut srv.scratch.plain, plain_len)
+    sealed
 }
 
 /// Client-side preallocated replication engine sized from caller `NetConfig`.

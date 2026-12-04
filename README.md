@@ -84,11 +84,20 @@ same per-viewer snapshots as one full-range server.
 
 ### Application snapshot trailers
 
-`server_build_snapshot_plain` budgets and charges the encoded snapshot plus the
-outer header and AEAD tag. If your application appends its own authenticated
-plaintext trailer, reserve the trailer length against both the datagram cap
-and the viewer's refilled token bucket before entity selection. Include the
-trailer in the sent-byte count for a built datagram, and return the reserved
-tokens when the builder returns no datagram or an error. Seal the combined
-plaintext against the original datagram cap. The receiver needs the same
-trailer format so it can separate the application data from the snapshot.
+Use `server_build_snapshot_plain_with_trailer` to reserve the application
+trailer before entity selection. The reservation reduces the space available
+under both the datagram cap and the viewer's refilled token bucket. The
+returned plaintext length covers the encoded snapshot. The byte counter and
+token debit for a built datagram include the trailer exactly once.
+
+Supply the application bytes to `server_seal_snapshot_with_trailer` before
+the next build attempt. It checks the reserved length, appends the trailer
+and authenticates it together with the snapshot. The receiver opens the
+datagram, then separates the application bytes using its trailer format.
+The original build and seal entry points use a zero-byte trailer.
+
+Inactive or out-of-slice viewers and budgets below the 96-byte snapshot
+admission floor after reservation return `(0, 0, 0)`. A reservation larger
+than the configured cap or a mandatory payload that exceeds the remaining
+budget returns `Oversize`. Neither outcome spends tokens, increments the
+sent counters, or consumes queued fragments or control events.
