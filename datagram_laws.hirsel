@@ -1,0 +1,262 @@
+// Laws for netcode.datagram, the carrier-independent datagram batch contract and its bounded
+// queue. Each law names the bug it catches and checks against an independent oracle.
+type ModelQueue {
+    cap: u64,
+    payload: u64,
+    max_age: u64,
+    frames: List[Bytes],
+    stamps: List[u64],
+    shut: bool,
+    generation: u32,
+    delivered: u64,
+    expired: u64,
+    oversize: u64,
+    displaced: u64,
+    cancelled: u64,
+    stale: u64
+}
+
+fn model_offer(mut m: ModelQueue, src: Bytes, now: u64) -> bool {
+    if m.shut {
+        return false
+    }
+    if list.len(src) > m.payload {
+        m.oversize += 1
+        return false
+    }
+    if list.len(m.frames) == m.cap {
+        let _ = list.remove(mut m.frames, 0)
+        let _ = list.remove(mut m.stamps, 0)
+        m.displaced += 1
+    }
+    list.push(mut m.frames, clone(src))
+    list.push(mut m.stamps, now)
+    true
+}
+
+fn model_expire(mut m: ModelQueue, now: u64) {
+    while list.len(m.frames) > 0 && now > m.stamps[0] && now - m.stamps[0] > m.max_age {
+        let _ = list.remove(mut m.frames, 0)
+        let _ = list.remove(mut m.stamps, 0)
+        m.expired += 1
+    }
+}
+
+/// The datagrams a batch of `k` items and `room` data bytes takes from the model's front.
+fn model_take(mut m: ModelQueue, k: u64, room: u64, mut got: List[Bytes], mut got_stamps: List[
+    u64]) {
+    let mut used = 0u64
+    while list.len(m.frames) > 0 && list.len(got) < k && used + list.len(m.frames[0]) <= room {
+        used += list.len(m.frames[0])
+        let f = list.remove(mut m.frames, 0)
+        let s = list.remove(mut m.stamps, 0)
+        list.push(mut got, take f)
+        list.push(mut got_stamps, s)
+        m.delivered += 1
+    }
+}
+
+fn frame(seed: u64, len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    for j in 0u64 .. len {
+        list.push(mut out, int.truncate((seed * 131 + j * 7 + (j >> 8)) & 255))
+    }
+    out
+}
+
+/// Queue model law: over 4,000 seeded operations on a 4-slot queue of 1,200-byte payloads
+/// (offers of 0, 1, 1,199, 1,200 and 1,201 bytes, receives into batches of 1 to 6 items with
+/// short byte capacity, time steps across the age limit, close, cancel and renew), every
+/// receive delivers exactly the bytes, enqueue stamps and generation that an unbounded list
+/// with the documented displace-oldest/expire-oldest policy delivers, with the same progress
+/// outcome and counters.
+/// Catches: ring head/count drift across wraparound, one slot's bytes or stamp read for
+/// another, displacement of the newest instead of the oldest, a partially delivered batch
+/// dropping the datagram that did not fit, expiry at the wrong boundary, Closed reported while
+/// datagrams remain, and a renewed generation leaking the previous session's datagrams.
+@test
+fn law_datagram_queue_matches_list_model() -> Result[(), ()] {
+    let payload = 1200u64
+    let max_age = 50u64
+    let mut q = netcode.datagram.new_queue(4, payload, max_age)
+    let mut m = ModelQueue(cap: 4, payload, max_age, frames: list.new(), stamps: list.new(),
+        shut: false, generation: 0, delivered: 0, expired: 0, oversize: 0, displaced: 0,
+        cancelled: 0, stale: 0)
+    let sizes = [0u64, 1u64, 1199u64, 1200u64, 1201u64]
+    let mut pcg = std.rand.new(0x43800001u64, 3u64)
+    let mut now = 1000u64
+    let mut ok = true
+    for step in 0u64 .. 4000u64 {
+        let op = std.rand.below(mut pcg, 100u64)
+        if op < 45 {
+            let len = sizes[std.rand.below(mut pcg, 5u64)]
+            let f = frame(step, len)
+            let accepted = is_ok(netcode.datagram.offer(mut q, f, now))
+            ok = ok && accepted == model_offer(mut m, f, now)
+        } else if op < 80 {
+            let k = 1u64 + std.rand.below(mut pcg, 6u64)
+            let room = (1u64 + std.rand.below(mut pcg, 4u64)) * 1000u64
+            let mut b = netcode.datagram.Batch(payload, data: list.with_capacity(room),
+                items: list.with_capacity(k))
+            let progress = netcode.datagram.recv(mut q, mut b, now)
+            model_expire(mut m, now)
+            let mut got: List[Bytes] = list.new()
+            let mut got_stamps: List[u64] = list.new()
+            model_take(mut m, k, list.capacity(b.data), mut got, mut got_stamps)
+            let n = list.len(got)
+            ok = ok && netcode.datagram.count(b) == n
+            for i in 0u64 .. order.min(n, netcode.datagram.count(b)) {
+                let netcode.datagram.Item(stamp_ns: stamp, generation: g, ..) = b.items[i]
+                ok = ok && netcode.datagram.bytes_of(b, i) == got[i] && stamp == got_stamps[i] &&
+                    g == m.generation
+            }
+            let expected_ok = match progress {
+                Moved(moved) => moved == n && n > 0,
+                Blocked => n == 0 && !m.shut,
+                Closed(Cancelled) => n == 0 && m.shut,
+                Closed(Local) => n == 0 && m.shut,
+                Closed(_) => false,
+            }
+            ok = ok && expected_ok
+        } else if op < 92 {
+            now += std.rand.below(mut pcg, 40u64)
+        } else if op < 95 {
+            netcode.datagram.close(mut q, Local)
+            m.shut = true
+        } else if op < 97 {
+            let n = netcode.datagram.cancel(mut q)
+            ok = ok && n == list.len(m.frames)
+            m.cancelled += list.len(m.frames)
+            list.clear(mut m.frames)
+            list.clear(mut m.stamps)
+            m.shut = true
+        } else {
+            let g = netcode.datagram.renew(mut q)
+            m.stale += list.len(m.frames)
+            list.clear(mut m.frames)
+            list.clear(mut m.stamps)
+            m.shut = false
+            m.generation += 1
+            ok = ok && g == m.generation
+        }
+        ok = ok && netcode.datagram.queued(q) == list.len(m.frames)
+    }
+    let c = netcode.datagram.counters(q)
+    holds(ok && c.moved == m.delivered && c.expired == m.expired && c.oversize == m.oversize &&
+        c.displaced == m.displaced && c.cancelled == m.cancelled && c.stale == m.stale &&
+        m.delivered > 500 && m.expired > 0 && m.displaced > 0 && m.generation > 0)
+}
+
+/// Full-size edge law with hand-derived values: a 1,200-byte datagram crosses a 1,200-byte
+/// queue and batch byte-for-byte; 1,201 bytes is refused as `Oversize(1201, 1200)` by both with
+/// nothing queued or appended; a batch at its item or byte capacity refuses `Full` and is left
+/// unchanged; a datagram exactly `max_age` old is delivered and one a nanosecond older is
+/// expired; a closed queue delivers what it holds before reporting `Closed(Local)`.
+/// Catches: an off-by-one payload bound that truncates or admits a 1,201-byte packet, a
+/// refused push that leaves a partial item, an inclusive age boundary, and close discarding
+/// queued datagrams.
+@test
+fn law_datagram_full_size_edges() -> Result[(), ()] {
+    let full = frame(9, 1200)
+    let over = frame(9, 1201)
+    let mut q = netcode.datagram.new_queue(2, 1200, 100)
+    let Error(Oversize(len: 1201, max: 1200)) = netcode.datagram.offer(mut q, over, 0) else {
+        return Error(())
+    }
+    let Ok(()) = netcode.datagram.offer(mut q, full, 1000) else {
+        return Error(())
+    }
+    let Ok(()) = netcode.datagram.offer(mut q, full, 1001) else {
+        return Error(())
+    }
+    let mut b = netcode.datagram.new_batch(1, 1200)
+    let Error(Oversize(len: 1201, max: 1200)) = netcode.datagram.push(mut b, over, 0, 0) else {
+        return Error(())
+    }
+    if list.len(b.data) != 0 || netcode.datagram.count(b) != 0 {
+        return Error(())
+    }
+    // At t = 1100 the first datagram is exactly 100 old: delivered. The batch holds one.
+    let Moved(1) = netcode.datagram.recv(mut q, mut b, 1100) else {
+        return Error(())
+    }
+    if netcode.datagram.bytes_of(b, 0) != full {
+        return Error(())
+    }
+    let Error(Full) = netcode.datagram.push(mut b, frame(1, 1), 0, 0) else {
+        return Error(())
+    }
+    if netcode.datagram.count(b) != 1 || list.len(b.data) != 1200 {
+        return Error(())
+    }
+    netcode.datagram.clear(mut b)
+    // At t = 1102 the second is 101 old: expired, not delivered.
+    let Blocked = netcode.datagram.recv(mut q, mut b, 1102) else {
+        return Error(())
+    }
+    let Ok(()) = netcode.datagram.offer(mut q, full, 2000) else {
+        return Error(())
+    }
+    netcode.datagram.close(mut q, Local)
+    let Error(Shut(Local)) = netcode.datagram.offer(mut q, full, 2000) else {
+        return Error(())
+    }
+    let Moved(1) = netcode.datagram.recv(mut q, mut b, 2000) else {
+        return Error(())
+    }
+    netcode.datagram.clear(mut b)
+    let Closed(Local) = netcode.datagram.recv(mut q, mut b, 2000) else {
+        return Error(())
+    }
+    let c = netcode.datagram.counters(q)
+    holds(c.expired == 1 && c.oversize == 1 && c.moved == 2 && c.displaced == 0)
+}
+
+fn record(mut out: Bytes, declared: u64, body: Bytes) {
+    list.push(mut out, int.truncate(declared & 255))
+    list.push(mut out, int.truncate((declared >> 8) & 255))
+    list.push(mut out, int.truncate((declared >> 16) & 255))
+    list.push(mut out, int.truncate((declared >> 24) & 255))
+    for b in body {
+        list.push(mut out, b)
+    }
+}
+
+/// Packed boundary law with hand-built bytes: records of 1,200 bytes (length 0xB0 0x04), 0 bytes
+/// and 1,201 bytes (0xB1 0x04) followed by a record declaring 300 bytes with only 2 present queue
+/// exactly the 1,200- and 0-byte datagrams, count one oversize and one truncated, and read nothing
+/// past the end; `pack` of those two writes byte-for-byte the hand-built prefix and refuses an
+/// output one byte short with the output unchanged.
+/// Catches: big-endian or 16-bit length decoding that disagrees with the browser pump, a tail
+/// record read past the buffer or delivered in part, and a pack that writes a partial record.
+@test
+fn law_datagram_packed_records() -> Result[(), ()] {
+    let full = frame(3, 1200)
+    let mut packed: Bytes = list.new()
+    record(mut packed, 1200, full)
+    record(mut packed, 0, list.new())
+    let prefix_len = list.len(packed)
+    record(mut packed, 1201, frame(4, 1201))
+    record(mut packed, 300, frame(5, 2))
+    if packed[0] != 0xB0u8 || packed[1] != 0x04u8 || prefix_len != 1208 {
+        return Error(())
+    }
+    let mut q = netcode.datagram.new_queue(4, 1200, 0)
+    if netcode.datagram.offer_packed(mut q, packed, 7) != 2 {
+        return Error(())
+    }
+    let c = netcode.datagram.counters(q)
+    if c.oversize != 1 || c.truncated != 1 || netcode.datagram.queued(q) != 2 {
+        return Error(())
+    }
+    let mut b = netcode.datagram.new_batch(2, 1200)
+    let Moved(2) = netcode.datagram.recv(mut q, mut b, 7) else {
+        return Error(())
+    }
+    let mut short: Bytes = list.with_capacity(prefix_len - 1)
+    if netcode.datagram.pack(b, mut short) || list.len(short) != 0 {
+        return Error(())
+    }
+    let mut out: Bytes = list.with_capacity(prefix_len)
+    holds(netcode.datagram.pack(b, mut out) && out == list.slice(packed, 0, prefix_len))
+}

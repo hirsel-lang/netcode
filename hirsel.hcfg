@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["io"],
+    members: ["io", "web/fixture"],
     root_package: Some(Package(
         name: "hirsel.ai/netcode",
         version: "1.1.0",
@@ -17,6 +17,7 @@ pkg_v1.Workspace(
             ("lagcomp.hirsel", "lagcomp"),
             ("wire.hirsel", "wire"),
             ("transport.hirsel", "transport"),
+            ("datagram.hirsel", "datagram"),
             ("fow.hirsel", "fow"),
             ("netcode.hirsel", "netcode"),
         ],
@@ -34,7 +35,7 @@ pkg_v1.Workspace(
                 dir: None), authority: [])),
         ],
         tests: Some(Tests(
-            sources: [("laws.hirsel", "laws")],
+            sources: [("laws.hirsel", "laws"), ("datagram_laws.hirsel", "laws")],
             root_limit: Some(536870912),
             grants: [Tasks, Clock],
             runs: [],

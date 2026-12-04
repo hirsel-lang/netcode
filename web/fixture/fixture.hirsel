@@ -1,0 +1,108 @@
+// Browser half of the netcode WebTransport qualification: a compute module holding the Wasm side
+// of the datagram binding. The JS pump (../datagram_pump.mjs) moves WebTransport datagrams into
+// `inbound` and writes what `tick` returns. Datagram layout in both directions: u32 sequence
+// (little endian), one direction byte, then pattern byte j = (sequence * 31 + j * 7) & 255.
+const PAYLOAD: u64 = 1200
+
+const SEEN: u64 = 16384
+
+const TO_BROWSER: u8 = 2
+
+const TO_NATIVE: u8 = 1
+
+pub type Fixture: send {
+    inbox: netcode.datagram.Queue,
+    batch: netcode.datagram.Batch,
+    out: netcode.datagram.Batch,
+    frame: Bytes,
+    seen: List[u32],
+    corrupt: u64,
+    short: u64,
+    next_seq: u32
+}
+
+pub fn init() -> Fixture {
+    let mut frame: Bytes = list.with_capacity(PAYLOAD)
+    list.fill(mut frame, PAYLOAD, 0u8)
+    Fixture(inbox: netcode.datagram.new_queue(64, PAYLOAD, 250000000),
+        batch: netcode.datagram.new_batch(64, PAYLOAD), out: netcode.datagram.new_batch(64,
+        PAYLOAD), frame, seen: list.with_capacity(SEEN), corrupt: 0, short: 0, next_seq: 0)
+}
+
+fn pattern(seq: u32, j: u64) -> u8 {
+    let s: u64 = int.widen(seq)
+    int.truncate((s * 31 + j * 7) & 255)
+}
+
+fn seq_of(d: View[List[u8]]) -> u32 {
+    let b0: u32 = int.widen(d[0])
+    let b1: u32 = int.widen(d[1])
+    let b2: u32 = int.widen(d[2])
+    let b3: u32 = int.widen(d[3])
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Queue the datagrams the pump read since the last call. Returns how many were queued.
+pub fn inbound(mut f: Fixture, now_us: u64, packed: Bytes) -> u64 {
+    netcode.datagram.offer_packed(mut f.inbox, packed, now_us * 1000)
+}
+
+/// Deliver queued datagrams, check each, then return `send` new browser→native datagrams of
+/// exactly 1,200 bytes in the packed boundary encoding.
+pub fn tick(mut f: Fixture, now_us: u64, send: u32) -> Bytes {
+    netcode.datagram.clear(mut f.batch)
+    let _ = netcode.datagram.recv(mut f.inbox, mut f.batch, now_us * 1000)
+    for i in 0u64 .. netcode.datagram.count(f.batch) {
+        let d = netcode.datagram.bytes_of(f.batch, i)
+        if list.len(d) != PAYLOAD {
+            f.short += 1
+        } else {
+            let seq = seq_of(d)
+            let mut intact = d[4] == TO_BROWSER
+            for j in 5u64 .. PAYLOAD {
+                intact = intact && d[j] == pattern(seq, j)
+            }
+            if !intact {
+                f.corrupt += 1
+            } else if list.len(f.seen) < SEEN {
+                list.push(mut f.seen, seq)
+            }
+        }
+    }
+    netcode.datagram.clear(mut f.out)
+    for _ in 0u32 .. send {
+        let seq = f.next_seq
+        f.frame[0] = int.truncate(seq & 255)
+        f.frame[1] = int.truncate((seq >> 8) & 255)
+        f.frame[2] = int.truncate((seq >> 16) & 255)
+        f.frame[3] = int.truncate(seq >> 24)
+        f.frame[4] = TO_NATIVE
+        for j in 5u64 .. PAYLOAD {
+            f.frame[j] = pattern(seq, j)
+        }
+        if let Ok(()) = netcode.datagram.push(mut f.out, f.frame, now_us * 1000, 0) {
+            f.next_seq += 1
+        }
+    }
+    let mut packed: Bytes = list.with_capacity(64 * (PAYLOAD + 4))
+    let _ = netcode.datagram.pack(f.out, mut packed)
+    packed
+}
+
+/// Little-endian u32 words: corrupt, short, expired, displaced, oversize, truncated, sent, then
+/// every intact received sequence number in delivery order.
+pub fn report(f: Fixture) -> List[u32] {
+    let c = netcode.datagram.counters(f.inbox)
+    let mut out: List[u32] = list.with_capacity(7 + list.len(f.seen))
+    list.push(mut out, int.truncate(f.corrupt))
+    list.push(mut out, int.truncate(f.short))
+    list.push(mut out, int.truncate(c.expired))
+    list.push(mut out, int.truncate(c.displaced))
+    list.push(mut out, int.truncate(c.oversize))
+    list.push(mut out, int.truncate(c.truncated))
+    list.push(mut out, f.next_seq)
+    for s in f.seen {
+        list.push(mut out, s)
+    }
+    out
+}
