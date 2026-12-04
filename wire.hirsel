@@ -363,6 +363,10 @@ pub fn open_packet(opener: packet.Opener, mut rp: ReplayProtector, max_datagram_
     }
 }
 
+/// Builds packets using QUIC Initial derivation. Anyone who knows token can
+/// derive both directions' keys and open or forge packets. Keep this helper
+/// for fixtures and public Initial traffic. Use netcode_session after
+/// authenticated key establishment for confidential sessions.
 pub fn make_token_crypto_pair(token: Bytes) -> Result[(packet.Sealer, packet.Opener, packet.Sealer,
     packet.Opener), types.WireError] {
     let mut c_sched = match schedule.quic_initial(Client, token) {

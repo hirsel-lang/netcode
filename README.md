@@ -82,6 +82,28 @@ same per-viewer snapshots as one full-range server.
   scratch held on the engine and allocates nothing per call; the worker unit
   lives in `netcode_io`.
 
+### Packet keys
+
+Use `netcode_session.keys.import_packet_keys` once at each native endpoint
+after authenticated key establishment. It consumes a local send secret and receive secret for
+TLS 1.3 AES-128-GCM/SHA-256. Grant Secret authority to the optional
+`hirsel.ai/netcode_session` package. The issuer provides independent, fresh 32-byte
+traffic secrets for each direction and session. The client send secret
+matches the server receive secret, and the server send secret matches the
+client receive secret. Give each handle its sole `traffic_import(send)` or
+`traffic_import(receive)` use. Bind delivery to the authenticated peers,
+session, direction, protocol version and suite.
+
+Keep the one local sealer, its increasing counter and the receive replay
+window for the life of the session. A retransmitted handshake uses the
+existing session. A reconnect or a counter reset requires fresh keys.
+If import fails, obtain a fresh set of secrets before retrying.
+
+`wire.make_token_crypto_pair` uses public QUIC Initial derivation. Anyone who
+knows the token can derive both traffic keys, decrypt packets and forge them.
+A token calculated from a nonce, a cookie or a ticket sent in cleartext is
+public. The helper is for fixtures or public Initial traffic.
+
 ### Application snapshot trailers
 
 Use `server_build_snapshot_plain_with_trailer` to reserve the application
