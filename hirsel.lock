@@ -85,9 +85,9 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/webtransport@1", LockRow(
             kind: Published(
-                version: "1.0.1",
-                root: "sha256:b499f23bb318da099c5f7329b4e00c6b803659109a2ac430c099f947d7d766ca",
-                source: Git(url: "https://github.com/hirsel-lang/realtime", rev: "eec22abccc780ac2860db55a3329d93e74d99e9c", dir: Some("webtransport")),
+                version: "1.0.2",
+                root: "sha256:447d9666864ed8e4d1ca78c75126df05419e23304967980c902befb856087161",
+                source: Git(url: "https://github.com/hirsel-lang/realtime", rev: "9e1722f359caa93fdef7333ffecb1724e69600c4", dir: Some("webtransport")),
             ),
             edges: ["hirsel.ai/h3@1", "hirsel.ai/quic@1", "std@1"],
         )),
