@@ -30,9 +30,9 @@ pkg_v1.Workspace(
                 rev: "0d14540a5197a5ca7c7786be5d10043b02a8585d", reference: Some("refs/heads/main"),
                 dir: None), authority: [])),
             ("voxel", Published(package: "hirsel.ai/voxel", major: 1,
-                root: "sha256:61273b598d526985a72723fa8fdef33a61edd1fbc7f51344a7537a812dd59115",
+                root: "sha256:830868976d9c6eba4cae3abf71304f299a379a1862cdd6778534a2751c6673d1",
                 locator: Git(url: "https://github.com/hirsel-lang/voxel.git",
-                rev: "8402e946dc05fcdd65d6ce85610d6cd36d117b5f", reference: Some("refs/heads/main"),
+                rev: "df4ed87a02cbe397a5f3dabe0c458064ccf1ba79", reference: Some("refs/heads/main"),
                 dir: None), authority: [])),
         ],
         tests: Some(Tests(
