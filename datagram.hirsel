@@ -1,0 +1,318 @@
+// Datagram batch contract shared by every carrier: native UDP (hirsel.ai/netcode_io), the
+// WebTransport session adapter (hirsel.ai/netcode_wt), the browser pump and the local practice
+// queue. The carrier is chosen statically by the module the caller names; there is no carrier
+// sum type and no callable dispatch. Effect-free and freestanding.
+//
+// One datagram is one complete application packet of at most `payload` bytes. No carrier
+// splits, joins or truncates one: an oversize datagram is refused before it is queued or sent,
+// and a truncated arrival is refused and counted, never delivered in part.
+/// One datagram of a batch: bytes `at..at + len` of the batch's `data`, the time it was
+/// stamped (`stamp_ns`: arrival for received datagrams, enqueue for sent ones) and the
+/// source/session generation it belongs to.
+pub type Item: send + cross = Item(at: u64, len: u64, stamp_ns: u64, generation: u32)
+
+/// Caller-owned batch scratch. Carriers fill or read it within the capacities it was made with
+/// and never grow it. `payload` is the largest application datagram the batch admits.
+pub type Batch: send {
+    payload: u64,
+    data: Bytes,
+    items: List[Item]
+}
+
+/// Why a datagram was not admitted.
+pub type Refusal = Oversize(len: u64, max: u64) | Full | Shut(Close)
+
+/// Why a carrier closed. `Path` means the carrier can no longer carry `need` application bytes
+/// in one datagram (`room` is what it can carry); play must stop with an MTU error.
+pub type Close = Local | Peer(u32) | Path(room: u64, need: u64) | Cancelled | Transport
+
+/// Outcome of one batch operation. `Moved(n)` moved `n` ≥ 1 datagrams. `Blocked` moved none and
+/// the carrier is open: nothing is queued to receive, or the carrier has no credit to send.
+/// `Closed` moved none and reports the terminal reason; every later call returns it again.
+pub type Progress = Moved(u64) | Blocked | Closed(Close)
+
+/// Cumulative counts a carrier keeps. Each datagram a carrier does not deliver is counted once
+/// under exactly one reason.
+pub type Counters: send + cross {
+    /// Datagrams handed on (sent to the carrier, or delivered into a batch).
+    moved: u64,
+    /// Queued datagrams discarded for exceeding the age limit.
+    expired: u64,
+    /// Datagrams refused for exceeding `payload`.
+    oversize: u64,
+    /// Arrivals the network or host truncated; refused, never delivered in part.
+    truncated: u64,
+    /// Datagrams from another source or an earlier generation.
+    stale: u64,
+    /// Queued datagrams displaced by newer ones when the queue was full.
+    displaced: u64,
+    /// Queued datagrams discarded by cancel or close.
+    cancelled: u64
+}
+
+pub fn zero_counters() -> Counters {
+    Counters(moved: 0, expired: 0, oversize: 0, truncated: 0, stale: 0, displaced: 0, cancelled: 0)
+}
+
+/// A batch admitting up to `datagrams` datagrams of up to `payload` bytes each.
+pub fn new_batch(datagrams: u64, payload: u64) -> Batch {
+    Batch(payload, data: list.with_capacity(datagrams * payload),
+        items: list.with_capacity(datagrams))
+}
+
+pub fn clear(mut b: Batch) {
+    list.clear(mut b.data)
+    list.clear(mut b.items)
+}
+
+pub fn count(b: Batch) -> u64 {
+    list.len(b.items)
+}
+
+/// Bytes of datagram `i`.
+pub fn bytes_of(b: Batch, i: u64) -> View[List[u8]] in b {
+    let Item(at, len, ..) = b.items[i]
+    list.slice(b.data, at, at + len)
+}
+
+/// Append a copy of `src` as one datagram. Refuses `Oversize` past `payload` and `Full` past
+/// the batch's capacities, leaving the batch unchanged.
+pub fn push(mut b: Batch, src: Bytes, stamp_ns: u64, gen: u32) -> Result[(), Refusal] {
+    let len = list.len(src)
+    if len > b.payload {
+        return Error(Oversize(len, max: b.payload))
+    }
+    let at = list.len(b.data)
+    if list.len(b.items) == list.capacity(b.items) || at + len > list.capacity(b.data) {
+        return Error(Full)
+    }
+    let _ = list.fill_within(mut b.data, len, 0u8)
+    list.copy_from_slice(mut b.data, at, src)
+    let _ = list.push_within(mut b.items, Item(at, len, stamp_ns, generation: gen))
+    Ok(())
+}
+
+/// Bounded datagram queue with preallocated slots. Used for the local practice pair, for the
+/// browser's Wasm side of the WebTransport pump and for the WebTransport adapter's receive side.
+/// A full queue displaces its oldest datagram: realtime state is superseded by newer packets,
+/// and netcode's sequence, redundancy and reliable channels recover what is lost.
+pub type Queue: send {
+    payload: u64,
+    max_age_ns: u64,
+    slots: u64,
+    data: Bytes,
+    lens: List[u64],
+    stamps: List[u64],
+    head: u64,
+    queued: u64,
+    generation: u32,
+    shut: Option[Close],
+    counters: Counters
+}
+
+/// A queue of `slots` datagrams of up to `payload` bytes. A datagram older than `max_age_ns`
+/// when it would be delivered is discarded and counted as expired; zero disables expiry.
+pub fn new_queue(slots: u64, payload: u64, max_age_ns: u64) -> Queue {
+    let mut data: Bytes = list.with_capacity(slots * payload)
+    list.fill(mut data, slots * payload, 0u8)
+    let mut lens: List[u64] = list.with_capacity(slots)
+    list.fill(mut lens, slots, 0)
+    let mut stamps: List[u64] = list.with_capacity(slots)
+    list.fill(mut stamps, slots, 0)
+    Queue(payload, max_age_ns, slots, data, lens, stamps, head: 0, queued: 0, generation: 0,
+        shut: None, counters: zero_counters())
+}
+
+pub fn queued(q: Queue) -> u64 {
+    q.queued
+}
+
+pub fn queue_generation(q: Queue) -> u32 {
+    q.generation
+}
+
+pub fn counters(q: Queue) -> Counters {
+    q.counters
+}
+
+pub fn closed(q: Queue) -> Option[Close] {
+    q.shut
+}
+
+/// Queue one datagram stamped `now_ns`. Refuses `Oversize` and `Shut`; displaces the oldest
+/// datagram when full.
+pub fn offer(mut q: Queue, src: Bytes, now_ns: u64) -> Result[(), Refusal] {
+    if let Some(why) = q.shut {
+        return Error(Shut(why))
+    }
+    let len = list.len(src)
+    if len > q.payload {
+        q.counters.oversize += 1
+        return Error(Oversize(len, max: q.payload))
+    }
+    if q.slots == 0 {
+        q.counters.displaced += 1
+        return Error(Full)
+    }
+    if q.queued == q.slots {
+        q.head = (q.head + 1) % q.slots
+        q.queued -= 1
+        q.counters.displaced += 1
+    }
+    let slot = (q.head + q.queued) % q.slots
+    list.copy_from_slice(mut q.data, slot * q.payload, src)
+    q.lens[slot] = len
+    q.stamps[slot] = now_ns
+    q.queued += 1
+    Ok(())
+}
+
+/// Discard queued datagrams older than the age limit at `now_ns`; returns how many.
+pub fn expire(mut q: Queue, now_ns: u64) -> u64 {
+    if q.max_age_ns == 0 {
+        return 0
+    }
+    let mut n = 0u64
+    while q.queued > 0 && now_ns > q.stamps[q.head] && now_ns - q.stamps[q.head] > q.max_age_ns {
+        q.head = (q.head + 1) % q.slots
+        q.queued -= 1
+        n += 1
+    }
+    q.counters.expired += n
+    n
+}
+
+/// Queue every datagram of `b`. Oversize datagrams are refused and counted; the rest are
+/// queued in order. `Moved(n)` counts queued datagrams; `Blocked` means none was admissible.
+pub fn send(mut q: Queue, b: Batch, now_ns: u64) -> Progress {
+    if let Some(why) = q.shut {
+        return Closed(why)
+    }
+    let mut n = 0u64
+    for i in 0u64 .. list.len(b.items) {
+        if let Ok(()) = offer(mut q, bytes_of(b, i), now_ns) {
+            n += 1
+        }
+    }
+    if n == 0 {
+        Blocked
+    } else {
+        Moved(n)
+    }
+}
+
+/// Move queued datagrams, oldest first, into `b` until the queue is empty or `b` is full.
+/// Expired datagrams are discarded first. Delivered items carry the queue's generation and the
+/// time each was queued. A closed queue still delivers what it holds, then reports `Closed`.
+pub fn recv(mut q: Queue, mut b: Batch, now_ns: u64) -> Progress {
+    let _ = expire(mut q, now_ns)
+    let mut n = 0u64
+    while q.queued > 0 {
+        let slot = q.head
+        let at = slot * q.payload
+        let pushed = push(mut b, list.slice(q.data, at, at + q.lens[slot]), q.stamps[slot],
+            q.generation)
+        match pushed {
+            Ok(()) => {
+                q.head = (q.head + 1) % q.slots
+                q.queued -= 1
+                n += 1
+            },
+            Error(_) => break,
+        }
+    }
+    q.counters.moved += n
+    if n > 0 {
+        return Moved(n)
+    }
+    match q.shut {
+        Some(why) => Closed(why),
+        None => Blocked,
+    }
+}
+
+/// Close the queue for `why`. Datagrams already queued stay deliverable; new offers are
+/// refused. The first close wins.
+pub fn close(mut q: Queue, why: Close) {
+    if let None = q.shut {
+        q.shut = Some(why)
+    }
+}
+
+/// Discard every queued datagram and close with `Cancelled`; returns how many were discarded.
+pub fn cancel(mut q: Queue) -> u64 {
+    let n = q.queued
+    q.counters.cancelled += n
+    q.queued = 0
+    q.head = 0
+    close(mut q, Cancelled)
+    n
+}
+
+/// Start a new source/session generation: discard what is queued (counted as stale), reopen
+/// and return the new generation. Items delivered afterwards carry it, so a consumer can tell
+/// a reconnected session's datagrams from the previous session's.
+pub fn renew(mut q: Queue) -> u32 {
+    q.counters.stale += q.queued
+    q.queued = 0
+    q.head = 0
+    q.shut = None
+    q.generation += 1
+    q.generation
+}
+
+/// Queue each datagram of `packed`, the browser pump's boundary encoding: a sequence of records,
+/// each a little-endian u32 length followed by that many bytes. Returns how many were queued.
+/// A record whose length runs past the end of `packed` ends the scan and is counted truncated;
+/// oversize records are refused and counted as `offer` refuses them.
+pub fn offer_packed(mut q: Queue, packed: Bytes, now_ns: u64) -> u64 {
+    let total = list.len(packed)
+    let mut at = 0u64
+    let mut n = 0u64
+    while at < total {
+        if total - at < 4 {
+            q.counters.truncated += 1
+            return n
+        }
+        let b0: u64 = int.widen(packed[at])
+        let b1: u64 = int.widen(packed[at + 1])
+        let b2: u64 = int.widen(packed[at + 2])
+        let b3: u64 = int.widen(packed[at + 3])
+        let len = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        at += 4
+        if len > total - at {
+            q.counters.truncated += 1
+            return n
+        }
+        if let Ok(()) = offer(mut q, list.slice(packed, at, at + len), now_ns) {
+            n += 1
+        }
+        at += len
+    }
+    n
+}
+
+/// Append every datagram of `b` to `out` in the packed boundary encoding, within `out`'s spare
+/// capacity. Returns false with `out` unchanged when the records do not fit.
+pub fn pack(b: Batch, mut out: Bytes) -> bool {
+    let mut need = 0u64
+    for i in 0u64 .. list.len(b.items) {
+        let Item(len, ..) = b.items[i]
+        need += 4 + len
+    }
+    let start = list.len(out)
+    if !list.fill_within(mut out, need, 0u8) {
+        return false
+    }
+    let mut at = start
+    for i in 0u64 .. list.len(b.items) {
+        let Item(at: from, len, ..) = b.items[i]
+        out[at] = int.truncate(len & 255)
+        out[at + 1] = int.truncate((len >> 8) & 255)
+        out[at + 2] = int.truncate((len >> 16) & 255)
+        out[at + 3] = int.truncate((len >> 24) & 255)
+        list.copy_from_slice(mut out, at + 4, list.slice(b.data, from, from + len))
+        at += 4 + len
+    }
+    true
+}

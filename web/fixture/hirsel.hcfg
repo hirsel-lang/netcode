@@ -1,0 +1,14 @@
+pkg_v1.Package(
+    name: "hirsel.ai/netcode_web_fixture",
+    version: "0.1.0",
+    min_hirsel: "0.4.4",
+    charge: ChargeV1,
+    sources: [("fixture.hirsel", "fixture")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("netcode", Path(package: "hirsel.ai/netcode", major: 1, path: "../..", authority: [])),
+    ],
+    compute_state: Some("fixture.Fixture"),
+    compute_exports: Some(["fixture.init", "fixture.inbound", "fixture.tick", "fixture.report"]),
+    compute: Some(Compute(memory_pages: 256u32)),
+)
