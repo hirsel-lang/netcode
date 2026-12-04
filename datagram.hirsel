@@ -92,6 +92,20 @@ pub fn push(mut b: Batch, src: Bytes, stamp_ns: u64, gen: u32) -> Result[(), Ref
     Ok(())
 }
 
+/// Record bytes `at..at + len`, which a carrier already placed in `b.data` (a receive that
+/// appends straight into the batch), as one datagram. Refuses `Oversize` past `payload` and
+/// `Full` when the item list is full or the range is not inside `b.data`; nothing changes then.
+pub fn adopt(mut b: Batch, at: u64, len: u64, stamp_ns: u64, gen: u32) -> Result[(), Refusal] {
+    if len > b.payload {
+        return Error(Oversize(len, max: b.payload))
+    }
+    if at + len > list.len(b.data) || !list.push_within(mut b.items,
+        Item(at, len, stamp_ns, generation: gen)) {
+        return Error(Full)
+    }
+    Ok(())
+}
+
 /// Bounded datagram queue with preallocated slots. Used for the local practice pair, for the
 /// browser's Wasm side of the WebTransport pump and for the WebTransport adapter's receive side.
 /// A full queue displaces its oldest datagram: realtime state is superseded by newer packets,
