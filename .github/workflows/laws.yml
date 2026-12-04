@@ -12,6 +12,11 @@ permissions:
 jobs:
   released-toolchain:
     uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+    with:
+      package-paths: |-
+        .
+        io
+      package-allow: '{"io":"Net,Tasks"}'
 
   laws:
     runs-on: ubuntu-24.04
@@ -20,12 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/hirsel
-          key: hirsel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('HIRSEL-PIN') }}
-      - name: Install the pinned Hirsel toolchain
-        run: tools/install-hirsel
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
       - name: Check the format, the package and its authority
         run: |
           hirsel fmt --check .
