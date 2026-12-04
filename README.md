@@ -81,3 +81,14 @@ same per-viewer snapshots as one full-range server.
   producing the `VisMatrix` that gates replication. `step_fow_slice` reuses
   scratch held on the engine and allocates nothing per call; the worker unit
   lives in `netcode_io`.
+
+### Application snapshot trailers
+
+`server_build_snapshot_plain` budgets and charges the encoded snapshot plus the
+outer header and AEAD tag. If your application appends its own authenticated
+plaintext trailer, reserve the trailer length against both the datagram cap
+and the viewer's refilled token bucket before entity selection. Include the
+trailer in the sent-byte count for a built datagram, and return the reserved
+tokens when the builder returns no datagram or an error. Seal the combined
+plaintext against the original datagram cap. The receiver needs the same
+trailer format so it can separate the application data from the snapshot.
