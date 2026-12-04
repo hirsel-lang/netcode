@@ -1,0 +1,298 @@
+// Native half of the netcode WebTransport qualification: a loopback WebTransport server that
+// carries netcode datagram batches through netcode_wt. Arguments: origin, max_mtu, grace_ms,
+// send_expiry_ms, authority_port (the port browsers dial, when a relay sits in front; 0 for the
+// server's own). Datagram layout both ways (as the browser fixture): u32 sequence little
+// endian, a direction byte (1 browser→native, 2 native→browser), then pattern byte
+// j = (sequence * 31 + j * 7) & 255, 1,200 bytes in all. Short control datagrams from the
+// browser: [0xFE, n] sends n datagrams per 5 ms tick (0 stops); [0xFD] closes from the server.
+// Prints `ready <port> <hashes>`, `room <n> at <ms> ms` on every change, `carrier ok room <n>` or
+// `carrier refused ...`, then at the end `seqs <list>` and `report key=value ...`.
+const PAYLOAD: u64 = 1200
+
+const TICK_NS: u64 = 5000000
+
+const LINGER_NS: u64 = 500000000
+
+fn line(out: Stdout, text: String) waits {
+    let mut text_line = string.from(text)
+    string.push(mut text_line, "\n")
+    result.unwrap(stdout.write(out, text_line))
+}
+
+fn endpoint_config(r: Random, max_mtu: u16, expiry_ns: u64) -> quic.EndpointConfig {
+    let mut reset_key: Bytes = list.with_capacity(32)
+    let mut token_key: Bytes = list.with_capacity(32)
+    host.random(r, mut reset_key)
+    host.random(r, mut token_key)
+    let mut path = quic.path_defaults()
+    path.datagram_expiry = DurationNs(expiry_ns)
+    quic.EndpointConfig(member: 0, members: 1, cid: quic.cid_defaults(), max_mtu: max_mtu,
+        retry: quic.retry_defaults(Never), ack: quic.ack_defaults(), path: path,
+        reset_key: result.unwrap(secret.seal(take reset_key, "mac")),
+        token_key: result.unwrap(secret.seal(take token_key, "kdf")),
+        limits: quic.EndpointLimits(connections: 4, unvalidated: 4, datagram_bytes: 65536))
+}
+
+fn admission(port: u16) -> webtransport.Admission {
+    let mut authority = string.from("127.0.0.1:")
+    string.push_u64(mut authority, int.widen(port))
+    let mut authorities: List[String] = list.with_capacity(1)
+    list.push(mut authorities, take authority)
+    webtransport.Admission(authorities: take authorities)
+}
+
+fn limits(take origin: std.http_origin.OriginPolicy) -> webtransport.Limits {
+    webtransport.Limits(origin: take origin, sessions: 4, sessions_per_connection: 2,
+        pending_connects: 4, streams_bidi: 8, streams_uni: 8, data: 262144, buffered: 8,
+        buffered_datagrams: 16, header_bytes: 4096)
+}
+
+fn ready_line(out: Stdout, port: u16, pins: List[quic.handshake.Pin]) waits {
+    let mut msg = string.from("ready ")
+    string.push_u64(mut msg, int.widen(port))
+    for pin in pins {
+        if let Cert(digest) = pin {
+            let mut octets: Bytes = list.with_capacity(32)
+            for index in 0u64 .. 32 {
+                list.push(mut octets, digest[index])
+            }
+            string.push(mut msg, " ")
+            std.hex.encode(mut msg, octets)
+        }
+    }
+    line(out, msg)
+}
+
+fn pattern(seq: u32, j: u64) -> u8 {
+    let s: u64 = int.widen(seq)
+    int.truncate((s * 31 + j * 7) & 255)
+}
+
+fn close_text(why: netcode.datagram.Close) -> String {
+    match why {
+        Local => string.from("local"),
+        Peer(code) => "peer:\(code)",
+        Path(room, need) => "path:\(room):\(need)",
+        Cancelled => string.from("cancelled"),
+        Transport => string.from("transport"),
+    }
+}
+
+type Stats {
+    intact: u64,
+    corrupt: u64,
+    short: u64,
+    controls: u64,
+    next_seq: u32,
+    queued: u64,
+    blocked_ticks: u64,
+    first_blocked_ms: u64,
+    min_room: u64,
+    seqs: List[u32]
+}
+
+fn check_batch(b: netcode.datagram.Batch, mut st: Stats, mut rate: u64, mut stop: bool) {
+    for i in 0u64 .. netcode.datagram.count(b) {
+        let d = netcode.datagram.bytes_of(b, i)
+        let n = list.len(d)
+        if n > 0 && n < 5 {
+            st.controls += 1
+            if d[0] == 0xFE && n >= 2 {
+                rate = int.widen(d[1])
+            } else if d[0] == 0xFD {
+                stop = true
+            }
+        } else if n != PAYLOAD {
+            st.short += 1
+        } else {
+            let b0: u32 = int.widen(d[0])
+            let b1: u32 = int.widen(d[1])
+            let b2: u32 = int.widen(d[2])
+            let b3: u32 = int.widen(d[3])
+            let seq = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            let mut ok = d[4] == 1
+            for j in 5u64 .. PAYLOAD {
+                ok = ok && d[j] == pattern(seq, j)
+            }
+            if ok {
+                st.intact += 1
+                if list.len(st.seqs) < list.capacity(st.seqs) {
+                    let _ = list.push_within(mut st.seqs, seq)
+                }
+            } else {
+                st.corrupt += 1
+            }
+        }
+    }
+}
+
+fn fill(mut out: netcode.datagram.Batch, mut frame: Bytes, mut st: Stats, rate: u64, now: u64) {
+    netcode.datagram.clear(mut out)
+    for k in 0u64 .. rate {
+        let seq = st.next_seq + int.truncate(k)
+        frame[0] = int.truncate(seq & 255)
+        frame[1] = int.truncate((seq >> 8) & 255)
+        frame[2] = int.truncate((seq >> 16) & 255)
+        frame[3] = int.truncate(seq >> 24)
+        frame[4] = 2
+        for j in 5u64 .. PAYLOAD {
+            frame[j] = pattern(seq, j)
+        }
+        let _ = netcode.datagram.push(mut out, frame, now, 0)
+    }
+}
+
+fn report(out: Stdout, st: Stats, c: netcode_wt.session.Carrier, q: quic.Endpoint,
+    why: String) waits {
+    let mut seqs = string.from("seqs ")
+    for i in 0u64 .. list.len(st.seqs) {
+        if i > 0 {
+            string.push(mut seqs, ",")
+        }
+        string.push_u64(mut seqs, int.widen(st.seqs[i]))
+    }
+    line(out, seqs)
+    let r = netcode_wt.session.received(c)
+    let s = netcode_wt.session.sent(c)
+    let late = netcode_wt.session.late(q, c)
+    line(out,
+        "report end=\(why) intact=\(st.intact) corrupt=\(st.corrupt) short=\(st.short) controls=\(st.controls) sent=\(st.next_seq) queued=\(st.queued) moved=\(s.moved) oversize=\(s.oversize) cancelled=\(s.cancelled) blocked_ticks=\(st.blocked_ticks) first_blocked_ms=\(st.first_blocked_ms) min_room=\(st.min_room) late=\(late) rx_moved=\(r.moved) rx_expired=\(r.expired) rx_displaced=\(r.displaced) rx_oversize=\(r.oversize)")
+}
+
+pub fn main(a: Args, net: Net, clock: Clock, random: Random, out: Stdout) -> Result[(),
+    Exit] waits {
+    let origin = option.unwrap(args.get(a, 0))
+    let mtu_text = option.unwrap(args.get(a, 1))
+    let grace_text = option.unwrap(args.get(a, 2))
+    let expiry_text = option.unwrap(args.get(a, 3))
+    let authority_text = option.unwrap(args.get(a, 4))
+    let max_mtu: u16 = result.unwrap(int.parse(mtu_text))
+    let grace_ms: u64 = result.unwrap(int.parse(grace_text))
+    let expiry_ms: u64 = result.unwrap(int.parse(expiry_text))
+    let authority_port: u16 = result.unwrap(int.parse(authority_text))
+    let (sock, addr) = result.unwrap(host.udp_bind(net, std.net.localhost(0),
+        UdpOptions(slots: 256, slot_bytes: 2048, recv_bytes: 0, send_bytes: 0)))
+    let mut socket = take sock
+    let second: i64 = int.narrow(host.wall_ms(clock) / 1000)
+    let not_before = option.unwrap(std.time.from_unix(second - 60, 0))
+    let not_after = option.unwrap(std.time.from_unix(second + 86400, 0))
+    let config = endpoint_config(random, max_mtu, expiry_ms * 1000000)
+    let transport = webtransport.TransportGrant(connections: config.limits.connections,
+        memory_bytes: 16777216)
+    let mut origins: List[String] = list.with_capacity(1)
+    list.push(mut origins, string.from(origin))
+    let policy = result.unwrap(std.http_origin.origin_policy(take origins, true))
+    let mut wt = result.unwrap(webtransport.endpoint(admission(if authority_port == 0 {
+        addr.port
+    } else {
+        authority_port
+    }), limits(take policy), webtransport.default_settings(), transport))
+    let current = result.unwrap(
+        webtransport.browser_identity(wt, random, 1, "127.0.0.1", not_before, not_after))
+    let next = result.unwrap(
+        webtransport.browser_identity(wt, random, 2, "127.0.0.1", not_before, not_after))
+    let started = option.unwrap(std.time.from_unix(second, 0))
+    let mut q = result.unwrap(
+        webtransport.browser_server(mut wt, random, started, take config, take current, take next))
+    ready_line(out, addr.port, webtransport.certificate_hashes(wt))
+    let mut raw: List[quic.Event] = list.new()
+    let mut events: List[webtransport.Event] = list.new()
+    let mut carrier: Option[netcode_wt.session.Carrier] = None
+    let mut inb = netcode.datagram.new_batch(64, PAYLOAD)
+    let mut outb = netcode.datagram.new_batch(64, PAYLOAD)
+    let mut frame: Bytes = list.with_capacity(PAYLOAD)
+    list.fill(mut frame, PAYLOAD, 0u8)
+    let mut st = Stats(intact: 0, corrupt: 0, short: 0, controls: 0, next_seq: 0, queued: 0,
+        blocked_ticks: 0, first_blocked_ms: 0, min_room: 0xffffffff,
+        seqs: list.with_capacity(65536))
+    let mut rate = 0u64
+    let mut last_room = 0u64
+    let mut next_tick = 0u64
+    let mut linger: Option[u64] = None
+    let t0 = host.mono_ns(clock)
+    loop {
+        let now = host.mono_ns(clock)
+        result.unwrap(quic.drive(mut q, clock, mut socket, mut raw, now + 1000000))
+        webtransport.receive(mut wt, mut q, host.mono_ns(clock), raw, mut events)
+        let _ = webtransport.poll(mut wt, mut q, host.mono_ns(clock), mut events)
+        list.clear(mut raw)
+        let t = host.mono_ns(clock)
+        for event in events {
+            if let Some(mut c) = carrier {
+                if netcode_wt.session.take_event(mut c, event, t) {
+                    continue
+                }
+            }
+            match event {
+                Requested(s, _) => {
+                    result.unwrap(webtransport.answer(mut wt, mut q, s,
+                        Accept(protocol: None, headers: list.new())))
+                },
+                Ready(s: s, ..) => {
+                    let mut c = netcode_wt.session.carrier(s, PAYLOAD, 64, 250000000, grace_ms *
+                        1000000, 1, quic.Priority(urgency: 3, then_high: 0, order: 0, then: 0))
+                    match netcode_wt.session.ready(mut wt, mut q, mut c) {
+                        Ok(()) => line(out, "carrier ok room \(netcode_wt.session.room(q, c))"),
+                        Error(why) => line(out, "carrier refused \(close_text(why))"),
+                    }
+                    carrier = Some(c)
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+        if let Some(mut c) = carrier {
+            let room = netcode_wt.session.room(q, c)
+            if room != last_room {
+                last_room = room
+                line(out, "room \(room) at \((t - t0) / 1000000) ms")
+            }
+            if room < st.min_room {
+                st.min_room = room
+            }
+            if t >= next_tick {
+                next_tick = t + TICK_NS
+                let mut stop = false
+                loop {
+                    netcode.datagram.clear(mut inb)
+                    let Moved(_) = netcode_wt.session.recv(mut c, mut inb, t) else {
+                        break
+                    }
+                    check_batch(inb, mut st, mut rate, mut stop)
+                }
+                if stop {
+                    netcode_wt.session.close(mut wt, mut q, mut c, 8, string.as_bytes("server bye"))
+                }
+                if let Some(why) = netcode_wt.session.closed(c) {
+                    // Keep driving quic for LINGER_NS so the close reaches the peer, then report.
+                    match linger {
+                        None => {
+                            linger = Some(t + LINGER_NS)
+                        },
+                        Some(end) => {
+                            if t >= end {
+                                report(out, st, c, q, close_text(why))
+                                return Ok(())
+                            }
+                        },
+                    }
+                } else if rate > 0 {
+                    fill(mut outb, mut frame, mut st, rate, t)
+                    match netcode_wt.session.send(mut wt, mut q, mut c, outb, t) {
+                        Moved(k) => {
+                            st.queued += k
+                            st.next_seq += int.truncate(k)
+                        },
+                        Blocked => {
+                            if st.blocked_ticks == 0 {
+                                st.first_blocked_ms = (t - t0) / 1000000
+                            }
+                            st.blocked_ticks += 1
+                        },
+                        Closed(why) => line(out, "carrier closed \(close_text(why))"),
+                    }
+                }
+            }
+        }
+    }
+}

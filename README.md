@@ -29,6 +29,11 @@ The workspace contains:
   backpressure from `desiredSize`, and rejects `closed` with an `MtuError` on a short path.
   A resolved datagram write only means the browser accepted it.
 - `web/fixture/` exercises the datagram contract in a freestanding Wasm module.
+- `web/server/` and `web/qualify.mjs` qualify both halves against a local Chrome for Testing:
+  the fixture's 1,200-byte frames travel both ways through a seeded userspace UDP relay that
+  drops, reorders, rebinds or caps packets. Each run is checked against the relay's counts.
+  Run `node web/qualify.mjs SERVER_BIN FIXTURE_WASM CHROME [scenario...]` with
+  `PLAYWRIGHT_CORE` pointing at a playwright-core module.
 
 ## Architecture
 

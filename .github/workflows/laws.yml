@@ -36,6 +36,7 @@ jobs:
           hirsel check io --frozen
           hirsel check session --frozen
           hirsel check wt --frozen
+          hirsel check web/server --frozen
           hirsel audit . --frozen
           hirsel audit io --frozen
           hirsel audit session --frozen

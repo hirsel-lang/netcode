@@ -1,0 +1,23 @@
+pkg_v1.Package(
+    name: "hirsel.ai/netcode_wt_qualify",
+    version: "0.1.0",
+    min_hirsel: "0.4.4",
+    charge: ChargeV1,
+    sources: [("server.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("netcode", Path(package: "hirsel.ai/netcode", major: 1, path: "../..", authority: [])),
+        ("netcode_wt", Path(package: "hirsel.ai/netcode_wt", major: 1, path: "../../wt",
+            authority: [])),
+        ("webtransport", Published(package: "hirsel.ai/webtransport", major: 1,
+            root: "sha256:b499f23bb318da099c5f7329b4e00c6b803659109a2ac430c099f947d7d766ca",
+            locator: Git(url: "https://github.com/hirsel-lang/realtime",
+            rev: "eec22abccc780ac2860db55a3329d93e74d99e9c", reference: None,
+            dir: Some("webtransport")), authority: [Net, Clock, Random, Secret])),
+        ("quic", Published(package: "hirsel.ai/quic", major: 1,
+            root: "sha256:867cecb88a269fa23518eccd210e664dd8b4a27ac8ec6731a55644300b85d0b4",
+            locator: Git(url: "https://github.com/hirsel-lang/quic",
+            rev: "aa80186af7819452587de4dad439f247be3e1602", reference: None, dir: None),
+            authority: [Net, Clock, Random, Secret])),
+    ],
+)

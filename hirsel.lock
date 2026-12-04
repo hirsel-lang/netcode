@@ -60,6 +60,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/netcode@1", "hirsel.ai/quic@1", "hirsel.ai/webtransport@1", "std@1"],
         )),
+        ("hirsel.ai/netcode_wt_qualify@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "web/server",
+            ),
+            edges: ["hirsel.ai/netcode@1", "hirsel.ai/netcode_wt@1", "hirsel.ai/quic@1", "hirsel.ai/webtransport@1", "std@1"],
+        )),
         ("hirsel.ai/quic@1", LockRow(
             kind: Published(
                 version: "1.0.0",
