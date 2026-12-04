@@ -484,51 +484,129 @@ pub fn reconcile_authoritative(mut p: ClientPredictor, own: types.OwnPlayerState
 
 /// P3 per-entity remote interpolation buffer with schedule-derived delay and smooth class slewing.
 pub type RemoteInterpBuffer: send + cross {
-    ticks: Inline[u32, 8],
+    // Distinct expanded ticks, newest first. Only the first count slots contain samples.
+    ticks: Inline[i64, 8],
     states: Inline[types.NetEntityState, 8],
-    valid: Inline[bool, 8],
-    cursor: u8,
     count: u8,
     in_duel_set: bool,
     interp_delay_q8: u16,
     target_delay_q8: u16,
     cadence_q8: u16,
-    last_server_tick: u32
+    last_server_tick: u32,
+    retired_through: Option[i64]
 }
 
 pub fn empty_remote_interp_buffer() -> RemoteInterpBuffer noalloc {
-    RemoteInterpBuffer(ticks: [0u32; 8], states: [types.empty_entity_state(); 8], valid: [false; 8],
-        cursor: 0, count: 0, in_duel_set: false, interp_delay_q8: priority.DELAY_Q8_DUEL,
-        target_delay_q8: priority.DELAY_Q8_DUEL, cadence_q8: 256u16, last_server_tick: 0)
+    RemoteInterpBuffer(ticks: [0i64; 8], states: [types.empty_entity_state(); 8], count: 0,
+        in_duel_set: false, interp_delay_q8: priority.DELAY_Q8_DUEL,
+        target_delay_q8: priority.DELAY_Q8_DUEL, cadence_q8: 256u16, last_server_tick: 0,
+        retired_through: None)
 }
 
-pub fn push_remote_sample(mut buf: RemoteInterpBuffer, server_tick: u32,
-    state: types.NetEntityState, is_duel: bool) {
-    if buf.count > 0u8 && server_tick > buf.last_server_tick {
-        let diff64: u64 = int.widen(server_tick - buf.last_server_tick)
-        let gap: u64 = order.min(diff64, 24u64)
-        let gap_q8: u64 = gap * 256u64
-        let old_q8: u64 = int.widen(buf.cadence_q8)
-        buf.cadence_q8 = int.truncate((old_q8 * 3u64 + gap_q8) >> 2u64)
-    }
-    buf.in_duel_set = is_duel
-    buf.last_server_tick = server_tick
-    if is_duel {
-        buf.target_delay_q8 = priority.DELAY_Q8_DUEL
+const TICK_PERIOD: i64 = 4294967296i64
+
+const TICK_HALF_PERIOD: i64 = 2147483648i64
+
+fn expand_remote_tick(buf: RemoteInterpBuffer, tick: u32) -> Option[i64] noalloc {
+    let t: u64 = int.widen(tick)
+    let anchor = if buf.count > 0u8 {
+        buf.ticks[0u64]
     } else {
-        let cad64: u64 = int.widen(buf.cadence_q8)
-        let dmin64: u64 = int.widen(priority.DELAY_Q8_MIN)
-        let dmax64: u64 = int.widen(priority.DELAY_Q8_MAX)
-        buf.target_delay_q8 = int.truncate(order.clamp(cad64 * 2u64, dmin64, dmax64))
+        match buf.retired_through {
+            Some(retired) => retired,
+            None => return Some(int.truncate(t))
+        }
     }
-    let cur64: u64 = int.widen(buf.cursor)
-    let idx: u64 = cur64 & 7u64
-    buf.ticks[idx] = server_tick
-    buf.states[idx] = state
-    buf.valid[idx] = true
-    buf.cursor = int.truncate((idx + 1u64) & 7u64)
-    if buf.count < 8u8 {
+    let raw: u32 = int.truncate(anchor)
+    let forward: u64 = int.widen(int.wrapping_sub(tick, raw))
+    let diff: i64 = int.truncate(forward)
+    if diff == TICK_HALF_PERIOD {
+        None
+    } else if diff < TICK_HALF_PERIOD {
+        Some(anchor + diff)
+    } else {
+        Some(anchor + diff - TICK_PERIOD)
+    }
+}
+
+/// Keep the eight newest distinct server ticks. The first accepted sample at a tick owns that
+/// tick. Only a new head advances the cadence and priority class. Tick distances must be less
+/// than half the u32 range so each incoming tick has an unambiguous order relative to the head.
+pub fn push_remote_sample(mut buf: RemoteInterpBuffer, server_tick: u32,
+    state: types.NetEntityState, is_duel: bool) noalloc {
+    let tick = match expand_remote_tick(buf, server_tick) {
+        Some(t) => t,
+        None => return
+    }
+    if let Some(retired) = buf.retired_through {
+        if tick <= retired {
+            return
+        }
+    }
+    let count: u64 = int.widen(buf.count)
+    let mut slot = 0u64
+    while slot < count && buf.ticks[slot] > tick {
+        slot += 1u64
+    }
+    if slot == 8u64 || (slot < count && buf.ticks[slot] == tick) {
+        return
+    }
+    if slot == 0u64 {
+        if count > 0u64 {
+            let gap = order.min(tick - buf.ticks[0u64], 24i64)
+            let gap_q8: u64 = int.truncate(gap * 256i64)
+            let old_q8: u64 = int.widen(buf.cadence_q8)
+            buf.cadence_q8 = int.truncate((old_q8 * 3u64 + gap_q8) >> 2u64)
+        }
+        buf.last_server_tick = server_tick
+        buf.in_duel_set = is_duel
+        buf.target_delay_q8 = if is_duel {
+            priority.DELAY_Q8_DUEL
+        } else {
+            let cad64: u64 = int.widen(buf.cadence_q8)
+            let dmin64: u64 = int.widen(priority.DELAY_Q8_MIN)
+            let dmax64: u64 = int.widen(priority.DELAY_Q8_MAX)
+            int.truncate(order.clamp(cad64 * 2u64, dmin64, dmax64))
+        }
+    }
+    let mut dst = order.min(count, 7u64)
+    while dst > slot {
+        buf.ticks[dst] = buf.ticks[dst - 1u64]
+        buf.states[dst] = buf.states[dst - 1u64]
+        dst -= 1u64
+    }
+    buf.ticks[slot] = tick
+    buf.states[slot] = state
+    if count < 8u64 {
         buf.count += 1u8
+    }
+}
+
+/// Drop samples at or before an authoritative removal tick. Keep newer samples if the removal
+/// arrives late, and exclude older samples even if they arrive after the removal.
+pub fn retire_remote_samples(mut buf: RemoteInterpBuffer, server_tick: u32) noalloc {
+    let tick = match expand_remote_tick(buf, server_tick) {
+        Some(t) => t,
+        None => return
+    }
+    if let Some(retired) = buf.retired_through {
+        if tick <= retired {
+            return
+        }
+    }
+    buf.retired_through = Some(tick)
+    let mut count: u64 = int.widen(buf.count)
+    while count > 0u64 && buf.ticks[count - 1u64] <= tick {
+        count -= 1u64
+    }
+    buf.count = int.truncate(count)
+    if count == 0u64 {
+        let empty = empty_remote_interp_buffer()
+        buf.last_server_tick = empty.last_server_tick
+        buf.in_duel_set = empty.in_duel_set
+        buf.cadence_q8 = empty.cadence_q8
+        buf.interp_delay_q8 = empty.interp_delay_q8
+        buf.target_delay_q8 = empty.target_delay_q8
     }
 }
 
@@ -536,79 +614,122 @@ pub fn step_remote_delay_slew(mut buf: RemoteInterpBuffer) noalloc {
     buf.interp_delay_q8 = priority.slew_delay_q8(buf.interp_delay_q8, buf.target_delay_q8)
 }
 
-pub fn sample_remote_entity(buf: RemoteInterpBuffer, server_est_tick: f64) -> Option[(f32, f32, f32,
-    u32, u8)] {
+/// A remote pose at the delayed render time. Position is in metres, velocity in metres per
+/// second, and orientation in radians. The packed extras are held from the lower endpoint
+/// until the upper tick is reached. The bracket ticks are wire u32 ticks. When holding an
+/// endpoint, both bracket ticks name that endpoint and alpha is zero. The separate render
+/// timestamp is in u32 ticks and 1/255 subticks.
+pub type RemotePoseSample: send + cross {
+    pos_x: f32,
+    pos_y: f32,
+    pos_z: f32,
+    vel_x: f32,
+    vel_y: f32,
+    vel_z: f32,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    anim_stance_health: u16,
+    vehicle_seat: u16,
+    event_seq_type: u16,
+    lower_tick: u32,
+    upper_tick: u32,
+    alpha: f32,
+    base_tick: u32,
+    interp_frac: u8
+}
+
+fn lerp_remote(a: f32, b: f32, alpha: f32) -> f32 noalloc {
+    a + (b - a) * alpha
+}
+
+fn lerp_remote_yaw(lo: u16, hi: u16, alpha: f64) -> f32 noalloc {
+    // q16 yaw is a circular turn. Use a signed modular delta so half-turn ties are exact.
+    let delta: i16 = int.truncate(int.wrapping_sub(hi, lo))
+    let lo_f: f64 = float.from_int(lo)
+    let delta_f: f64 = float.from_int(delta)
+    let q16 = lo_f + delta_f * alpha
+    let yaw = q16 - float.floor(q16 / 65536.0) * 65536.0
+    float.narrow(yaw / 65536.0 * TWO_PI_F64)
+}
+
+/// Sample all fields from one server-tick bracket. A finite server time can use wrapped u32
+/// ticks or a continuous estimate near the latest sample. Before or after the retained range
+/// the pose holds the nearest endpoint while the reported time still follows the render clock.
+pub fn sample_remote_pose(buf: RemoteInterpBuffer, server_est_tick: f64) -> Option[
+    RemotePoseSample] noalloc {
     if buf.count == 0u8 {
         return None
     }
-    let d_q8: f64 = float.from_int(buf.interp_delay_q8)
-    let delay_ticks = d_q8 / 256.0
-    let render_t = float.max(0.0, server_est_tick - delay_ticks)
-    let n: u64 = int.widen(buf.count)
-    let mut has_lo = false
-    let mut lo_i: u64 = 0
-    let mut lo_t: u32 = 0
-    let mut has_hi = false
-    let mut hi_i: u64 = 0
-    let mut hi_t: u32 = 4294967295u32
-    for i in 0u64 .. n {
-        if !buf.valid[i] {
-            continue
+    let count: u64 = int.widen(buf.count)
+    let head: f64 = float.from_int(buf.ticks[0u64])
+    let period: f64 = float.from_int(TICK_PERIOD)
+    let epochs = float.floor((head - server_est_tick) / period + 0.5)
+    let delay_q8: f64 = float.from_int(buf.interp_delay_q8)
+    let mut render_t = server_est_tick + epochs * period - delay_q8 / 256.0
+    if buf.ticks[count - 1u64] >= 0i64 {
+        render_t = float.max(0.0, render_t)
+    }
+    let mut lo = 0u64
+    let mut hi = 0u64
+    if float.lt(render_t, head) {
+        while lo + 1u64 < count && float.gt(float.from_int(buf.ticks[lo]), render_t) {
+            lo += 1u64
         }
-        let t = buf.ticks[i]
-        let tf: f64 = float.from_int(t)
-        if float.le(tf, render_t) {
-            if !has_lo || t >= lo_t {
-                has_lo = true
-                lo_t = t
-                lo_i = i
-            }
-        }
-        if float.ge(tf, render_t) {
-            if !has_hi || t <= hi_t {
-                has_hi = true
-                hi_t = t
-                hi_i = i
-            }
+        let lo_tick: f64 = float.from_int(buf.ticks[lo])
+        hi = if lo > 0u64 && float.lt(lo_tick, render_t) {
+            lo - 1u64
+        } else {
+            lo
         }
     }
-    let r_base: Result[u32, FloatError] = float.to_int(float.floor(render_t))
-    let base_tick: u32 = match r_base {
+    let alpha: f64 = if lo == hi {
+        0.0
+    } else {
+        let lo_t: f64 = float.from_int(buf.ticks[lo])
+        let hi_t: f64 = float.from_int(buf.ticks[hi])
+        (render_t - lo_t) / (hi_t - lo_t)
+    }
+    let whole = float.floor(render_t)
+    let wrapped = whole - float.floor(whole / period) * period
+    let tick_result: Result[u32, FloatError] = float.to_int(wrapped)
+    let base_tick = match tick_result {
         Ok(v) => v,
         Error(_) => 0u32
     }
-    let frac_f = render_t - float.floor(render_t)
-    let r_frac: Result[u8, FloatError] = float.to_int(
-        float.clamp(float.round(frac_f * 255.0), 0.0, 255.0))
-    let frac_u8: u8 = match r_frac {
+    let frac_result: Result[u8, FloatError] = float.to_int(float.round((render_t - whole) * 255.0))
+    let interp_frac = match frac_result {
         Ok(v) => v,
         Error(_) => 0u8
     }
-    if has_lo && has_hi {
-        let s0 = buf.states[lo_i]
-        let s1 = buf.states[hi_i]
-        let alpha = if hi_t > lo_t {
-            let lo_f: f64 = float.from_int(lo_t)
-            let span_f: f64 = float.from_int(hi_t - lo_t)
-            float.narrow(float.clamp((render_t - lo_f) / span_f, 0.0, 1.0))
-        } else {
-            0.0f32
-        }
-        let x0 = f32_from_i32_mm(s0.pos_x_mm)
-        let y0 = f32_from_i32_mm(s0.pos_y_mm)
-        let z0 = f32_from_i32_mm(s0.pos_z_mm)
-        let x1 = f32_from_i32_mm(s1.pos_x_mm)
-        let y1 = f32_from_i32_mm(s1.pos_y_mm)
-        let z1 = f32_from_i32_mm(s1.pos_z_mm)
-        return Some((x0 + (x1 - x0) * alpha, y0 + (y1 - y0) * alpha, z0 + (z1 - z0) * alpha,
-            base_tick, frac_u8))
+    let s0 = buf.states[lo]
+    let s1 = buf.states[hi]
+    let a = float.narrow(alpha)
+    let (yaw0, pitch0) = types.unpack_yaw_pitch(s0.yaw_pitch)
+    let (yaw1, pitch1) = types.unpack_yaw_pitch(s1.yaw_pitch)
+    Some(RemotePoseSample(
+        pos_x: lerp_remote(f32_from_i32_mm(s0.pos_x_mm), f32_from_i32_mm(s1.pos_x_mm), a),
+        pos_y: lerp_remote(f32_from_i32_mm(s0.pos_y_mm), f32_from_i32_mm(s1.pos_y_mm), a),
+        pos_z: lerp_remote(f32_from_i32_mm(s0.pos_z_mm), f32_from_i32_mm(s1.pos_z_mm), a),
+        vel_x: lerp_remote(f32_from_i16_cms(s0.vel_x_cms), f32_from_i16_cms(s1.vel_x_cms), a),
+        vel_y: lerp_remote(f32_from_i16_cms(s0.vel_y_cms), f32_from_i16_cms(s1.vel_y_cms), a),
+        vel_z: lerp_remote(f32_from_i16_cms(s0.vel_z_cms), f32_from_i16_cms(s1.vel_z_cms), a),
+        yaw_rad: lerp_remote_yaw(yaw0, yaw1, alpha),
+        pitch_rad: lerp_remote(pitch_q16_to_rad(pitch0), pitch_q16_to_rad(pitch1), a),
+        anim_stance_health: s0.anim_stance_health,
+        vehicle_seat: s0.vehicle_seat,
+        event_seq_type: s0.event_seq_type,
+        lower_tick: int.truncate(buf.ticks[lo]),
+        upper_tick: int.truncate(buf.ticks[hi]),
+        alpha: a,
+        base_tick,
+        interp_frac,
+    ))
+}
+
+pub fn sample_remote_entity(buf: RemoteInterpBuffer, server_est_tick: f64) -> Option[(f32, f32, f32,
+    u32, u8)] noalloc {
+    match sample_remote_pose(buf, server_est_tick) {
+        Some(pose) => Some((pose.pos_x, pose.pos_y, pose.pos_z, pose.base_tick, pose.interp_frac)),
+        None => None
     }
-    let chosen = if has_lo {
-        lo_i
-    } else {
-        hi_i
-    }
-    let st = buf.states[chosen]
-    Some((f32_from_i32_mm(st.pos_x_mm), f32_from_i32_mm(st.pos_y_mm), f32_from_i32_mm(st.pos_z_mm),
-        base_tick, frac_u8))
 }

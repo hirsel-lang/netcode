@@ -609,6 +609,10 @@ pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: 
         let (rec, base_ok) = wire.read_entity_record(mut r, cli.baselines)?
         if rec.delta_mode == types.DELTA_REMOVE {
             baseline.remove_client_entity(mut cli.baselines, rec.entity_id)
+            let ei: u64 = int.widen(rec.entity_id)
+            let mut rb = cli.remotes[ei]
+            predict.retire_remote_samples(mut rb, snap_hdr.server_tick)
+            cli.remotes[ei] = rb
         } else if base_ok {
             baseline.commit_client_entity(mut cli.baselines, snap_hdr.server_tick, rec.entity_id,
                 rec.state)

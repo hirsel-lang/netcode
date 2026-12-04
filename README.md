@@ -205,3 +205,24 @@ viewer and target. A caller with a scheduler can get the delay from
 rewind by both the configured cap and half RTT plus interpolation delay and
 40 ms of jitter slack. Callers using `lagcomp.p3_target_rewind_policy` still
 derive rewind from the viewer's send schedule and the fire subtick.
+
+### Remote poses
+
+Call `predict.sample_remote_pose(buffer, estimated_server_tick)` for a remote
+entity's delayed position and velocity in SI units, yaw and pitch in radians,
+and packed animation/stance/health, vehicle/seat, and event sequence/type words.
+Position, velocity and pitch lerp. Yaw follows the shortest arc, with a negative
+arc for an exact half turn. The packed words hold the lower sample until the
+upper tick. Before or after the retained range, all fields hold one endpoint.
+`lower_tick`, `upper_tick`, and `alpha` identify that bracket or held endpoint.
+`base_tick` and `interp_frac` still identify the delayed render clock for rewind.
+`predict.sample_remote_entity` projects the same result to position and timestamp.
+
+Each buffer keeps the eight newest distinct server ticks. The first accepted
+sample at a tick wins. A late sample can fill a retained slot while the newest
+sample continues to set its cadence and priority class. Ordering accounts for
+u32 wrap within a half-range of the newest applicable tick. A snapshot removal
+drops samples through its tick and rejects late samples from before that boundary.
+Applications that track generations in their trailers can apply the same
+boundary with `predict.retire_remote_samples` when they know the last retired
+tick. Keep a fresh buffer for each session.

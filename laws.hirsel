@@ -2582,3 +2582,230 @@ fn law_unauthenticated_admission_holds_depleted_slots_until_refill() -> Result[(
     }
     Ok(())
 }
+
+fn remote_pose_at(buf: predict.RemoteInterpBuffer, render_tick: f64) -> predict.RemotePoseSample {
+    // All laws using this helper leave the current delay at its initial two ticks.
+    option.unwrap(predict.sample_remote_pose(buf, render_tick + 2.0))
+}
+
+fn remote_state_at_x(x_mm: i32) -> types.NetEntityState {
+    let mut state = types.empty_entity_state()
+    state.pos_x_mm = x_mm
+    state
+}
+
+/// Position, velocity, orientation and extras must all use the same bracket, even at its edges.
+@test
+fn law_remote_pose_one_bracket() -> Result[(), ()] {
+    for (yaw0, yaw1, middle) in [
+        (57344u16, 8192u16, 0.0f32), // 315 -> 45 through zero
+        (8192u16, 57344u16, 0.0f32), // 45 -> 315 through zero
+        (0u16, 32768u16, 4.712389f32), // exact half turn takes the negative arc
+    ] {
+        let s0 = types.NetEntityState(pos_x_mm: 1000i32, pos_y_mm: -2000i32, pos_z_mm: 3000i32,
+            vel_x_cms: -100i16, vel_y_cms: 200i16, vel_z_cms: 300i16,
+            yaw_pitch: types.pack_yaw_pitch(yaw0, -16384i16), anim_stance_health: 0x1234u16,
+            vehicle_seat: 0x0041u16, event_seq_type: 0x0052u16)
+        let s1 = types.NetEntityState(pos_x_mm: 5000i32, pos_y_mm: 6000i32, pos_z_mm: -1000i32,
+            vel_x_cms: 300i16, vel_y_cms: -200i16, vel_z_cms: 100i16,
+            yaw_pitch: types.pack_yaw_pitch(yaw1, 8192i16), anim_stance_health: 0xabcdu16,
+            vehicle_seat: 0x0082u16, event_seq_type: 0x00a3u16)
+        let mut buf = predict.empty_remote_interp_buffer()
+        assert(option.is_none(predict.sample_remote_pose(buf, 12.0)))
+        predict.push_remote_sample(mut buf, 14u32, s1, true)
+        let single = remote_pose_at(buf, 10.0)
+        assert(single.lower_tick == 14u32 && single.upper_tick == 14u32)
+        assert(float.eq(single.pos_x, 5.0) && single.vehicle_seat == 0x0082u16)
+        predict.push_remote_sample(mut buf, 10u32, s0, true)
+        for (t, want_tick, want_frac, a, lo, hi, upper_extras) in [
+            (-1.0f64, 0u32, 0u8, 0.0f32, 10u32, 10u32, false),
+            (10.0f64, 10u32, 0u8, 0.0f32, 10u32, 10u32, false),
+            (11.5f64, 11u32, 128u8, 0.375f32, 10u32, 14u32, false),
+            (12.0f64, 12u32, 0u8, 0.5f32, 10u32, 14u32, false),
+            (14.0f64, 14u32, 0u8, 1.0f32, 14u32, 14u32, true),
+            (20.25f64, 20u32, 64u8, 1.0f32, 14u32, 14u32, true),
+        ] {
+            let pose = remote_pose_at(buf, t)
+            assert(pose.base_tick == want_tick && pose.interp_frac == want_frac)
+            assert(pose.lower_tick == lo && pose.upper_tick == hi)
+            assert(float.eq(pose.alpha, if lo == hi {
+                0.0f32
+            } else {
+                a
+            }))
+            assert(float.lt(float.abs(pose.pos_x - (1.0f32 + 4.0f32 * a)), 0.00001f32))
+            assert(float.lt(float.abs(pose.pos_y - (-2.0f32 + 8.0f32 * a)), 0.00001f32))
+            assert(float.lt(float.abs(pose.pos_z - (3.0f32 - 4.0f32 * a)), 0.00001f32))
+            assert(float.lt(float.abs(pose.vel_x - (-1.0f32 + 4.0f32 * a)), 0.00001f32))
+            assert(float.lt(float.abs(pose.vel_y - (2.0f32 - 4.0f32 * a)), 0.00001f32))
+            assert(float.lt(float.abs(pose.vel_z - (3.0f32 - 2.0f32 * a)), 0.00001f32))
+            assert(float.lt(float.abs(pose.pitch_rad - (-0.7853982f32 + 1.1780972f32 * a)),
+                0.00001f32))
+            let extras = if upper_extras {
+                s1
+            } else {
+                s0
+            }
+            assert(pose.anim_stance_health == extras.anim_stance_health && pose.vehicle_seat ==
+                extras.vehicle_seat && pose.event_seq_type == extras.event_seq_type)
+            if float.eq(a, 0.5f32) {
+                assert(float.lt(float.abs(pose.yaw_rad - middle), 0.00001f32))
+            }
+            if lo == hi {
+                let yaw: f32 = float.from_int(if upper_extras {
+                    yaw1
+                } else {
+                    yaw0
+                })
+                assert(float.lt(float.abs(pose.yaw_rad - yaw * 0.0000958738f32), 0.00001f32))
+            }
+            let (x, y, z, tick, frac) = option.unwrap(predict.sample_remote_entity(buf, t + 2.0))
+            assert(float.eq(x, pose.pos_x) && float.eq(y, pose.pos_y) && float.eq(z, pose.pos_z) &&
+                tick == want_tick && frac == want_frac)
+        }
+    }
+    Ok(())
+}
+
+/// Permute twelve sparse ticks through the eight-slot store, including conflicting duplicates.
+@test
+fn law_remote_retention_uses_server_ticks() -> Result[(), ()] {
+    let ticks = [1u32, 5u32, 6u32, 14u32, 15u32, 24u32, 30u32, 31u32, 33u32, 41u32, 61u32, 90u32]
+    for stride in [1u64, 5u64, 7u64, 11u64] {
+        for start in 0u64 .. 12u64 {
+            let mut buf = predict.empty_remote_interp_buffer()
+            for n in 0u64 .. 12u64 {
+                let idx = (start + n * stride) % 12u64
+                let x: i32 = int.truncate(idx)
+                predict.push_remote_sample(mut buf, ticks[idx], remote_state_at_x(x * 1000i32),
+                    true)
+                predict.push_remote_sample(mut buf, ticks[idx], remote_state_at_x(-1000i32), false)
+            }
+            assert(buf.last_server_tick == 90u32 && buf.in_duel_set)
+            let oldest = remote_pose_at(buf, 0.0)
+            assert(oldest.lower_tick == 15u32 && oldest.upper_tick == 15u32)
+            assert(float.eq(oldest.pos_x, 4.0))
+            for idx in 4u64 .. 12u64 {
+                let tick: f64 = float.from_int(ticks[idx])
+                let x: f32 = float.from_int(idx)
+                let pose = remote_pose_at(buf, tick)
+                assert(pose.lower_tick == ticks[idx] && pose.upper_tick == ticks[idx])
+                assert(float.lt(float.abs(pose.pos_x - x), 0.00001f32))
+            }
+        }
+    }
+    let mut buf = predict.empty_remote_interp_buffer()
+    let state = remote_state_at_x(0i32)
+    predict.push_remote_sample(mut buf, 10u32, state, false)
+    predict.push_remote_sample(mut buf, 18u32, state, false)
+    predict.step_remote_delay_slew(mut buf)
+    let delay = buf.interp_delay_q8
+    predict.push_remote_sample(mut buf, 18u32, state, true)
+    predict.push_remote_sample(mut buf, 17u32, state, true)
+    predict.push_remote_sample(mut buf, 3u32, state, true)
+    assert(buf.last_server_tick == 18u32 && !buf.in_duel_set && buf.cadence_q8 == 704u16 &&
+        buf.target_delay_q8 == 1408u16 && buf.interp_delay_q8 == delay)
+    predict.push_remote_sample(mut buf, 20u32, state, true)
+    assert(buf.last_server_tick == 20u32 && buf.in_duel_set && buf.cadence_q8 == 656u16 &&
+        buf.target_delay_q8 == 512u16)
+    predict.push_remote_sample(mut buf, 36u32, state, false)
+    assert(buf.last_server_tick == 36u32 && !buf.in_duel_set && buf.cadence_q8 == 1516u16 &&
+        buf.target_delay_q8 == 3032u16)
+    Ok(())
+}
+
+/// The tick immediately before wrap still brackets the next cycle, in either arrival order.
+@test
+fn law_remote_pose_wrap() -> Result[(), ()] {
+    for before_first in [true, false] {
+        let mut buf = predict.empty_remote_interp_buffer()
+        let older = remote_state_at_x(1000i32)
+        let newer = remote_state_at_x(5000i32)
+        if before_first {
+            predict.push_remote_sample(mut buf, 0xffff_fffeu32, older, true)
+            predict.push_remote_sample(mut buf, 2u32, newer, true)
+            assert(buf.cadence_q8 == 448u16)
+        } else {
+            predict.push_remote_sample(mut buf, 2u32, newer, true)
+            predict.push_remote_sample(mut buf, 0xffff_fffeu32, older, true)
+            assert(buf.cadence_q8 == 256u16)
+        }
+        predict.push_remote_sample(mut buf, 0x8000_0002u32, remote_state_at_x(-9000i32), false)
+        assert(buf.last_server_tick == 2u32 && buf.in_duel_set)
+        for (t, base, frac, x) in [
+            (4294967295.5f64, 0xffff_ffffu32, 128u8, 2.5f32),
+            (-0.5f64, 0xffff_ffffu32, 128u8, 2.5f32),
+            (0.0f64, 0u32, 0u8, 3.0f32),
+            (4294967296.0f64, 0u32, 0u8, 3.0f32),
+        ] {
+            let pose = remote_pose_at(buf, t)
+            assert(pose.lower_tick == 0xffff_fffeu32 && pose.upper_tick == 2u32)
+            assert(pose.base_tick == base && pose.interp_frac == frac)
+            assert(float.eq(pose.pos_x, x))
+        }
+    }
+    Ok(())
+}
+
+/// A removal separates lifetimes through the authenticated snapshot path, even when reordered.
+@test
+fn law_remote_pose_wire_removal() -> Result[(), ()] {
+    let mut cfg = test_config_254()
+    cfg.max_entities = 4u64
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let (take _c_seal, take c_open, take s_seal, take _s_open) = result.unwrap(
+        wire.make_token_crypto_pair(b"remote-pose-removal"))
+    let mut sealer = take s_seal
+    let mut packets: List[Bytes] = list.with_capacity(7u64)
+    for (counter, tick, mode, x_mm) in [
+        (1u64, 10u32, types.DELTA_FULL_STATE, 1000i32),
+        (2u64, 11u32, types.DELTA_FULL_STATE, 2000i32),
+        (3u64, 12u32, types.DELTA_REMOVE, 0i32),
+        (4u64, 14u32, types.DELTA_FULL_STATE, 14000i32),
+        (5u64, 15u32, types.DELTA_FULL_STATE, 15000i32),
+        (6u64, 16u32, types.DELTA_REMOVE, 0i32),
+        (7u64, 18u32, types.DELTA_FULL_STATE, 18000i32),
+    ] {
+        let seq: u32 = int.truncate(counter)
+        let mut w = bitpack.writer_on(list.with_capacity(256u64))
+        result.unwrap(wire.write_ack_header(mut w, seq,
+            types.AckHeader(ack: 0u32, ack_bits: 0u32, ack_hold_32us: 0u16)))
+        result.unwrap(wire.write_snapshot_header(mut w, types.SnapshotHeader(server_tick: tick,
+            input_queue_q4: 0i8, input_starved_bits: 0u8, duel_count: 0u8, entity_count: 1u8)))
+        result.unwrap(wire.write_own_player_state(mut w, types.empty_own_player_state()))
+        result.unwrap(
+            wire.write_sym(mut w, 0u64, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64)))
+        result.unwrap(
+            wire.write_sym(mut w, 0u64, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64)))
+        result.unwrap(wire.write_entity_record(mut w, cfg.max_entities, 1u16, mode, 0u8,
+            remote_state_at_x(x_mm), types.empty_entity_state()))
+        let plain = bitpack.finish(take w)
+        let mut sealed: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+        let hdr = types.PacketOuterHeader(pkt_type: types.PKT_SNAPSHOT, conn_id: 1u16, pkt_seq: seq)
+        let _ = result.unwrap(wire.seal_packet(mut sealer, hdr, counter, cfg.max_datagram_bytes,
+            plain, b"", mut sealed))
+        list.push(mut packets, take sealed)
+    }
+    let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+    let arrivals: Inline[(u64, u64, Option[f32]), 7] = [
+        (0u64, 10000000u64, Some(1.0f32)),
+        (3u64, 20000000u64, Some(10.75f32)),
+        (2u64, 30000000u64, Some(14.0f32)), // late remove retains the newer lifetime
+        (1u64, 40000000u64, Some(14.0f32)), // late state cannot resurrect the retired lifetime
+        (5u64, 50000000u64, None),
+        (4u64, 60000000u64, None),
+        (6u64, 70000000u64, Some(18.0f32)),
+    ]
+    for (index, now_ns, want_x) in arrivals {
+        let (hdr, _) = result.unwrap(wire.open_packet(c_open, mut cli.replay,
+            cfg.max_datagram_bytes, packets[index], b"", mut plain))
+        let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, hdr.pkt_seq, now_ns,
+            plain, no_reconcile))
+        let pose = predict.sample_remote_pose(cli.remotes[1u64], 15.0)
+        match want_x {
+            Some(x) => assert(float.lt(float.abs(option.unwrap(pose).pos_x - x), 0.00001f32)),
+            None => assert(option.is_none(pose)),
+        }
+    }
+    Ok(())
+}
