@@ -109,6 +109,7 @@ pub fn build_input_bundle(ring: ClientInputRing, interp_tick_offset: u8, interp_
 pub type ServerInputRing: send + cross {
     cmds: Inline[types.InputCmd, 64],
     present: Inline[bool, 64],
+    bundle_end_ticks: Inline[u32, 64],
     interp_offsets: Inline[u8, 64],
     interp_fracs: Inline[u8, 64],
     last_consumed_tick: u32,
@@ -123,9 +124,10 @@ pub type ServerInputRing: send + cross {
 
 pub fn new_server_input_ring() -> ServerInputRing noalloc {
     ServerInputRing(cmds: [types.empty_input_cmd(0); 64], present: [false; 64],
-        interp_offsets: [0u8; 64], interp_fracs: [0u8; 64], last_consumed_tick: 0,
-        has_consumed: false, last_cmd: types.empty_input_cmd(0), highest_received_tick: 0,
-        has_received: false, total_consumed: 0, total_starved: 0, total_rejected: 0)
+        bundle_end_ticks: [0u32; 64], interp_offsets: [0u8; 64], interp_fracs: [0u8; 64],
+        last_consumed_tick: 0, has_consumed: false, last_cmd: types.empty_input_cmd(0),
+        highest_received_tick: 0, has_received: false, total_consumed: 0, total_starved: 0,
+        total_rejected: 0)
 }
 
 /// Ingest a client InputBundle on the server with strict DoS bounds and monotonicity.
@@ -170,6 +172,7 @@ pub fn ingest_bundle(mut ring: ServerInputRing, server_tick: u32, bundle: types.
         cmd.move_y = types.clamp_move_axis(cmd.move_y)
         ring.cmds[idx] = cmd
         ring.present[idx] = true
+        ring.bundle_end_ticks[idx] = end_tick
         ring.interp_offsets[idx] = bundle.interp_tick_offset
         ring.interp_fracs[idx] = bundle.interp_frac
         if !ring.has_received || t > ring.highest_received_tick {
@@ -181,8 +184,10 @@ pub fn ingest_bundle(mut ring: ServerInputRing, server_tick: u32, bundle: types.
     Ok(inserted)
 }
 
+/// A command and its original bundle view timestamp. Starved inputs have no bundle end tick.
 pub type ConsumedInput: key + send + cross {
     cmd: types.InputCmd,
+    bundle_end_tick: Option[u32],
     interp_tick_offset: u8,
     interp_frac: u8,
     starved: bool,
@@ -216,14 +221,15 @@ pub fn consume_server_tick(mut ring: ServerInputRing, server_tick: u32) -> Consu
     ring.total_consumed += 1u64
     if ring.present[idx] && ring.cmds[idx].tick == server_tick {
         let cmd = ring.cmds[idx]
+        let bundle_end_tick = ring.bundle_end_ticks[idx]
         let off = ring.interp_offsets[idx]
         let frac = ring.interp_fracs[idx]
         ring.present[idx] = false
         ring.last_consumed_tick = server_tick
         ring.has_consumed = true
         ring.last_cmd = cmd
-        ConsumedInput(cmd, interp_tick_offset: off, interp_frac: frac, starved: false,
-            queue_depth_ticks: depth)
+        ConsumedInput(cmd, bundle_end_tick: Some(bundle_end_tick), interp_tick_offset: off,
+            interp_frac: frac, starved: false, queue_depth_ticks: depth)
     } else {
         ring.total_starved += 1u64
         ring.last_consumed_tick = server_tick
@@ -233,8 +239,8 @@ pub fn consume_server_tick(mut ring: ServerInputRing, server_tick: u32) -> Consu
         ext.buttons = ext.buttons & (types.BTN_ADS | types.BTN_CROUCH | types.BTN_PRONE |
             types.BTN_SPRINT)
         ext.subtick_fire = 0u8
-        ConsumedInput(cmd: ext, interp_tick_offset: 0u8, interp_frac: 0u8, starved: true,
-            queue_depth_ticks: depth)
+        ConsumedInput(cmd: ext, bundle_end_tick: None, interp_tick_offset: 0u8, interp_frac: 0u8,
+            starved: true, queue_depth_ticks: depth)
     }
 }
 

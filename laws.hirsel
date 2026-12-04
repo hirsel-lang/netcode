@@ -815,6 +815,32 @@ fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()
         max_speed, 1.02) && float.ge(avg_depth, d_star - 0.75) && float.le(avg_depth, d_star + 1.0))
 }
 
+/// A buffered command keeps the view timestamp of the bundle that first supplied it.
+@test
+fn law_buffered_input_retains_bundle_end_tick() -> Result[(), ()] {
+    let mut ring = input.new_server_input_ring()
+    let mut bundle = types.empty_input_bundle()
+    bundle.end_tick = 3u32
+    bundle.cmd_count = 3u8
+    bundle.interp_tick_offset = 2u8
+    bundle.interp_frac = 127u8
+    assert(result.unwrap(input.ingest_bundle(mut ring, 1u32, bundle)) == 3u64)
+    bundle.end_tick = 4u32
+    bundle.cmd_count = 4u8
+    bundle.interp_tick_offset = 0u8
+    bundle.interp_frac = 0u8
+    assert(result.unwrap(input.ingest_bundle(mut ring, 1u32, bundle)) == 1u64)
+    let first = input.consume_server_tick(mut ring, 1u32)
+    assert(first.cmd.tick == 1u32 && !first.starved)
+    assert(option.unwrap(first.bundle_end_tick) == 3u32)
+    assert(first.interp_tick_offset == 2u8 && first.interp_frac == 127u8)
+    let last = input.consume_server_tick(mut ring, 4u32)
+    assert(option.unwrap(last.bundle_end_tick) == 4u32)
+    let starved = input.consume_server_tick(mut ring, 5u32)
+    assert(starved.starved && option.is_none(starved.bundle_end_tick))
+    holds(true)
+}
+
 /// Law 6: Deterministic client prediction + rollback + 3-role vehicle seat reconciliation AND
 /// lag-compensation rewind policy with caller max_rewind_ms ceiling (180 ms -> 11 ticks @ 60 Hz,
 /// 22 ticks @ 120 Hz).
