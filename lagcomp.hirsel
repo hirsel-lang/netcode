@@ -37,6 +37,9 @@ pub fn max_rewind_ticks_for_config(max_rewind_ms: u64, tick_hz: u32) -> u32 noal
     } else {
         int.widen(tick_hz)
     }
+    if max_rewind_ms > (0xffffffffu64 * 1000u64) / hz {
+        return 0xffffffffu32
+    }
     int.truncate((max_rewind_ms * hz) / 1000u64)
 }
 
@@ -121,13 +124,13 @@ pub fn p3_target_rewind_policy(sched: priority.PriorityScheduler, cfg: types.Net
 
 /// Compute rewind policy from an explicit client-reported `(interp_tick_offset, interp_frac)`,
 /// strictly clamped by caller `cfg.max_rewind_ms` and server-measured RTT plausibility.
-pub fn explicit_rewind_policy(sched: priority.PriorityScheduler, cfg: types.NetConfig,
-    server_tick: u32, shooter_id: u16, target_id: u16, shooter_end_tick: u32,
-    interp_tick_offset: u8, interp_frac: u8, shooter_srtt_ns: u64) -> RewindQueryPolicy {
+/// The caller supplies the target's finite, nonnegative server-selected interpolation delay.
+pub fn explicit_rewind_policy(cfg: types.NetConfig, server_tick: u32, target_id: u16,
+    shooter_end_tick: u32, interp_tick_offset: u8, interp_frac: u8, shooter_srtt_ns: u64,
+    target_interp_delay_ticks: f64) -> RewindQueryPolicy {
     let raw_req = decode_client_view_tick(shooter_end_tick, interp_tick_offset, interp_frac)
-    let target_delay = priority.viewer_target_interp_delay_ticks(sched, shooter_id, target_id)
     let (clamped, max_hard, was_clamped) = clamp_rewind_time(server_tick, raw_req, shooter_srtt_ns,
-        target_delay, cfg.max_rewind_ms, cfg.tick_hz)
+        target_interp_delay_ticks, cfg.max_rewind_ms, cfg.tick_hz)
     build_policy(target_id, clamped, max_hard, was_clamped)
 }
 

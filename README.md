@@ -163,3 +163,45 @@ admission floor after reservation return `(0, 0, 0)`. A reservation larger
 than the configured cap or a mandatory payload that exceeds the remaining
 budget returns `Oversize`. Neither outcome spends tokens, increments the
 sent counters, or consumes queued fragments or control events.
+
+### Server RTT and explicit rewind
+
+Both snapshot seal functions return `(wire_len, send)`. Keep `send` with the
+datagram until its carrier accepts it. Then call
+`transport.server_note_snapshot_sent(mut srv, send, sent_ns)` on the same
+server. Use the local monotonic acceptance time. For UDP, report the accepted
+datagram after `udp_send_one` returns 1, or only the first `k` records after
+`udp_send_batch` returns `Moved(k)`. A carrier that queues a packet before
+submission must carry its send record through to acceptance. Report accepted
+sends before dispatching their ACKs to the owning viewer slice.
+
+Open input with the peer's own opener and replay window, then pass the
+authenticated outer header to
+`transport.server_handle_input_payload(mut srv, client_id, header, peer_addr, now_ns, plain)`.
+Use the local receive timestamp from the same clock as `sent_ns`. Netcode
+samples an advancing ACK head with bit 0 set only if it matches an accepted
+snapshot within the last 64 built sequence numbers for that peer. The
+remaining ACK bits continue to drive delta baselines. Duplicate, reordered
+older, stale, future and untracked ACK heads leave the estimate unchanged.
+The history uses full counters across the 32-bit wire wrap, and reactivating a
+peer invalidates its old send records.
+
+The first RTT sample replaces the initial value and later samples move the
+estimate one eighth of the way toward the new elapsed time. The server
+ignores client ACK hold time. A client can delay sending its ACK, so the
+elapsed time includes that delay and the configured hard rewind cap still
+applies. `ServerPeer.srtt_ns` is `None` until the first sample.
+`transport.server_rewind_rtt_ns(srv, shooter_id)` returns the usable value
+for an active shooter, using 60 ms while the estimate is absent.
+
+For a sharded lead, call
+`lagcomp.explicit_rewind_policy(cfg, server_tick, target_id, shooter_end_tick, interp_tick_offset, interp_frac, shooter_srtt_ns, target_interp_delay_ticks)`.
+Use the authoritative server tick and config, the input's end tick and view
+offset/fraction, the shooter's RTT from the owning slice, and a finite
+nonnegative interpolation delay in ticks selected by the server for this
+viewer and target. A caller with a scheduler can get the delay from
+`priority.viewer_target_interp_delay_ticks`. Use the policy's `base_tick`,
+`subtick_alpha`, and `max_rewind_ticks` for the pose query. The policy limits
+rewind by both the configured cap and half RTT plus interpolation delay and
+40 ms of jitter slack. Callers using `lagcomp.p3_target_rewind_policy` still
+derive rewind from the viewer's send schedule and the fire subtick.

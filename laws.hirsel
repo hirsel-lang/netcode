@@ -372,7 +372,7 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
             0u16, now_ns, own, ks, vis_empty, false, cfg.max_entities))
         let mut sent_this_tick: u64 = 0u64
         if plain_len > 0u64 {
-            let wlen = result.unwrap(
+            let (wlen, sent) = result.unwrap(
                 transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, pkt_seq))
             assert(wlen <= cfg.max_datagram_bytes)
             if wlen > max_datagram {
@@ -381,6 +381,7 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
             let ok_sent = result.unwrap(
                 send_one(mut srv_sock, cli_addr, srv.scratch.sealed, mut tx_scratch))
             assert(ok_sent == 1u64)
+            assert(transport.server_note_snapshot_sent(mut srv, sent, host.mono_ns(clock)))
             sent_this_tick = wlen
         }
         let wslot: u64 = t64 % 60u64
@@ -625,8 +626,8 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
                 let pkt_bytes = list.slice(rx_buf, p_at, p_at + p_len)
                 if let Ok((hdr, _)) = wire.open_packet(s_open_r, mut srv.peers[0].replay,
                     cfg.max_datagram_bytes, pkt_bytes, empty_extra, mut open_plain) {
-                    let _ = transport.server_handle_input_payload(mut srv, 0u16, hdr.pkt_seq,
-                        p_peer, host.mono_ns(clock), open_plain)
+                    let _ = transport.server_handle_input_payload(mut srv, 0u16, hdr, p_peer,
+                        host.mono_ns(clock), open_plain)
                 }
             }
         }
@@ -640,13 +641,16 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
         let (sseq, plen, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16,
             host.mono_ns(clock), own, ks, vis_empty, false, entity_count))
         if plen > 0u64 {
-            let sw = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, sseq))
+            let (sw, sent) = result.unwrap(
+                transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, sseq))
             if sw > max_wire {
                 max_wire = sw
             }
             assert(sw <= cfg.max_datagram_bytes)
-            let _ = result.unwrap(
+            let committed = result.unwrap(
                 send_one(mut srv_sock, srv.peers[0].peer_addr, srv.scratch.sealed, mut tx_scratch))
+            assert(committed == 1u64)
+            assert(transport.server_note_snapshot_sent(mut srv, sent, host.mono_ns(clock)))
         }
         list.clear(mut rx_buf)
         list.clear(mut rx_pkts)
@@ -882,10 +886,67 @@ fn law_lag_comp_rewind_policy_and_prediction() -> Result[(), ()] {
     let pol_350 = lagcomp.p3_target_rewind_policy(sched, cfg, s_tick, 0u16, 1u16, s_tick,
         350000000u64, 0u8)
     assert(pol_350.was_clamped && float.ge(pol_350.rewind_tick, 190.0))
-    let pol_forged = lagcomp.explicit_rewind_policy(sched, cfg, s_tick, 0u16, 1u16, s_tick, 200u8,
-        128u8, 30000000u64)
+    let delay = priority.viewer_target_interp_delay_ticks(sched, 0u16, 1u16)
+    let pol_forged = lagcomp.explicit_rewind_policy(cfg, s_tick, 1u16, s_tick, 200u8, 128u8,
+        30000000u64, delay)
     assert(pol_forged.was_clamped && float.ge(pol_forged.rewind_tick, 190.0))
     assert(float.le(lagcomp.ballistic_catchup_seconds(cfg, s_tick, 100.0), 0.180001))
+    // At 20 ms RTT, half RTT plus jitter slack is 50 ms. The caller adds 0..3 ticks
+    // of interpolation. An 80 ms hard cap yields 2, 4, or 9 whole ticks.
+    for (hz, latency_ticks, cap) in [
+        (0u32, 3.0f64, 4u32),
+        (30u32, 1.5f64, 2u32),
+        (60u32, 3.0f64, 4u32),
+        (120u32, 6.0f64, 9u32),
+    ] {
+        let mut explicit_cfg = cfg
+        explicit_cfg.tick_hz = hz
+        explicit_cfg.max_rewind_ms = 80u64
+        let cap_f: f64 = float.from_int(cap)
+        for delay_ticks in [0.0f64, 0.25f64, 1.0f64, 3.0f64] {
+            let earliest = 200.0 - float.min(latency_ticks + delay_ticks, cap_f)
+            for offset in [20u8, 200u8, 255u8] {
+                for frac in [0u8, 1u8, 127u8, 254u8, 255u8] {
+                    let pol = lagcomp.explicit_rewind_policy(explicit_cfg, 200u32, 7u16, 199u32,
+                        offset, frac, 20000000u64, delay_ticks)
+                    assert(pol.target_id == 7u16 && pol.max_rewind_ticks == cap &&
+                        pol.was_clamped && float.lt(float.abs(pol.rewind_tick - earliest),
+                        0.000001))
+                }
+            }
+        }
+        for i in 0u32 .. 256u32 {
+            let frac: u8 = int.truncate(i)
+            let pol = lagcomp.explicit_rewind_policy(explicit_cfg, 200u32, 7u16, 199u32, 1u8, frac,
+                20000000u64, 1.0)
+            let base = if i == 255u32 {
+                199u32
+            } else {
+                198u32
+            }
+            let alpha: f32 = if i == 255u32 {
+                0.0f32
+            } else {
+                float.from_int(i) / 255.0f32
+            }
+            assert(!pol.was_clamped && pol.base_tick == base && float.lt(
+                float.abs(pol.subtick_alpha - alpha), 0.000001f32))
+        }
+        let ahead = lagcomp.explicit_rewind_policy(explicit_cfg, 200u32, 7u16, 201u32, 0u8, 255u8,
+            20000000u64, 1.0)
+        assert(ahead.was_clamped && ahead.base_tick == 200u32 && float.eq(ahead.subtick_alpha, 0.0))
+        let origin = lagcomp.explicit_rewind_policy(explicit_cfg, 1u32, 7u16, 0u32, 255u8, 0u8,
+            20000000u64, 1.0)
+        assert(
+            !origin.was_clamped && origin.base_tick == 0u32 && float.eq(origin.subtick_alpha, 0.0))
+        explicit_cfg.max_rewind_ms = 0u64
+        let disabled = lagcomp.explicit_rewind_policy(explicit_cfg, 200u32, 7u16, 199u32, 255u8,
+            0u8, 20000000u64, 3.0)
+        assert(disabled.was_clamped && disabled.base_tick == 200u32 && disabled.max_rewind_ticks ==
+            0u32)
+    }
+    assert(lagcomp.max_rewind_ticks_for_config(4294967295000u64, 1u32) == 0xffffffffu32)
+    assert(lagcomp.max_rewind_ticks_for_config(0xffffffffffffffffu64, 120u32) == 0xffffffffu32)
     holds(true)
 }
 
@@ -925,7 +986,7 @@ fn law_zero_alloc_hot_loop() -> Result[(), ()] {
             let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, cseq))
             let (chdr, _) = result.unwrap(wire.open_packet(s_open_r, mut srv.peers[0].replay,
                 cfg.max_datagram_bytes, cli.scratch.sealed, empty_extra, mut srv_open_plain))
-            let _ = result.unwrap(transport.server_handle_input_payload(mut srv, 0u16, chdr.pkt_seq,
+            let _ = result.unwrap(transport.server_handle_input_payload(mut srv, 0u16, chdr,
                 cli_addr, now_ns, srv_open_plain))
             baseline.begin_world_tick(mut srv.world_ring, tick)
             for e in 0u64 .. cfg.max_entities {
@@ -936,8 +997,9 @@ fn law_zero_alloc_hot_loop() -> Result[(), ()] {
             let (sseq, plen, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16,
                 now_ns, own, ks, vis_empty, false, cfg.max_entities))
             if plen > 0u64 {
-                let _ = result.unwrap(
+                let (_, sent) = result.unwrap(
                     transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, sseq))
+                assert(transport.server_note_snapshot_sent(mut srv, sent, now_ns))
                 let (shdr, _) = result.unwrap(wire.open_packet(c_open_r, mut cli.replay,
                     cfg.max_datagram_bytes, srv.scratch.sealed, empty_extra, mut cli_open_plain))
                 let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli,
@@ -947,7 +1009,7 @@ fn law_zero_alloc_hot_loop() -> Result[(), ()] {
                 }))
             }
         }
-        true
+        srv.peers[0].srtt_ns == Some(dt_ns)
     }
     let _ = take c_seal
     let _ = take c_open_r
@@ -1898,22 +1960,21 @@ fn law_yojimbo_authenticated_wrap() -> Result[(), ()] {
                 entity_state_from_kin(ks[e], tick))
         }
         let tick64: u64 = int.widen(tick)
-        let now_ns = tick64 * 16666667u64
+        let now_ns = tick64 * 10000000u64
         let (seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16, now_ns,
             types.empty_own_player_state(), ks, list.new(), false, 4u64))
-        let found = transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq)
-        if let Error(_) = found {
+        let Ok((_, sent)) = transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq) else {
             fail("snapshot failed to seal across wire sequence wrap")
         }
+        assert(transport.server_note_snapshot_sent(mut srv, sent, now_ns))
         list.push(mut packets, clone(srv.scratch.sealed))
     }
-    for (i, counter, want_ack, want_bits) in [
-        (0u64, 4294967294u64, 0xffff_fffeu32, 0b0001u32),
-        (2u64, 4294967296u64, 0u32, 0b0101u32),
-        (1u64, 4294967295u64, 0u32, 0b0111u32),
-        (3u64, 4294967297u64, 1u32, 0b1111u32),
+    for (i, counter, want_ack, want_bits, now_ns, want_rtt_ns) in [
+        (0u64, 4294967294u64, 0xffff_fffeu32, 0b0001u32, 50000000u64, 40000000u64),
+        (2u64, 4294967296u64, 0u32, 0b0101u32, 54000000u64, 38000000u64),
+        (1u64, 4294967295u64, 0u32, 0b0111u32, 60000000u64, 38000000u64),
+        (3u64, 4294967297u64, 1u32, 0b1111u32, 64000000u64, 36250000u64),
     ] {
-        let now_ns = 90000000u64 + i * 32000u64
         let (outer, expanded) = result.unwrap(wire.open_packet(c_open, mut cli.replay,
             cfg.max_datagram_bytes, packets[i], b"", mut plain))
         assert(expanded == counter)
@@ -1927,14 +1988,170 @@ fn law_yojimbo_authenticated_wrap() -> Result[(), ()] {
         let mut reader = bitpack.reader(plain)
         let ack = result.unwrap(wire.read_ack_header(mut reader, opened.pkt_seq))
         assert(ack.ack == want_ack && ack.ack_bits == want_bits)
-        let _ = result.unwrap(transport.server_handle_input_payload(mut srv, 0u16, opened.pkt_seq,
-            peer, now_ns, plain))
+        let _ = result.unwrap(
+            transport.server_handle_input_payload(mut srv, 0u16, opened, peer, now_ns, plain))
+        assert(transport.server_rewind_rtt_ns(srv, 0u16) == Some(want_rtt_ns))
     }
     match wire.open_packet(c_open, mut cli.replay, cfg.max_datagram_bytes, packets[1], b"",
         mut plain) {
         Error(ReplayRejected) => Ok(()),
         _ => Error(()),
     }
+}
+
+fn seal_ack_for_law(mut sealer: packet.Sealer, conn_id: u16, counter: u64, ack: types.AckHeader,
+    cmd_tick: u32, mut sealed: Bytes) {
+    let pkt_seq: u32 = int.truncate(counter)
+    let mut bundle = types.empty_input_bundle()
+    bundle.end_tick = cmd_tick
+    bundle.cmd_count = 1u8
+    bundle.cmds[0] = types.empty_input_cmd(cmd_tick)
+    let mut w = bitpack.writer_on(list.with_capacity(128u64))
+    result.unwrap(wire.write_ack_header(mut w, pkt_seq, ack))
+    result.unwrap(wire.write_input_bundle(mut w, 8u64, bundle))
+    let plain = bitpack.finish(take w)
+    let header = types.PacketOuterHeader(pkt_type: types.PKT_INPUT, conn_id, pkt_seq)
+    let _ = result.unwrap(
+        wire.seal_packet(mut sealer, header, counter, 1200u64, plain, b"", mut sealed))
+}
+
+/// RTT follows accepted carrier sends and authenticated input ACKs in the owning viewer slice.
+@test
+fn law_server_rtt_uses_confirmed_peer_sends() -> Result[(), ()] {
+    let mut cfg = test_config_254()
+    cfg.max_entities = 8u64
+    cfg.tick_hz = 120u32
+    cfg.max_rewind_ms = 84u64
+    let viewers = types.ViewerSlice(start: 3u64, end: 5u64)
+    let mut srv = result.unwrap(transport.new_net_server(cfg, viewers, 23u64, 24u64))
+    srv.server_tick = 200u32
+    let peer = Addr(ip: net.LOCALHOST_V4, port: 55000u16)
+    transport.activate_peer(mut srv, 3u16, 11u16, peer)
+    transport.activate_peer(mut srv, 4u16, 12u16, peer)
+    let (take c_key, take c_open, take s_key, take s_open) = result.unwrap(
+        wire.make_token_crypto_pair(b"rtt-viewer-3"))
+    let (take other_c_key, take other_c_open, take other_s_key, take other_open) = result.unwrap(
+        wire.make_token_crypto_pair(b"rtt-viewer-4"))
+    let _ = take c_open
+    let _ = take other_c_open
+    let mut c_seal = take c_key
+    let mut s_seal = take s_key
+    let mut other_c_seal = take other_c_key
+    let mut other_s_seal = take other_s_key
+    let ks = make_bot_kinematics(cfg.max_entities, 0u64, srv.server_tick)
+    let vis: List[u64] = list.new()
+    let own = types.empty_own_player_state()
+    let (first_seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 3u16,
+        10000000u64, own, ks, vis, false, 0u64))
+    let (_, first_send) = result.unwrap(
+        transport.server_seal_snapshot(mut srv, mut s_seal, 3u16, first_seq))
+    let (built_only, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 3u16,
+        12000000u64, own, ks, vis, false, 0u64))
+    let (sealed_only, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 3u16,
+        14000000u64, own, ks, vis, false, 0u64))
+    let _ = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 3u16, sealed_only))
+    let (lost_seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 3u16,
+        15000000u64, own, ks, vis, false, 0u64))
+    let (_, lost_send) = result.unwrap(
+        transport.server_seal_snapshot(mut srv, mut s_seal, 3u16, lost_seq))
+    let (other_seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 4u16,
+        14000000u64, own, ks, vis, false, 0u64))
+    let (_, other_send) = result.unwrap(
+        transport.server_seal_snapshot(mut srv, mut other_s_seal, 4u16, other_seq))
+    assert(other_seq == first_seq)
+    assert(transport.server_note_snapshot_sent(mut srv, first_send, 20000000u64))
+    assert(transport.server_note_snapshot_sent(mut srv, lost_send, 24000000u64))
+    assert(transport.server_note_snapshot_sent(mut srv, first_send, 25000000u64))
+    assert(transport.server_note_snapshot_sent(mut srv, other_send, 30000000u64))
+    let mut sealed_input: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+    let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+    let mut input_counter: u64 = 0u64
+    let no_sample: Option[u64] = None
+    for (ack, bits, hold, received_ns, measured) in [
+        (0u32, 1u32, 0u16, 17000000u64, no_sample),
+        (first_seq, 1u32, 0u16, 19000000u64, no_sample),
+        (built_only, 2u32, 65535u16, 31000000u64, no_sample),
+        (built_only, 1u32, 1u16, 32000000u64, no_sample),
+        (sealed_only, 1u32, 65534u16, 33000000u64, no_sample),
+        (lost_seq + 1u32, 15u32, 0u16, 34000000u64, no_sample),
+        (first_seq, 1u32, 65534u16, 40000000u64, Some(20000000u64)),
+        (first_seq, 1u32, 0u16, 49000000u64, Some(20000000u64)),
+    ] {
+        input_counter += 1u64
+        let ack_header = types.AckHeader(ack, ack_bits: bits, ack_hold_32us: hold)
+        seal_ack_for_law(mut c_seal, 11u16, input_counter, ack_header, srv.server_tick,
+            mut sealed_input)
+        assert(wire.open_packet(other_open, mut srv.peers[1].replay, cfg.max_datagram_bytes,
+            sealed_input, b"", mut plain) == Error(AuthFailed))
+        let (header, _) = result.unwrap(wire.open_packet(s_open, mut srv.peers[0].replay,
+            cfg.max_datagram_bytes, sealed_input, b"", mut plain))
+        assert(transport.server_handle_input_payload(mut srv, 4u16, header, peer, received_ns,
+            plain) == Error(InvalidValue))
+        let _ = result.unwrap(
+            transport.server_handle_input_payload(mut srv, 3u16, header, peer, received_ns, plain))
+        assert(srv.peers[0].srtt_ns == measured && srv.peers[1].srtt_ns == None)
+        let expected = match measured {
+            Some(ns) => ns,
+            None => 60000000u64
+        }
+        assert(transport.server_rewind_rtt_ns(srv, 3u16) == Some(expected))
+        assert(transport.server_rewind_rtt_ns(srv, 4u16) == Some(60000000u64))
+    }
+    let other_ack = types.AckHeader(ack: other_seq, ack_bits: 1u32, ack_hold_32us: 0u16)
+    seal_ack_for_law(mut other_c_seal, 12u16, 1u64, other_ack, srv.server_tick, mut sealed_input)
+    let (other_header, _) = result.unwrap(wire.open_packet(other_open, mut srv.peers[1].replay,
+        cfg.max_datagram_bytes, sealed_input, b"", mut plain))
+    let _ = result.unwrap(transport.server_handle_input_payload(mut srv, 4u16, other_header, peer,
+        55000000u64, plain))
+    assert(transport.server_rewind_rtt_ns(srv, 4u16) == Some(25000000u64))
+    assert(wire.open_packet(other_open, mut srv.peers[1].replay, cfg.max_datagram_bytes,
+        sealed_input, b"", mut plain) == Error(ReplayRejected))
+    let measured = option.unwrap(transport.server_rewind_rtt_ns(srv, 3u16))
+    let pol = lagcomp.explicit_rewind_policy(cfg, srv.server_tick, 7u16, 199u32, 255u8, 0u8,
+        measured, 0.5)
+    assert(pol.was_clamped && pol.max_rewind_ticks == 10u32 && pol.base_tick == 193u32 && float.lt(
+        float.abs(pol.subtick_alpha - 0.5f32), 0.000001f32))
+    cfg.max_rewind_ms = 25u64
+    let hard = lagcomp.explicit_rewind_policy(cfg, srv.server_tick, 7u16, 199u32, 255u8, 0u8,
+        measured, 0.5)
+    assert(hard.was_clamped && hard.max_rewind_ticks == 3u32 && hard.base_tick == 197u32 &&
+        float.eq(hard.subtick_alpha, 0.0))
+    for i in 0u64 .. 62u64 {
+        let (_, len, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 3u16,
+            60000000u64 + i * 10000000u64, own, ks, vis, false, 0u64))
+        assert(len > 0u64)
+    }
+    let (late_seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 3u16,
+        680000000u64, own, ks, vis, false, 0u64))
+    let (_, late_send) = result.unwrap(
+        transport.server_seal_snapshot(mut srv, mut s_seal, 3u16, late_seq))
+    assert(transport.server_note_snapshot_sent(mut srv, late_send, 690000000u64))
+    let (last_seq, _, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 3u16,
+        695000000u64, own, ks, vis, false, 0u64))
+    let (_, last_send) = result.unwrap(
+        transport.server_seal_snapshot(mut srv, mut s_seal, 3u16, last_seq))
+    assert(transport.server_note_snapshot_sent(mut srv, last_send, 700000000u64))
+    assert(!transport.server_note_snapshot_sent(mut srv, first_send, 701000000u64))
+    for (ack, received_ns, expected) in [
+        (lost_seq, 710000000u64, 20000000u64),
+        (last_seq, 736000000u64, 22000000u64),
+        (late_seq, 750000000u64, 22000000u64),
+    ] {
+        input_counter += 1u64
+        let ack_header = types.AckHeader(ack, ack_bits: 1u32, ack_hold_32us: 65535u16)
+        seal_ack_for_law(mut c_seal, 11u16, input_counter, ack_header, srv.server_tick,
+            mut sealed_input)
+        let (header, _) = result.unwrap(wire.open_packet(s_open, mut srv.peers[0].replay,
+            cfg.max_datagram_bytes, sealed_input, b"", mut plain))
+        let _ = result.unwrap(
+            transport.server_handle_input_payload(mut srv, 3u16, header, peer, received_ns, plain))
+        assert(transport.server_rewind_rtt_ns(srv, 3u16) == Some(expected))
+        assert(transport.server_rewind_rtt_ns(srv, 4u16) == Some(25000000u64))
+    }
+    transport.activate_peer(mut srv, 3u16, 11u16, peer)
+    assert(!transport.server_note_snapshot_sent(mut srv, last_send, 760000000u64))
+    holds(srv.peers[0].srtt_ns == None && transport.server_rewind_rtt_ns(srv, 3u16) == Some(
+        60000000u64))
 }
 
 // Yojimbo test_connection_reliable_ordered_blocks_fragment_count. Use
@@ -2227,11 +2444,15 @@ fn law_snapshot_trailer_wire_and_token_accounting() -> Result[(), ()] {
                 let mut snapshot_sealer = take ss
                 let mut bad: Bytes = clone(trailer)
                 list.push(mut bad, 0u8)
-                assert(transport.server_seal_snapshot_with_trailer(mut srv, mut snapshot_sealer,
-                    0u16, seq, bad) == Error(InvalidValue))
-                assert(transport.server_seal_snapshot_with_trailer(mut srv, mut snapshot_sealer,
-                    1u16, seq, trailer) == Error(InvalidValue))
-                let size = result.unwrap(transport.server_seal_snapshot_with_trailer(mut srv,
+                let Error(InvalidValue) = transport.server_seal_snapshot_with_trailer(mut srv,
+                    mut snapshot_sealer, 0u16, seq, bad) else {
+                    fail("snapshot seal accepted a different trailer length")
+                }
+                let Error(InvalidValue) = transport.server_seal_snapshot_with_trailer(mut srv,
+                    mut snapshot_sealer, 1u16, seq, trailer) else {
+                    fail("snapshot seal accepted a different viewer")
+                }
+                let (size, _) = result.unwrap(transport.server_seal_snapshot_with_trailer(mut srv,
                     mut snapshot_sealer, 0u16, seq, trailer))
                 assert(size == plain_len + trailer_len + types.OUTER_HEADER_BYTES +
                     types.AEAD_TAG_BYTES && size <= cap)
