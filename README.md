@@ -9,7 +9,8 @@ The repository is a workspace of two packages:
 - `hirsel.ai/netcode` (root) performs no effects. It builds and parses packets in
   caller-owned buffers, so its callers grant it no authority.
 - `hirsel.ai/netcode_io` (`io/`) holds the effectful glue: `udp.udp_send_one`
-  sends a caller-marked ECN/DSCP datagram over `host.udp_send`. A receive loop
+  sends a caller-marked ECN/DSCP datagram over `host.udp_send`, and
+  `udp.udp_send_batch`/`udp.udp_recv_batch` move `netcode.datagram` batches. A receive loop
   can drain queued packets with `host.udp_try_recv` without arming readiness.
   `fow_unit.spawn_fow_unit` starts a Fog of War worker in a separate unit that reads
   `Latest[FowWorldSnapshot]` and publishes `Latest[VisMatrix]`. Callers
@@ -81,6 +82,27 @@ same per-viewer snapshots as one full-range server.
   producing the `VisMatrix` that gates replication. `step_fow_slice` reuses
   scratch held on the engine and allocates nothing per call; the worker unit
   lives in `netcode_io`.
+
+### Datagram batches
+
+`netcode.datagram` is the carrier contract shared by native UDP, WebTransport and
+local queues. The caller selects a carrier statically by the module it calls; there
+is no carrier sum type or callable dispatch. A `Batch` is caller-owned scratch of
+datagrams of at most `payload` bytes (1,200 for a game packet), each with its arrival
+or enqueue stamp and source/session generation. No carrier splits, joins or
+truncates a datagram: an oversize one is refused before it is queued or sent, and
+a truncated arrival is counted, never delivered in part. Operations report
+`Moved(n)`, `Blocked` or `Closed(reason)`, where `Path(room, need)` means the
+carrier can no longer hold one full datagram. `Queue` is the bounded receive side:
+preallocated slots, displace-oldest when full, age expiry, close, cancel and
+generation renewal. `offer_packed`/`pack` are the browser pump's Wasm boundary
+encoding (little-endian u32 length, then bytes); `web/fixture` builds them for
+`wasm32-unknown-unknown`.
+
+`udp_send_batch` sends a batch's items as slices of its bytes with the caller's
+ECN, DSCP and transmit scratch; equal-length runs leave as GSO trains.
+`udp_recv_batch` receives straight into the batch from the connected peer and
+counts stranger, oversize and truncated arrivals instead of delivering them.
 
 ### Packet keys
 
