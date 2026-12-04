@@ -104,6 +104,21 @@ knows the token can derive both traffic keys, decrypt packets and forge them.
 A token calculated from a nonce, a cookie or a ticket sent in cleartext is
 public. The helper is for fixtures or public Initial traffic.
 
+### Unauthenticated datagram admission
+
+Create one `admission.Admission` for the server's unauthenticated receive
+path with a private hash key and caller-chosen source and aggregate rates.
+Call `admission.admit` with the transport source IP before decoding an
+unauthenticated handshake, checking a ticket, creating peer state or sending
+a response. Drop a refused datagram. Continue to authenticate established
+traffic and maintain its own replay window.
+
+The limiter charges one token from both budgets per admission. It refills
+from the caller's monotonic clock. IPv4 and IPv4-mapped IPv6 share one source
+budget independent of the source port. A full source set refuses new sources
+until an existing entry refills. Each call checks at most four source slots
+and performs no allocation.
+
 ### Application snapshot trailers
 
 Use `server_build_snapshot_plain_with_trailer` to reserve the application

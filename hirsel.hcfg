@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["io", "session"],
     root_package: Some(Package(
         name: "hirsel.ai/netcode",
-        version: "1.1.0",
+        version: "1.2.0",
         min_hirsel: "0.4.4",
         description: Some(
             "Effect-free realtime multiplayer transport packets, priority-accumulated delta replication, duel-set scheduling, lag-compensation policy, and voxel Fog of War."),
@@ -16,6 +16,7 @@ pkg_v1.Workspace(
             ("predict.hirsel", "predict"),
             ("lagcomp.hirsel", "lagcomp"),
             ("wire.hirsel", "wire"),
+            ("admission.hirsel", "admission"),
             ("transport.hirsel", "transport"),
             ("fow.hirsel", "fow"),
             ("netcode.hirsel", "netcode"),

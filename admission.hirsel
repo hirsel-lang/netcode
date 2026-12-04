@@ -1,0 +1,126 @@
+/// Rates use one packet per refill interval, with independent burst caps.
+pub type Limits: send + cross {
+    source_sets: u64,
+    per_source_burst: u64,
+    per_source_refill_ns: u64,
+    aggregate_burst: u64,
+    aggregate_refill_ns: u64,
+}
+
+pub type Refusal: key =
+    InvalidLimits
+    | ClockRegressed
+    | AggregateLimit
+    | SourceLimit
+    | SourceTableFull
+
+type Bucket {
+    tokens: u64,
+    refilled_at: u64,
+}
+
+type Source {
+    ip: Ip,
+    bucket: Bucket,
+}
+
+const ways: u64 = 4
+
+pub opaque type Admission: send {
+    limits: Limits,
+    hash_k0: u64,
+    hash_k1: u64,
+    last_now_ns: u64,
+    aggregate: Bucket,
+    sources: List[Option[Source]],
+}
+
+/// Allocates four source slots per set. Supply a private, independently
+/// generated hash key. Passing now_ns from the transport clock makes the
+/// limiter usable in both a native receive loop and a deterministic replay.
+pub fn new(limits: Limits, hash_k0: u64, hash_k1: u64, now_ns: u64) -> Result[Admission, Refusal] {
+    if limits.source_sets == 0u64 || limits.source_sets > 0x3fff_ffff_ffff_ffffu64 ||
+        limits.per_source_burst == 0u64 || limits.aggregate_burst == 0u64 ||
+        limits.per_source_refill_ns == 0u64 || limits.aggregate_refill_ns == 0u64 {
+        return Error(InvalidLimits)
+    }
+    let slots = limits.source_sets * ways
+    let mut sources: List[Option[Source]] = list.with_capacity(slots)
+    list.fill(mut sources, slots, None)
+    Ok(Admission(limits, hash_k0, hash_k1, last_now_ns: now_ns,
+        aggregate: Bucket(tokens: limits.aggregate_burst, refilled_at: now_ns),
+        sources: take sources))
+}
+
+fn refill(bucket: Bucket, burst: u64, interval: u64, now_ns: u64) -> Bucket noalloc {
+    let count = (now_ns - bucket.refilled_at) / interval
+    let room = burst - bucket.tokens
+    if count >= room {
+        Bucket(tokens: burst, refilled_at: now_ns)
+    } else {
+        Bucket(tokens: bucket.tokens + count, refilled_at: bucket.refilled_at + count * interval)
+    }
+}
+
+fn first_slot(a: Admission, ip: Ip) -> u64 noalloc {
+    let digest = match net.v4_bits(ip) {
+        Some(bits) => wire.siphash24_3words(a.hash_k0, a.hash_k1, 4u64, int.widen(bits), 0u64),
+        None => match net.v6_bits(ip) {
+            Some((hi, lo)) => wire.siphash24_3words(a.hash_k0, a.hash_k1, 6u64, hi, lo),
+            None => 0u64
+        }
+    }
+    (digest % a.limits.source_sets) * ways
+}
+
+/// Admit one unauthenticated datagram before parsing a handshake, replying or
+/// creating peer state. Supply the transport source IP. IPv4 and its mapped
+/// IPv6 form share a bucket. The caller handles authenticated traffic separately.
+/// Checks at most four source slots and allocates nothing. A full set may
+/// replace a source only after that source's bucket has completely refilled.
+pub fn admit(mut a: Admission, transport_source: Ip, now_ns: u64) -> Result[(), Refusal] noalloc {
+    if now_ns < a.last_now_ns {
+        return Error(ClockRegressed)
+    }
+    a.last_now_ns = now_ns
+    let limits = a.limits
+    a.aggregate = refill(a.aggregate, limits.aggregate_burst, limits.aggregate_refill_ns, now_ns)
+    if a.aggregate.tokens == 0u64 {
+        return Error(AggregateLimit)
+    }
+    let ip = net.unmap_v4(transport_source)
+    let start = first_slot(a, ip)
+    let mut vacant: Option[u64] = None
+    for slot in start .. start + ways {
+        match a.sources[slot] {
+            Some(source) => {
+                let mut bucket = refill(source.bucket, limits.per_source_burst,
+                    limits.per_source_refill_ns, now_ns)
+                if source.ip == ip {
+                    if bucket.tokens == 0u64 {
+                        return Error(SourceLimit)
+                    }
+                    bucket.tokens -= 1u64
+                    a.sources[slot] = Some(Source(ip, bucket))
+                    a.aggregate.tokens -= 1u64
+                    return Ok(())
+                }
+                if bucket.tokens == limits.per_source_burst && vacant == None {
+                    vacant = Some(slot)
+                }
+            },
+            None => {
+                if vacant == None {
+                    vacant = Some(slot)
+                }
+            }
+        }
+    }
+    let Some(slot) = vacant else {
+        return Error(SourceTableFull)
+    }
+    a.sources[slot] = Some(
+        Source(ip, bucket: Bucket(tokens: limits.per_source_burst - 1u64, refilled_at: now_ns)))
+    a.aggregate.tokens -= 1u64
+    Ok(())
+}

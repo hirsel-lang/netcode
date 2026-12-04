@@ -2308,3 +2308,56 @@ fn law_snapshot_trailer_mandatory_prefix_error_preserves_send_state() -> Result[
     assert(seq == 1u32 && len >= 240u64 && srv.peers[0].ch1_len == 0u64)
     Ok(())
 }
+
+@test
+fn law_unauthenticated_admission_bounds_sources_and_aggregate() -> Result[(), ()] {
+    let loopback = net.LOCALHOST_V4
+    let mapped: Ip = V6(0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0x7f00u16, 1u16)
+    let peer: Ip = V4(127u8, 0u8, 0u8, 2u8)
+    let extra: Ip = V6(0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+    for burst in 1u64 ..= 4u64 {
+        let limits = admission.Limits(source_sets: 1u64, per_source_burst: burst,
+            per_source_refill_ns: 10u64, aggregate_burst: burst + 1u64, aggregate_refill_ns: 20u64)
+        let mut a = result.unwrap(admission.new(limits, 37u64, 41u64, 100u64))
+        let accepted = bound bytes 0 {
+            for _ in 0u64 .. burst {
+                assert(admission.admit(mut a, loopback, 100u64) == Ok(()))
+            }
+            assert(admission.admit(mut a, mapped, 109u64) == Error(SourceLimit))
+            assert(admission.admit(mut a, peer, 109u64) == Ok(()))
+            assert(admission.admit(mut a, extra, 119u64) == Error(AggregateLimit))
+            assert(admission.admit(mut a, extra, 118u64) == Error(ClockRegressed))
+            assert(admission.admit(mut a, mapped, 120u64) == Ok(()))
+            assert(admission.admit(mut a, extra, 120u64) == Error(AggregateLimit))
+            assert(admission.admit(mut a, extra, 140u64) == Ok(()))
+        }
+        let _ = result.unwrap(accepted)
+    }
+    Ok(())
+}
+
+@test
+fn law_unauthenticated_admission_holds_depleted_slots_until_refill() -> Result[(), ()] {
+    for burst in 1u64 ..= 4u64 {
+        let limits = admission.Limits(source_sets: 1u64, per_source_burst: burst,
+            per_source_refill_ns: 10u64, aggregate_burst: 32u64, aggregate_refill_ns: 1u64)
+        let mut a = result.unwrap(admission.new(limits, 37u64, 41u64, 1u64))
+        let other: Ip = V4(127u8, 0u8, 0u8, 255u8)
+        let accepted = bound bytes 0 {
+            for octet in 1u8 ..= 4u8 {
+                let ip: Ip = V4(127u8, 0u8, 0u8, octet)
+                for _ in 0u64 .. burst {
+                    assert(admission.admit(mut a, ip, 1u64) == Ok(()))
+                }
+            }
+            for octet in 5u8 ..= 16u8 {
+                let ip: Ip = V4(127u8, 0u8, 0u8, octet)
+                assert(admission.admit(mut a, ip, 1u64 + burst * 10u64 - 1u64) == Error(
+                    SourceTableFull))
+            }
+            assert(admission.admit(mut a, other, 1u64 + burst * 10u64) == Ok(()))
+        }
+        let _ = result.unwrap(accepted)
+    }
+    Ok(())
+}
