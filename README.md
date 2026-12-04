@@ -4,7 +4,7 @@ Realtime multiplayer packet transport, priority-accumulated delta replication,
 duel-set scheduling, lag-compensation policy, and visibility gating over
 `packet.Sealer`/`packet.Opener`, `hirsel.ai/bitpack`, and `hirsel.ai/voxel`.
 
-The repository is a workspace of two packages:
+The workspace contains:
 
 - `hirsel.ai/netcode` (root) performs no effects. It builds and parses packets in
   caller-owned buffers, so its callers grant it no authority.
@@ -13,8 +13,11 @@ The repository is a workspace of two packages:
   `udp.udp_send_batch`/`udp.udp_recv_batch` move `netcode.datagram` batches. A receive loop
   can drain queued packets with `host.udp_try_recv` without arming readiness.
   `fow_unit.spawn_fow_unit` starts a Fog of War worker in a separate unit that reads
-  `Latest[FowWorldSnapshot]` and publishes `Latest[VisMatrix]`. Callers
-  grant it `Net` and `Tasks`.
+  `Latest[FowWorldSnapshot]` and publishes `Latest[VisMatrix]`. The binding
+  needs `Net`, `Clock` for receive timestamps, and `Tasks` for the worker.
+- `hirsel.ai/netcode_session` (`session/`) imports directional traffic secrets
+  for native sessions. Its binding needs `Secret`.
+- `web/fixture/` exercises the datagram contract in a freestanding Wasm module.
 
 ## Architecture
 

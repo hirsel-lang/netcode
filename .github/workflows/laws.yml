@@ -17,7 +17,7 @@ jobs:
         .
         io
         session
-      package-allow: '{"io":"Net,Tasks","session":"Secret"}'
+      package-allow: '{"io":"Net,Clock,Tasks","session":"Secret"}'
 
   laws:
     runs-on: ubuntu-24.04
