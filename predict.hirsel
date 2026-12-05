@@ -610,6 +610,17 @@ pub fn retire_remote_samples(mut buf: RemoteInterpBuffer, server_tick: u32) noal
     }
 }
 
+/// Whether a sample from `server_tick` belongs to a lifetime an authoritative removal retired.
+pub fn remote_tick_retired(buf: RemoteInterpBuffer, server_tick: u32) -> bool noalloc {
+    let Some(retired) = buf.retired_through else {
+        return false
+    }
+    match expand_remote_tick(buf, server_tick) {
+        Some(tick) => tick <= retired,
+        None => true
+    }
+}
+
 pub fn step_remote_delay_slew(mut buf: RemoteInterpBuffer) noalloc {
     buf.interp_delay_q8 = priority.slew_delay_q8(buf.interp_delay_q8, buf.target_delay_q8)
 }

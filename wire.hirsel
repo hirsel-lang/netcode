@@ -892,6 +892,13 @@ pub fn min_entity_record_bits(max_entities: u64) -> u64 noalloc {
     id_bits + mode_bits + tag_bits + mask_bits
 }
 
+/// Bits a `DELTA_REMOVE` record takes: id and mode.
+pub fn removal_record_bits(max_entities: u64) -> u64 noalloc {
+    let id_bits: u64 = int.widen(bitpack.model_width(m_entity_id(max_entities)))
+    let mode_bits: u64 = int.widen(bitpack.model_width(m_u2(types.MODEL_DELTA_MODE)))
+    id_bits + mode_bits
+}
+
 pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBaselines) -> Result[(
     types.SnapshotEntityRecord, bool), types.WireError] noalloc {
     let eid64 = read_sym(mut r, m_entity_id(baselines.max_entities))?

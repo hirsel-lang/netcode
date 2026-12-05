@@ -71,6 +71,12 @@ pub fn get_world_entity(ring: WorldSnapshotRing, tick: u32, entity_id: u16) -> O
 
 /// Per-viewer acknowledged baseline state + 64-packet sent manifest ring on the server,
 /// allocated only for the viewers in `viewers`.
+///
+/// Removal: a pair is `held` from the first state record sent for it until the client
+/// acknowledges a `DELTA_REMOVE` sent after the pair's newest state record (`state_ticks`).
+/// Sending a removal deletes the acknowledged baseline and records its tick in
+/// `removal_ticks`; an ACK of a state record sent at or before that tick installs nothing, so
+/// a late or same-window ACK cannot resurrect the deleted baseline.
 pub type ServerBaselines: send {
     max_entities: u64,
     max_per_pkt: u64,
@@ -79,8 +85,14 @@ pub type ServerBaselines: send {
     acked_ticks: List[u32],
     has_acked: List[u8],
     force_full: List[u8],
+    held: List[u8],
+    state_ticks: List[u32],
+    removal_sent: List[u8],
+    removal_ticks: List[u32],
     manifests: List[SentManifestMeta],
-    manifest_ids: List[u16]
+    manifest_ids: List[u16],
+    // 1 where the matching `manifest_ids` entry is a removal rather than a state record.
+    manifest_removals: List[u8]
 }
 
 /// Allocate baselines for the viewers in `viewers` (`0..cfg.max_entities` for every viewer).
@@ -98,15 +110,28 @@ pub fn new_server_baselines(cfg: types.NetConfig, viewers: types.ViewerSlice) ->
     list.fill(mut has_acked, pairs, 0u8)
     let mut force_full: List[u8] = list.with_capacity(pairs)
     list.fill(mut force_full, pairs, 0u8)
+    let mut held: List[u8] = list.with_capacity(pairs)
+    list.fill(mut held, pairs, 0u8)
+    let mut state_ticks: List[u32] = list.with_capacity(pairs)
+    list.fill(mut state_ticks, pairs, 0u32)
+    let mut removal_sent: List[u8] = list.with_capacity(pairs)
+    list.fill(mut removal_sent, pairs, 0u8)
+    let mut removal_ticks: List[u32] = list.with_capacity(pairs)
+    list.fill(mut removal_ticks, pairs, 0u32)
     let man_total = types.slice_len(viewers) * types.RING_SIZE
     let mut manifests: List[SentManifestMeta] = list.with_capacity(man_total)
     list.fill(mut manifests, man_total, empty_sent_manifest_meta())
     let ids_total = man_total * per_pkt
     let mut manifest_ids: List[u16] = list.with_capacity(ids_total)
     list.fill(mut manifest_ids, ids_total, 0u16)
+    let mut manifest_removals: List[u8] = list.with_capacity(ids_total)
+    list.fill(mut manifest_removals, ids_total, 0u8)
     Ok(ServerBaselines(max_entities: n, max_per_pkt: per_pkt, viewers,
         acked_states: take acked_states, acked_ticks: take acked_ticks, has_acked: take has_acked,
-        force_full: take force_full, manifests: take manifests, manifest_ids: take manifest_ids))
+        force_full: take force_full, held: take held, state_ticks: take state_ticks,
+        removal_sent: take removal_sent, removal_ticks: take removal_ticks,
+        manifests: take manifests, manifest_ids: take manifest_ids,
+        manifest_removals: take manifest_removals))
 }
 
 /// Flat index of `(local viewer, entity)` in per-pair state, where `local` is slice-local.
@@ -133,6 +158,10 @@ pub fn reset_viewer_baselines(mut b: ServerBaselines, viewer: u16) noalloc {
         b.acked_ticks[idx] = 0u32
         b.has_acked[idx] = 0u8
         b.force_full[idx] = 0u8
+        b.held[idx] = 0u8
+        b.state_ticks[idx] = 0u32
+        b.removal_sent[idx] = 0u8
+        b.removal_ticks[idx] = 0u32
     }
     let mbase = local * types.RING_SIZE
     for s in 0u64 .. types.RING_SIZE {
@@ -184,21 +213,66 @@ pub fn begin_sent_manifest(mut b: ServerBaselines, viewer: u16, seq: u32, sent_t
     }
 }
 
-pub fn record_sent_entity(mut b: ServerBaselines, viewer: u16, seq: u32, entity: u16) noalloc {
-    let mi = match manifest_index(b, viewer, seq) {
-        Some(m) => m,
-        None => return
-    }
+/// Append `entity` to `viewer`'s manifest for packet `seq`. Returns the pair index, or `None`
+/// when the viewer, entity or manifest capacity is out of range and nothing was recorded.
+fn record_manifest_entry(mut b: ServerBaselines, viewer: u16, seq: u32, entity: u16,
+    removal: bool) -> Option[u64] noalloc {
+    let mi = manifest_index(b, viewer, seq)?
+    let local = types.slice_local(b.viewers, viewer)?
+    let e64: u64 = int.widen(entity)
     let c: u64 = int.widen(b.manifests[mi].entity_count)
-    if c < b.max_per_pkt {
-        b.manifest_ids[mi * b.max_per_pkt + c] = entity
-        b.manifests[mi].entity_count = int.truncate(c + 1u64)
+    if e64 >= b.max_entities || c >= b.max_per_pkt {
+        return None
     }
+    b.manifest_ids[mi * b.max_per_pkt + c] = entity
+    b.manifest_removals[mi * b.max_per_pkt + c] = if removal {
+        1u8
+    } else {
+        0u8
+    }
+    b.manifests[mi].entity_count = int.truncate(c + 1u64)
+    Some(pair_index(b.max_entities, local, entity))
+}
+
+/// Record a state record for `entity` in packet `seq`: from now on the client may hold it.
+pub fn record_sent_entity(mut b: ServerBaselines, viewer: u16, seq: u32, entity: u16) noalloc {
+    if let Some(pi) = record_manifest_entry(mut b, viewer, seq, entity, false) {
+        let mi = option.unwrap(manifest_index(b, viewer, seq))
+        b.held[pi] = 1u8
+        b.state_ticks[pi] = b.manifests[mi].sent_tick
+    }
+}
+
+/// Record a `DELTA_REMOVE` for `entity` in packet `seq` and delete the pair's acknowledged
+/// baseline, so the entity's next state record is a full state.
+pub fn record_sent_removal(mut b: ServerBaselines, viewer: u16, seq: u32, entity: u16) noalloc {
+    if let Some(pi) = record_manifest_entry(mut b, viewer, seq, entity, true) {
+        let mi = option.unwrap(manifest_index(b, viewer, seq))
+        b.has_acked[pi] = 0u8
+        b.force_full[pi] = 0u8
+        b.removal_sent[pi] = 1u8
+        b.removal_ticks[pi] = b.manifests[mi].sent_tick
+    }
+}
+
+/// Whether the client may hold `entity` for `viewer`: a state record was sent and no later
+/// removal has been acknowledged.
+pub fn client_may_hold(b: ServerBaselines, viewer: u16, entity: u16) -> bool noalloc {
+    let Some(local) = types.slice_local(b.viewers, viewer) else {
+        return false
+    }
+    let e64: u64 = int.widen(entity)
+    e64 < b.max_entities && b.held[pair_index(b.max_entities, local, entity)] != 0u8
 }
 
 /// Read the `i`-th entity ID stored in manifest `mi`.
 pub fn manifest_entity_id(b: ServerBaselines, mi: u64, i: u64) -> u16 noalloc {
     b.manifest_ids[mi * b.max_per_pkt + i]
+}
+
+/// Whether the `i`-th entry of manifest `mi` is a removal rather than a state record.
+pub fn manifest_entry_is_removal(b: ServerBaselines, mi: u64, i: u64) -> bool noalloc {
+    b.manifest_removals[mi * b.max_per_pkt + i] != 0u8
 }
 
 /// Process an ACK for packet `seq` received from `viewer` (safe under burst-loss eviction).
@@ -224,6 +298,17 @@ pub fn on_packet_acked(mut b: ServerBaselines, world: WorldSnapshotRing, viewer:
     for i in 0u64 .. count {
         let e = b.manifest_ids[id_base + i]
         let pi = pair_index(b.max_entities, local, e)
+        if b.manifest_removals[id_base + i] != 0u8 {
+            // The client deleted the entity, unless a state record sent after this removal
+            // may have recreated it.
+            if sent_tick > b.state_ticks[pi] {
+                b.held[pi] = 0u8
+            }
+            continue
+        }
+        if b.removal_sent[pi] != 0u8 && sent_tick <= b.removal_ticks[pi] {
+            continue
+        }
         if b.has_acked[pi] == 0u8 || sent_tick > b.acked_ticks[pi] {
             if let Some(st) = get_world_entity(world, sent_tick, e) {
                 let _ = columns.set(mut b.acked_states, pi, st)
@@ -397,11 +482,25 @@ pub fn commit_client_entity(mut c: ClientBaselines, server_tick: u32, entity_id:
     clear_nack(mut c, entity_id)
 }
 
-pub fn remove_client_entity(mut c: ClientBaselines, entity_id: u16) noalloc {
+/// Apply a `DELTA_REMOVE` sent at `server_tick`: drop the entity's states from that tick or
+/// earlier. A state from a newer snapshot (a reappearance that overtook a resent removal)
+/// stays held.
+pub fn remove_client_entity(mut c: ClientBaselines, entity_id: u16, server_tick: u32) noalloc {
     let e: u64 = int.widen(entity_id)
     if e >= c.max_entities {
         return
     }
-    c.entities[e] = empty_client_entity_slot()
-    clear_nack(mut c, entity_id)
+    let mut slot = c.entities[e]
+    for i in 0u64 .. 4u64 {
+        if slot.valid[i] && slot.ticks[i] <= server_tick {
+            slot.valid[i] = false
+        }
+    }
+    if !slot.in_scope || slot.latest_tick <= server_tick {
+        slot.in_scope = false
+        slot.latest_tick = 0u32
+        slot.latest_state = types.empty_entity_state()
+        clear_nack(mut c, entity_id)
+    }
+    c.entities[e] = slot
 }

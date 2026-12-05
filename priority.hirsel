@@ -132,7 +132,10 @@ pub type PriorityScheduler: send {
     scratch_accum: List[RankedEntity],
     scratch_selected: List[RankedEntity],
     scratch_aged: List[RankedEntity],
-    scratch_duel_marks: List[u8]
+    scratch_duel_marks: List[u8],
+    /// How many leading `scratch_selected` entries the last `schedule_viewer_tick` took from
+    /// the aged tier.
+    aged_selected: u64
 }
 
 /// Allocate scheduler state for the viewers in `viewers` (`0..cfg.max_entities` for every
@@ -181,7 +184,8 @@ pub fn new_priority_scheduler(cfg: types.NetConfig, viewers: types.ViewerSlice) 
         max_age_ticks: cfg.max_age_ticks, viewers, slots: take slots, buckets: take buckets,
         duel_sets: take duel_sets, duel_counts: take duel_counts, scratch_duel: take scratch_duel,
         scratch_accum: take scratch_accum, scratch_selected: take scratch_selected,
-        scratch_aged: take scratch_aged, scratch_duel_marks: take scratch_duel_marks))
+        scratch_aged: take scratch_aged, scratch_duel_marks: take scratch_duel_marks,
+        aged_selected: 0u64))
 }
 
 fn to_u32_or(x: f64, fallback: u32) -> u32 noalloc {
@@ -360,23 +364,47 @@ pub fn vis_matrix_get(matrix: List[u64], max_entities: u64, viewer: u16, target:
     ((matrix[idx] >> (t & 63u64)) & 1u64) != 0u64
 }
 
+/// Take pair `pi` out of scope: it leaves the duel set and its accumulator restarts.
+fn leave_scope(mut sched: PriorityScheduler, pi: u64) noalloc {
+    if let Some(found) = columns.get(sched.slots, pi) {
+        let mut slot = found
+        if (slot.flags & (types.SLOT_IN_SCOPE | types.SLOT_IN_DUEL)) != 0u8 || slot.accum_prio !=
+            0u32 {
+            slot.flags = slot.flags & ~(types.SLOT_IN_SCOPE | types.SLOT_IN_DUEL)
+            slot.accum_prio = 0u32
+            let _ = columns.set(mut sched.slots, pi, slot)
+        }
+    }
+}
+
 /// Advance priority accumulators, recompute the duel set, and select ordered candidates
 /// for `viewer` on `server_tick`: first every in-scope entity whose send age reached
 /// `max_age_ticks` (oldest first), then the duel set, then the top accumulators.
-/// Returns `(0, 0)` for a viewer outside the slice. Zero heap allocation under `bound bytes 0`.
+/// Afterwards `entity_in_scope` reports this tick's scope for every entity: an entity is in
+/// scope when it is below `entity_count`, active, visible to the viewer (or exempt from Fog
+/// of War) and not the viewer itself. `aged_selected` counts the aged-tier prefix.
+/// Returns `(0, 0)` for a viewer outside the slice, and leaves every entity out of scope for
+/// a viewer without kinematics. Zero heap allocation under `bound bytes 0`.
 pub fn schedule_viewer_tick(mut sched: PriorityScheduler, viewer: u16, server_tick: u32,
     kinematics: List[EntityKinematics], vis_matrix: List[u64], use_fow: bool, entity_count: u64) ->
     (u64, u64) {
     let v_idx: u64 = int.widen(viewer)
+    sched.aged_selected = 0u64
     let local = match types.slice_local(sched.viewers, viewer) {
         Some(l) => l,
         None => return (0u64, 0u64)
     }
     if v_idx >= list.len(kinematics) {
+        for e in 0u64 .. sched.max_entities {
+            leave_scope(mut sched, local * sched.max_entities + e)
+        }
         return (0u64, 0u64)
     }
     let v_kin = kinematics[v_idx]
     let n = order.min(entity_count, order.min(sched.max_entities, list.len(kinematics)))
+    for e in n .. sched.max_entities {
+        leave_scope(mut sched, local * sched.max_entities + e)
+    }
     // Step 1: Identify top-`duel_set_max` enemies (distance, aim cone, mutual visibility).
     let dmax = sched.duel_set_max
     let mut duel_len: u64 = 0
@@ -541,6 +569,7 @@ pub fn schedule_viewer_tick(mut sched: PriorityScheduler, viewer: u16, server_ti
         sched.scratch_selected[sel_len] = sched.scratch_aged[i]
         sel_len += 1u64
     }
+    sched.aged_selected = take_aged
     for i in 0u64 .. duel_len {
         let d = sched.scratch_duel[i]
         let d64: u64 = int.widen(d.entity_id)
@@ -606,6 +635,18 @@ pub fn viewer_target_interp_delay_ticks(sched: PriorityScheduler, viewer: u16, t
             q8 / 256.0
         },
         None => 2.0
+    }
+}
+
+/// Whether `target` was in `viewer`'s scope at the last `schedule_viewer_tick` for `viewer`.
+pub fn entity_in_scope(sched: PriorityScheduler, viewer: u16, target: u16) -> bool noalloc {
+    let pi = match sched_pair(sched, viewer, target) {
+        Some(p) => p,
+        None => return false
+    }
+    match columns.get(sched.slots, pi) {
+        Some(slot) => (slot.flags & types.SLOT_IN_SCOPE) != 0u8,
+        None => false
     }
 }
 

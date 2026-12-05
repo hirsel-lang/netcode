@@ -55,7 +55,15 @@ same per-viewer snapshots as one full-range server.
 - **Per-Entity Baselines (`baseline`)**: shared 64-tick world ring,
   per-(viewer, entity) acknowledged baselines, 64-packet sent manifests with
   eviction guards, and client 4-slot baseline rings with targeted NACK
-  `FullState` recovery (no whole-world keyframe storms).
+  `FullState` recovery (no whole-world keyframe storms). Netcode owns removal:
+  when an entity the client may still hold is despawned or leaves the viewer's
+  scope, the snapshot writer sends `DELTA_REMOVE` for it after the aged tier and
+  ahead of the other records, and keeps resending it until the client
+  acknowledges a snapshot carrying it. A stale state acknowledgement never
+  reinstalls the baseline. On receipt the client deletes the entity's baselines
+  and interpolation samples (`baseline.remove_client_entity` with the snapshot
+  tick, so a newer reappearance survives). A returning entity is sent as a full
+  state. Game code only despawns or de-scopes the entity; nothing hides by age.
 - **Prediction & Rollback (`predict`)**: deterministic fixed-tick entity and
   vehicle simulation, 64-tick rollback history, camera-safe exponential visual
   correction, 3-role vehicle seat/turret reconciliation with timeline switch

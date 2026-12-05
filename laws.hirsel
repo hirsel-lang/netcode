@@ -1321,12 +1321,18 @@ fn ref_write_prefix(mut w: bitpack.Writer, r: transport.NetServer, local: u64, s
     Ok(())
 }
 
+type RefRecord {
+    cand: priority.RankedEntity,
+    removal: bool
+}
+
 type RefSnapshot {
     seq: u32,
     plain: Bytes,
     chosen: u64,
     // A candidate did not fit and a later one did: the greedy kept scanning past an overflow.
-    skipped_then_kept: bool
+    skipped_then_kept: bool,
+    removals: u64
 }
 
 fn ref_record_mode(r: transport.NetServer, client_id: u16, cand: priority.RankedEntity) -> (u8, u8,
@@ -1346,7 +1352,8 @@ fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
     own: types.OwnPlayerState, ks: List[priority.EntityKinematics], count: u64,
     trailer_bytes: u64) -> Result[RefSnapshot, types.WireError] {
     let local: u64 = int.widen(client_id)
-    let none = RefSnapshot(seq: 0u32, plain: list.new(), chosen: 0u64, skipped_then_kept: false)
+    let none = RefSnapshot(seq: 0u32, plain: list.new(), chosen: 0u64, skipped_then_kept: false,
+        removals: 0u64)
     if !r.peers[local].active {
         return Ok(none)
     }
@@ -1380,55 +1387,91 @@ fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
     if (used + 7u64) / 8u64 + types.OUTER_HEADER_BYTES + types.AEAD_TAG_BYTES > wire_cap {
         return Error(Oversize)
     }
-    let mut kept: List[priority.RankedEntity] = list.new()
+    // Record order: the aged tier, then removals, then the rest of the selection. The law
+    // keeps entities `0..count` active and visible, so viewer 0's scope is `1..count`.
+    let aged = order.min(r.scheduler.aged_selected, sel_len)
+    let rbits = wire.removal_record_bits(r.config.max_entities)
+    let mut kept: List[RefRecord] = list.new()
     let mut skipped = false
     let mut skipped_then_kept = false
-    for i in 0u64 .. sel_len {
-        if list.len(kept) >= r.baselines.max_per_pkt {
-            break
-        }
-        let cand = r.scheduler.scratch_selected[i]
-        let Some(cur) = baseline.get_world_entity(r.world_ring, r.server_tick,
-            cand.entity_id) else {
+    let mut removals: u64 = 0u64
+    for phase in 0u64 .. 3u64 {
+        if phase == 1u64 {
+            for e in 0u64 .. r.config.max_entities {
+                if list.len(kept) >= r.baselines.max_per_pkt || used + rbits > max_bits {
+                    break
+                }
+                let eid: u16 = int.truncate(e)
+                let in_scope = e >= 1u64 && e < count
+                if !in_scope && baseline.client_may_hold(r.baselines, client_id, eid) {
+                    list.push(mut kept, RefRecord(
+                        cand: priority.RankedEntity(score: 0u32, entity_id: eid, is_duel: false),
+                        removal: true))
+                    used += rbits
+                    removals += 1u64
+                }
+            }
             continue
         }
-        let (mode, tag, base) = ref_record_mode(r, client_id, cand)
-        let mut mw = bitpack.writer()
-        wire.write_entity_record(mut mw, r.config.max_entities, cand.entity_id, mode, tag, cur,
-            base)?
-        let bits = bitpack.bits_written(mw)
-        if used + bits <= max_bits {
-            list.push(mut kept, cand)
-            used += bits
-            if skipped {
-                skipped_then_kept = true
-            }
+        let (from, to) = if phase == 0u64 {
+            (0u64, aged)
         } else {
-            skipped = true
+            (aged, sel_len)
+        }
+        for i in from .. to {
+            if list.len(kept) >= r.baselines.max_per_pkt {
+                break
+            }
+            let cand = r.scheduler.scratch_selected[i]
+            let Some(cur) = baseline.get_world_entity(r.world_ring, r.server_tick,
+                cand.entity_id) else {
+                continue
+            }
+            let (mode, tag, base) = ref_record_mode(r, client_id, cand)
+            let mut mw = bitpack.writer()
+            wire.write_entity_record(mut mw, r.config.max_entities, cand.entity_id, mode, tag, cur,
+                base)?
+            let bits = bitpack.bits_written(mw)
+            if used + bits <= max_bits {
+                list.push(mut kept, RefRecord(cand, removal: false))
+                used += bits
+                if skipped {
+                    skipped_then_kept = true
+                }
+            } else {
+                skipped = true
+            }
         }
     }
     let chosen = list.len(kept)
     let mut w = bitpack.writer()
     ref_write_prefix(mut w, r, local, seq, ack_hdr, own, avg_q4, starved_bits, duel_len, ch0_count,
         ch1_active, int.truncate(chosen))?
+    let blank = types.empty_entity_state()
     for i in 0u64 .. chosen {
-        let cand = kept[i]
+        let rec = kept[i]
+        if rec.removal {
+            wire.write_entity_record(mut w, r.config.max_entities, rec.cand.entity_id,
+                types.DELTA_REMOVE, 0u8, blank, blank)?
+            continue
+        }
         let cur = option.unwrap(
-            baseline.get_world_entity(r.world_ring, r.server_tick, cand.entity_id))
-        let (mode, tag, base) = ref_record_mode(r, client_id, cand)
-        wire.write_entity_record(mut w, r.config.max_entities, cand.entity_id, mode, tag, cur,
+            baseline.get_world_entity(r.world_ring, r.server_tick, rec.cand.entity_id))
+        let (mode, tag, base) = ref_record_mode(r, client_id, rec.cand)
+        wire.write_entity_record(mut w, r.config.max_entities, rec.cand.entity_id, mode, tag, cur,
             base)?
     }
     let plain = bitpack.finish(take w)
     if types.OUTER_HEADER_BYTES + list.len(plain) + types.AEAD_TAG_BYTES > wire_cap {
         return Error(Oversize)
     }
-    Ok(RefSnapshot(seq, plain: take plain, chosen, skipped_then_kept))
+    Ok(RefSnapshot(seq, plain: take plain, chosen, skipped_then_kept, removals))
 }
 
 /// Snapshot law: the single-pass builder's payload is byte-equal to the reference greedy
 /// above, across random candidate sets (entity counts, boosts, acked and unacked baselines),
-/// random datagram budgets, token-bucket budgets, and Ch 0 / Ch 1 load.
+/// the removals a shrinking entity count causes, random datagram budgets, token-bucket
+/// budgets, and Ch 0 / Ch 1 load.
 /// Catches: a rollback that leaves stray bits or drops the partial byte, a wrong
 /// `min_entity_record_bits` that stops scanning while a candidate still fits, a mis-patched
 /// entity count, or a candidate marked sent although it was rolled back.
@@ -1443,6 +1486,7 @@ fn law_single_pass_snapshot_matches_reference_greedy() -> Result[(), ()] {
     let mut compared: u64 = 0u64
     let mut mismatched: u64 = 0u64
     let mut rollbacks_seen: u64 = 0u64
+    let mut removals_seen: u64 = 0u64
     let mut ev_seq: u16 = 1u16
     let still = make_bot_kinematics(cfg.max_entities, cfg.max_entities, 1u32)
     for tick in 1u32 ..= 400u32 {
@@ -1508,6 +1552,7 @@ fn law_single_pass_snapshot_matches_reference_greedy() -> Result[(), ()] {
                 if rs.skipped_then_kept {
                     rollbacks_seen += 1u64
                 }
+                removals_seen += rs.removals
                 let same = if plain_len == 0u64 {
                     list.len(rs.plain) == 0u64
                 } else {
@@ -1527,7 +1572,7 @@ fn law_single_pass_snapshot_matches_reference_greedy() -> Result[(), ()] {
             }
         }
     }
-    holds(mismatched == 0u64 && compared >= 300u64 && rollbacks_seen > 0u64)
+    holds(mismatched == 0u64 && compared >= 300u64 && rollbacks_seen > 0u64 && removals_seen > 0u64)
 }
 
 /// Age-bound law: 50 entities at maximum boost (fired or damaged and vehicle-changed) every
@@ -2834,4 +2879,338 @@ fn law_remote_pose_wire_removal() -> Result[(), ()] {
         }
     }
     Ok(())
+}
+
+// Removal laws. The protocol: the server sends DELTA_REMOVE for an entity the client may
+// hold once it is despawned (inactive) or out of the viewer's scope, resends it in every
+// snapshot until the client acknowledges one that carries it, and sends the entity's next
+// appearance as a full state. The client deletes the entity's baseline and interpolation
+// state on the removal.
+const RM_E: u16 = 5u16
+
+fn removal_config() -> types.NetConfig {
+    let mut cfg = test_config_254()
+    cfg.max_entities = 16u64
+    cfg.downlink_bps = 8000000u64
+    cfg.burst_cap_bytes = 1000000u64
+    cfg
+}
+
+fn removal_addr() -> Addr {
+    Addr(ip: net.LOCALHOST_V4, port: 56000u16)
+}
+
+fn removal_now(tick: u32) -> u64 {
+    let t64: u64 = int.widen(tick)
+    t64 * 16666667u64
+}
+
+/// The state the law gives entity `RM_E` on `tick`, shifted `shift_mm` along x.
+fn removal_state(tick: u32, shift_mm: i32) -> types.NetEntityState {
+    let n = removal_config().max_entities
+    let ks = make_bot_kinematics(n, n, tick)
+    let e: u64 = int.widen(RM_E)
+    let mut st = entity_state_from_kin(ks[e], tick)
+    st.pos_x_mm += shift_mm
+    st
+}
+
+/// Write `tick`'s world: every entity is active and written, except that `RM_E` is inactive
+/// and unwritten while `!present`, and sits `shift_mm` along x from its path.
+fn removal_world(mut srv: transport.NetServer, tick: u32, present: bool, shift_mm: i32) -> List[
+    priority.EntityKinematics] {
+    srv.server_tick = tick
+    let n = srv.config.max_entities
+    let e: u64 = int.widen(RM_E)
+    let mut ks = make_bot_kinematics(n, n, tick)
+    ks[e].active = present
+    baseline.begin_world_tick(mut srv.world_ring, tick)
+    for i in 0u64 .. n {
+        if i == e {
+            if present {
+                baseline.set_world_entity(mut srv.world_ring, tick, RM_E,
+                    removal_state(tick, shift_mm))
+            }
+        } else {
+            baseline.set_world_entity(mut srv.world_ring, tick, int.truncate(i),
+                entity_state_from_kin(ks[i], tick))
+        }
+    }
+    take ks
+}
+
+/// Fog of War matrix for viewer 0 that shows every entity, except `RM_E` while `hidden`.
+fn removal_vis(n: u64, hidden: bool) -> List[u64] {
+    let words = (n + 63u64) >> 6u64
+    let mut vis: List[u64] = list.with_capacity(n * words)
+    list.fill(mut vis, n * words, 0xFFFF_FFFF_FFFF_FFFFu64)
+    if hidden {
+        let e: u64 = int.widen(RM_E)
+        vis[e >> 6u64] = vis[e >> 6u64] & ~(1u64 << (e & 63u64))
+    }
+    take vis
+}
+
+/// Decode the entity records of a snapshot payload, against the client's held baselines.
+fn decode_records(plain: Bytes, seq: u32, held: baseline.ClientBaselines) -> List[
+    types.SnapshotEntityRecord] {
+    let mut r = bitpack.reader(plain)
+    let _ = result.unwrap(wire.read_ack_header(mut r, seq))
+    let hdr = result.unwrap(wire.read_snapshot_header(mut r))
+    let _ = result.unwrap(wire.read_own_player_state(mut r))
+    let ch0 = result.unwrap(
+        wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64)))
+    let has_ch1 = result.unwrap(
+        wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64)))
+    for _ in 0u64 .. ch0 {
+        let _ = result.unwrap(wire.read_control_event(mut r))
+    }
+    if has_ch1 != 0u64 {
+        let _ = result.unwrap(wire.read_block_fragment(mut r))
+    }
+    let count: u64 = int.widen(hdr.entity_count)
+    let mut recs: List[types.SnapshotEntityRecord] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let (rec, _) = result.unwrap(wire.read_entity_record(mut r, held))
+        list.push(mut recs, rec)
+    }
+    take recs
+}
+
+/// The delta mode of `RM_E`'s record in `recs`, or `None` when the snapshot omits it.
+fn removal_mode(recs: List[types.SnapshotEntityRecord]) -> Option[u8] {
+    for rec in recs {
+        if rec.entity_id == RM_E {
+            return Some(rec.delta_mode)
+        }
+    }
+    None
+}
+
+/// The client's input for this tick, built and sealed by the client; the server ingests it
+/// (and with it the client's ACK window) only when `delivered`.
+fn removal_input(mut cli: transport.NetClient, mut c_seal: packet.Sealer,
+    mut srv: transport.NetServer, s_open: packet.Opener, now_ns: u64, delivered: bool) {
+    let cmd = types.empty_input_cmd(cli.client_tick + 1u32)
+    let (cseq, _) = result.unwrap(
+        transport.client_step_and_build_input(mut cli, now_ns, cmd, 2u8, 0u8, no_predict))
+    let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, cseq))
+    if delivered {
+        let mut plain: Bytes = list.with_capacity(srv.config.max_datagram_bytes)
+        let (hdr, _) = result.unwrap(wire.open_packet(s_open, mut srv.peers[0].replay,
+            srv.config.max_datagram_bytes, cli.scratch.sealed, b"", mut plain))
+        let _ = result.unwrap(transport.server_handle_input_payload(mut srv, 0u16, hdr,
+            removal_addr(), now_ns, plain))
+    }
+}
+
+/// Build and seal viewer 0's snapshot. Returns the sealed datagram and its decoded records.
+fn removal_snapshot(mut srv: transport.NetServer, mut s_seal: packet.Sealer, now_ns: u64, ks: List[
+    priority.EntityKinematics], vis: List[u64], use_fow: bool, held: baseline.ClientBaselines) -> (
+    Bytes, List[types.SnapshotEntityRecord]) {
+    let n = srv.config.max_entities
+    let (seq, plain_len, _) = result.unwrap(transport.server_build_snapshot_plain(mut srv, 0u16,
+        now_ns, types.empty_own_player_state(), ks, vis, use_fow, n))
+    assert(plain_len > 0u64)
+    let recs = decode_records(srv.scratch.plain, seq, held)
+    let _ = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq))
+    (clone(srv.scratch.sealed), take recs)
+}
+
+fn removal_deliver(mut cli: transport.NetClient, c_open: packet.Opener, sealed: Bytes,
+    now_ns: u64) {
+    let mut plain: Bytes = list.with_capacity(cli.config.max_datagram_bytes)
+    let (hdr, _) = result.unwrap(wire.open_packet(c_open, mut cli.replay,
+        cli.config.max_datagram_bytes, sealed, b"", mut plain))
+    let _ = result.unwrap(transport.client_handle_snapshot_payload(mut cli, hdr.pkt_seq, now_ns +
+        20000000u64, plain, no_reconcile))
+}
+
+/// Whether the client still holds `RM_E`: a baseline in scope or a pose its sampler draws.
+fn client_holds(cli: transport.NetClient, tick: u32) -> bool {
+    let e: u64 = int.widen(RM_E)
+    let t: f64 = float.from_int(tick)
+    cli.baselines.entities[e].in_scope || option.is_some(
+        predict.sample_remote_pose(cli.remotes[e], t))
+}
+
+/// Whether the client holds exactly one sample of `RM_E`, equal to `want`, as its only
+/// baseline state: the entity reappeared with no pose left over from its earlier lifetime.
+fn client_holds_only(cli: transport.NetClient, tick: u32, want: types.NetEntityState) -> bool {
+    let e: u64 = int.widen(RM_E)
+    let slot = cli.baselines.entities[e]
+    let rb = cli.remotes[e]
+    slot.in_scope && slot.latest_tick == tick && slot.latest_state == want && rb.count == 1u8 &&
+        rb.states[0u64] == want
+}
+
+/// Removal law 1 (despawn): the first snapshot after a despawn carries `DELTA_REMOVE`, the
+/// client drops the entity on it and never holds it again, and once the client acknowledged
+/// the removal the server sends no further record for the entity.
+/// Catches: a server that never emits a removal, so the client draws the last pose forever;
+/// a removal resent forever after its acknowledgement.
+@test
+fn law_despawn_removes_entity_on_client() -> Result[(), ()] {
+    let cfg = removal_config()
+    let mut srv = full_server(cfg, 31u64, 32u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let (take c_seal_r, take c_open, take s_seal_r, take s_open) = result.unwrap(
+        wire.make_token_crypto_pair(b"removal-despawn"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let no_vis: List[u64] = list.new()
+    let mut ok = true
+    for tick in 1u32 ..= 40u32 {
+        let now_ns = removal_now(tick)
+        removal_input(mut cli, mut c_seal, mut srv, s_open, now_ns, true)
+        let present = tick <= 10u32
+        let ks = removal_world(mut srv, tick, present, 0i32)
+        let (sealed, recs) = removal_snapshot(mut srv, mut s_seal, now_ns, ks, no_vis, false,
+            cli.baselines)
+        let mode = removal_mode(recs)
+        // Tick 11 is the first snapshot after the despawn; its ACK reaches the server on 12.
+        let want_mode = if present {
+            option.is_some(mode) && mode != Some(types.DELTA_REMOVE)
+        } else if tick == 11u32 {
+            mode == Some(types.DELTA_REMOVE)
+        } else {
+            option.is_none(mode)
+        }
+        removal_deliver(mut cli, c_open, sealed, now_ns)
+        if !want_mode || client_holds(cli, tick) != present {
+            ok = false
+        }
+    }
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
+    holds(ok)
+}
+
+/// Removal law 2 (scope exit and re-entry): an entity hidden by Fog of War is removed with
+/// the first snapshot after it leaves scope and stays absent while it moves out of sight; when
+/// it re-enters, its record is a full state and the client holds only the new pose.
+/// Catches: an out-of-scope entity frozen at its last pose; a re-entry sent as a delta against
+/// a baseline the client deleted; a stale pose from the earlier lifetime left to interpolate.
+@test
+fn law_scope_exit_removes_and_reentry_is_full() -> Result[(), ()] {
+    let cfg = removal_config()
+    let mut srv = full_server(cfg, 33u64, 34u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let (take c_seal_r, take c_open, take s_seal_r, take s_open) = result.unwrap(
+        wire.make_token_crypto_pair(b"removal-scope"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let mut ok = true
+    for tick in 1u32 ..= 26u32 {
+        let now_ns = removal_now(tick)
+        removal_input(mut cli, mut c_seal, mut srv, s_open, now_ns, true)
+        let hidden = tick >= 11u32 && tick <= 20u32
+        let shift: i32 = if tick >= 11u32 {
+            40000i32
+        } else {
+            0i32
+        }
+        let ks = removal_world(mut srv, tick, true, shift)
+        let vis = removal_vis(cfg.max_entities, hidden)
+        let (sealed, recs) = removal_snapshot(mut srv, mut s_seal, now_ns, ks, vis, true,
+            cli.baselines)
+        let mode = removal_mode(recs)
+        let want_mode = if tick == 11u32 {
+            mode == Some(types.DELTA_REMOVE)
+        } else if hidden {
+            option.is_none(mode)
+        } else if tick == 1u32 || tick == 21u32 {
+            mode == Some(types.DELTA_FULL_STATE)
+        } else {
+            option.is_some(mode) && mode != Some(types.DELTA_REMOVE)
+        }
+        removal_deliver(mut cli, c_open, sealed, now_ns)
+        let held_ok = if hidden {
+            !client_holds(cli, tick)
+        } else if tick == 21u32 {
+            client_holds_only(cli, tick, removal_state(tick, shift))
+        } else {
+            client_holds(cli, tick)
+        }
+        if !want_mode || !held_ok {
+            ok = false
+        }
+    }
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
+    holds(ok)
+}
+
+/// Removal law 3 (loss): the client's ACKs of two pre-despawn state snapshots are held back,
+/// the first snapshot carrying the removal is dropped, and the resent removal arrives. One
+/// input then acknowledges the removal and the two older state snapshots in the same window.
+/// The entity disappears and stays gone, and when it respawns the server sends a full state,
+/// never a delta against the stale pre-despawn baseline.
+/// Catches: a removal sent once and lost; a late or same-window ACK of a pre-removal snapshot
+/// reinstalling the deleted baseline, so the respawn decodes against a state the client
+/// deleted (or a NACK round trip leaves it missing).
+@test
+fn law_lost_removal_is_resent_and_never_resurrects() -> Result[(), ()] {
+    let cfg = removal_config()
+    let mut srv = full_server(cfg, 35u64, 36u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let (take c_seal_r, take c_open, take s_seal_r, take s_open) = result.unwrap(
+        wire.make_token_crypto_pair(b"removal-loss"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let no_vis: List[u64] = list.new()
+    let mut ok = true
+    for tick in 1u32 ..= 30u32 {
+        let now_ns = removal_now(tick)
+        // Inputs of ticks 11..14 are lost, so the ACKs of state snapshots 11 and 12 first
+        // reach the server on tick 15, in the same window as the ACK of removal snapshot 14.
+        let input_arrives = tick <= 10u32 || tick >= 15u32
+        removal_input(mut cli, mut c_seal, mut srv, s_open, now_ns, input_arrives)
+        let present = tick <= 12u32 || tick >= 25u32
+        let shift: i32 = if tick >= 25u32 {
+            -30000i32
+        } else {
+            0i32
+        }
+        let ks = removal_world(mut srv, tick, present, shift)
+        let (sealed, recs) = removal_snapshot(mut srv, mut s_seal, now_ns, ks, no_vis, false,
+            cli.baselines)
+        let mode = removal_mode(recs)
+        let want_mode = if tick == 13u32 || tick == 14u32 {
+            mode == Some(types.DELTA_REMOVE)
+        } else if tick == 1u32 || tick == 25u32 {
+            mode == Some(types.DELTA_FULL_STATE)
+        } else if present {
+            option.is_some(mode) && mode != Some(types.DELTA_REMOVE)
+        } else {
+            option.is_none(mode)
+        }
+        if tick != 13u32 {
+            removal_deliver(mut cli, c_open, sealed, now_ns)
+        }
+        let held_ok = if tick == 13u32 {
+            client_holds(cli, tick)
+        } else if !present {
+            !client_holds(cli, tick)
+        } else if tick == 25u32 {
+            client_holds_only(cli, tick, removal_state(tick, shift))
+        } else {
+            client_holds(cli, tick)
+        }
+        if !want_mode || !held_ok {
+            ok = false
+        }
+    }
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
+    holds(ok)
 }
