@@ -173,6 +173,8 @@ pub const MODEL_BOOL_FLAG: u16 = 39
 
 pub const MODEL_DUEL_RANK: u16 = 40
 
+pub const MODEL_LIFE_GEN: u16 = 41
+
 /// Caller-supplied configuration governing capacity, budgets, scheduling, rewind, and visibility.
 pub type NetConfig: key + send + cross {
     max_entities: u64,
@@ -367,16 +369,19 @@ pub fn empty_block_fragment() -> BlockFragment noalloc {
     BlockFragment(block_id: 0, frag_idx: 0, frag_count: 0, payload_len: 0, payload: [0u8; 240])
 }
 
-/// Decoded single entity record inside a snapshot packet.
+/// Decoded single entity record inside a snapshot packet. `life` is the entity's life
+/// generation for this viewer, carried only by `DELTA_FULL_STATE` records (0 otherwise): the
+/// server advances it, wrapping, each time the entity enters the viewer's scope anew.
 pub type SnapshotEntityRecord: key + send + cross {
     entity_id: u16,
     delta_mode: u8,
     base_tick_tag: u8,
+    life: u8,
     state: NetEntityState
 }
 
 pub fn empty_snapshot_entity_record() -> SnapshotEntityRecord noalloc {
-    SnapshotEntityRecord(entity_id: 0, delta_mode: DELTA_REMOVE, base_tick_tag: 0,
+    SnapshotEntityRecord(entity_id: 0, delta_mode: DELTA_REMOVE, base_tick_tag: 0, life: 0,
         state: empty_entity_state())
 }
 

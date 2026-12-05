@@ -77,6 +77,12 @@ pub fn get_world_entity(ring: WorldSnapshotRing, tick: u32, entity_id: u16) -> O
 /// Sending a removal deletes the acknowledged baseline and records its tick in
 /// `removal_ticks`; an ACK of a state record sent at or before that tick installs nothing, so
 /// a late or same-window ACK cannot resurrect the deleted baseline.
+///
+/// Life generation: `lives` holds the generation of the pair's current lifetime, carried by
+/// its full state records. A state record starts a new lifetime, and advances the generation
+/// (wrapping), when the client cannot hold the entity (`held` is clear) or a removal was sent
+/// after the pair's newest state record, acknowledged or not. A NACK resync or a full state
+/// sent before the first ACK keeps the generation.
 pub type ServerBaselines: send {
     max_entities: u64,
     max_per_pkt: u64,
@@ -89,6 +95,7 @@ pub type ServerBaselines: send {
     state_ticks: List[u32],
     removal_sent: List[u8],
     removal_ticks: List[u32],
+    lives: List[u8],
     manifests: List[SentManifestMeta],
     manifest_ids: List[u16],
     // 1 where the matching `manifest_ids` entry is a removal rather than a state record.
@@ -118,6 +125,8 @@ pub fn new_server_baselines(cfg: types.NetConfig, viewers: types.ViewerSlice) ->
     list.fill(mut removal_sent, pairs, 0u8)
     let mut removal_ticks: List[u32] = list.with_capacity(pairs)
     list.fill(mut removal_ticks, pairs, 0u32)
+    let mut lives: List[u8] = list.with_capacity(pairs)
+    list.fill(mut lives, pairs, 0u8)
     let man_total = types.slice_len(viewers) * types.RING_SIZE
     let mut manifests: List[SentManifestMeta] = list.with_capacity(man_total)
     list.fill(mut manifests, man_total, empty_sent_manifest_meta())
@@ -129,7 +138,7 @@ pub fn new_server_baselines(cfg: types.NetConfig, viewers: types.ViewerSlice) ->
     Ok(ServerBaselines(max_entities: n, max_per_pkt: per_pkt, viewers,
         acked_states: take acked_states, acked_ticks: take acked_ticks, has_acked: take has_acked,
         force_full: take force_full, held: take held, state_ticks: take state_ticks,
-        removal_sent: take removal_sent, removal_ticks: take removal_ticks,
+        removal_sent: take removal_sent, removal_ticks: take removal_ticks, lives: take lives,
         manifests: take manifests, manifest_ids: take manifest_ids,
         manifest_removals: take manifest_removals))
 }
@@ -147,6 +156,8 @@ pub fn manifest_index(b: ServerBaselines, viewer: u16, seq: u32) -> Option[u64] 
     Some(local * types.RING_SIZE + (s64 & types.RING_MASK))
 }
 
+/// Forget every pair of `viewer`. The life generations stay, so each entity's next state
+/// record starts a lifetime whose generation differs from the one before the reset.
 pub fn reset_viewer_baselines(mut b: ServerBaselines, viewer: u16) noalloc {
     let local = match types.slice_local(b.viewers, viewer) {
         Some(l) => l,
@@ -234,10 +245,37 @@ fn record_manifest_entry(mut b: ServerBaselines, viewer: u16, seq: u32, entity: 
     Some(pair_index(b.max_entities, local, entity))
 }
 
+fn starts_life(b: ServerBaselines, pi: u64) -> bool noalloc {
+    b.held[pi] == 0u8 || (b.removal_sent[pi] != 0u8 && b.removal_ticks[pi] >= b.state_ticks[pi])
+}
+
+/// The life generation `viewer`'s next state record for `entity` carries: the current one, or
+/// the next (wrapping) when that record starts a new lifetime. Reads only; `record_sent_entity`
+/// commits it.
+pub fn record_life(b: ServerBaselines, viewer: u16, entity: u16) -> u8 noalloc {
+    let Some(local) = types.slice_local(b.viewers, viewer) else {
+        return 0u8
+    }
+    let e64: u64 = int.widen(entity)
+    if e64 >= b.max_entities {
+        return 0u8
+    }
+    let pi = pair_index(b.max_entities, local, entity)
+    if starts_life(b, pi) {
+        int.wrapping_add(b.lives[pi], 1u8)
+    } else {
+        b.lives[pi]
+    }
+}
+
 /// Record a state record for `entity` in packet `seq`: from now on the client may hold it.
+/// Commits the life generation `record_life` gave the record.
 pub fn record_sent_entity(mut b: ServerBaselines, viewer: u16, seq: u32, entity: u16) noalloc {
     if let Some(pi) = record_manifest_entry(mut b, viewer, seq, entity, false) {
         let mi = option.unwrap(manifest_index(b, viewer, seq))
+        if starts_life(b, pi) {
+            b.lives[pi] = int.wrapping_add(b.lives[pi], 1u8)
+        }
         b.held[pi] = 1u8
         b.state_ticks[pi] = b.manifests[mi].sent_tick
     }

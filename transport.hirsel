@@ -315,8 +315,9 @@ fn emit_state_records(mut srv: NetServer, mut w: bitpack.Writer, mut cur: Entity
         } else {
             types.DELTA_FROM_ACKED
         }
-        wire.write_entity_record(mut w, srv.config.max_entities, eid, mode, base_tag, cur_state,
-            base_st)?
+        let life = baseline.record_life(srv.baselines, client_id, eid)
+        wire.write_entity_record(mut w, srv.config.max_entities, eid, mode, base_tag, life,
+            cur_state, base_st)?
         if cur.base_bits + bitpack.bits_written(w) > max_plain_bits {
             let blank = bitpack.writer()
             let full = replace(mut w, take blank)
@@ -349,8 +350,8 @@ fn emit_removals(mut srv: NetServer, mut w: bitpack.Writer, mut cur: EntityCurso
             srv.scheduler, client_id, eid) {
             continue
         }
-        wire.write_entity_record(mut w, srv.config.max_entities, eid, types.DELTA_REMOVE, 0u8, none,
-            none)?
+        wire.write_entity_record(mut w, srv.config.max_entities, eid, types.DELTA_REMOVE, 0u8, 0u8,
+            none, none)?
         baseline.record_sent_removal(mut srv.baselines, client_id, seq, eid)
         cur.chosen += 1u64
     }
@@ -658,15 +659,17 @@ pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: 
             cli.remotes[ei] = rb
         } else if predict.remote_tick_retired(cli.remotes[ei], snap_hdr.server_tick) {
             // A reordered record from an earlier lifetime (before an applied removal or a newer
-            // full state): neither commit it as a baseline nor ask the server to resend it.
+            // lifetime's full state): neither commit it as a baseline nor ask the server to
+            // resend it.
             continue
         } else if base_ok {
             baseline.commit_client_entity(mut cli.baselines, snap_hdr.server_tick, rec.entity_id,
                 rec.state)
             let mut rb = cli.remotes[ei]
             if rec.delta_mode == types.DELTA_FULL_STATE {
-                // A full record starts a new lifetime, whether or not a removal arrived first.
-                predict.begin_remote_life(mut rb, snap_hdr.server_tick)
+                // A new life generation starts a new lifetime, whether or not a removal
+                // arrived first; a resync of the held one keeps the samples.
+                predict.note_remote_life(mut rb, snap_hdr.server_tick, rec.life)
             }
             predict.push_remote_sample(mut rb, snap_hdr.server_tick, rec.state, rec.delta_mode ==
                 types.DELTA_DUEL_FROM_ACKED)

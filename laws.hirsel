@@ -224,8 +224,8 @@ fn law_codec_byte_exact_roundtrip() -> Result[(), ()] {
     for mode in 0u8 .. 4u8 {
         list.clear(mut buf)
         let mut w = bitpack.writer_on(take buf)
-        assert(is_ok(
-            wire.write_entity_record(mut w, cfg.max_entities, 7u16, mode, 42u8, cur_st, base_st)))
+        assert(is_ok(wire.write_entity_record(mut w, cfg.max_entities, 7u16, mode, 42u8, 255u8,
+            cur_st, base_st)))
         buf = bitpack.finish(take w)
         let mut r = bitpack.reader(buf)
         let (rec, found) = result.unwrap(wire.read_entity_record(mut r, cbase))
@@ -233,6 +233,12 @@ fn law_codec_byte_exact_roundtrip() -> Result[(), ()] {
         if mode != types.DELTA_REMOVE {
             assert(rec.state == cur_st)
         }
+        // Only a full state carries the life generation.
+        assert(rec.life == (if mode == types.DELTA_FULL_STATE {
+            255u8
+        } else {
+            0u8
+        }))
     }
     let mut frag0 = types.empty_block_fragment()
     frag0.block_id = 77u16
@@ -1329,7 +1335,7 @@ type RefSnapshot {
 }
 
 fn ref_record_mode(r: transport.NetServer, client_id: u16, cand: priority.RankedEntity) -> (u8, u8,
-    types.NetEntityState) {
+    u8, types.NetEntityState) {
     let (is_full, tag, base) = baseline.select_baseline(r.baselines, client_id, cand.entity_id)
     let mode: u8 = if is_full {
         types.DELTA_FULL_STATE
@@ -1338,7 +1344,7 @@ fn ref_record_mode(r: transport.NetServer, client_id: u16, cand: priority.Ranked
     } else {
         types.DELTA_FROM_ACKED
     }
-    (mode, tag, base)
+    (mode, tag, baseline.record_life(r.baselines, client_id, cand.entity_id), base)
 }
 
 fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
@@ -1420,10 +1426,10 @@ fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
                 cand.entity_id) else {
                 continue
             }
-            let (mode, tag, base) = ref_record_mode(r, client_id, cand)
+            let (mode, tag, life, base) = ref_record_mode(r, client_id, cand)
             let mut mw = bitpack.writer()
-            wire.write_entity_record(mut mw, r.config.max_entities, cand.entity_id, mode, tag, cur,
-                base)?
+            wire.write_entity_record(mut mw, r.config.max_entities, cand.entity_id, mode, tag, life,
+                cur, base)?
             let bits = bitpack.bits_written(mw)
             if used + bits <= max_bits {
                 list.push(mut kept, RefRecord(cand, removal: false))
@@ -1445,14 +1451,14 @@ fn reference_snapshot(mut r: transport.NetServer, client_id: u16, now_ns: u64,
         let rec = kept[i]
         if rec.removal {
             wire.write_entity_record(mut w, r.config.max_entities, rec.cand.entity_id,
-                types.DELTA_REMOVE, 0u8, blank, blank)?
+                types.DELTA_REMOVE, 0u8, 0u8, blank, blank)?
             continue
         }
         let cur = option.unwrap(
             baseline.get_world_entity(r.world_ring, r.server_tick, rec.cand.entity_id))
-        let (mode, tag, base) = ref_record_mode(r, client_id, rec.cand)
-        wire.write_entity_record(mut w, r.config.max_entities, rec.cand.entity_id, mode, tag, cur,
-            base)?
+        let (mode, tag, life, base) = ref_record_mode(r, client_id, rec.cand)
+        wire.write_entity_record(mut w, r.config.max_entities, rec.cand.entity_id, mode, tag, life,
+            cur, base)?
     }
     let plain = bitpack.finish(take w)
     if types.OUTER_HEADER_BYTES + list.len(plain) + types.AEAD_TAG_BYTES > wire_cap {
@@ -2811,8 +2817,10 @@ fn law_remote_pose_wrap() -> Result[(), ()] {
     Ok(())
 }
 
-/// A removal or a full state separates lifetimes through the authenticated snapshot path, even
-/// when reordered.
+/// A removal or a new life generation separates lifetimes through the authenticated snapshot
+/// path, even when reordered. Generations are the server's: ticks 10 and 11 are life 1 (11 a
+/// full state before the first ACK), the removal at 12 ends it, 14 and 15 are life 2, the
+/// removal at 16 ends that, and 18 is life 3.
 @test
 fn law_remote_pose_wire_removal() -> Result[(), ()] {
     let mut cfg = test_config_254()
@@ -2822,14 +2830,14 @@ fn law_remote_pose_wire_removal() -> Result[(), ()] {
         wire.make_token_crypto_pair(b"remote-pose-removal"))
     let mut sealer = take s_seal
     let mut packets: List[Bytes] = list.with_capacity(7u64)
-    for (counter, tick, mode, x_mm) in [
-        (1u64, 10u32, types.DELTA_FULL_STATE, 1000i32),
-        (2u64, 11u32, types.DELTA_FULL_STATE, 2000i32),
-        (3u64, 12u32, types.DELTA_REMOVE, 0i32),
-        (4u64, 14u32, types.DELTA_FULL_STATE, 14000i32),
-        (5u64, 15u32, types.DELTA_FULL_STATE, 15000i32),
-        (6u64, 16u32, types.DELTA_REMOVE, 0i32),
-        (7u64, 18u32, types.DELTA_FULL_STATE, 18000i32),
+    for (counter, tick, mode, life, x_mm) in [
+        (1u64, 10u32, types.DELTA_FULL_STATE, 1u8, 1000i32),
+        (2u64, 11u32, types.DELTA_FULL_STATE, 1u8, 2000i32),
+        (3u64, 12u32, types.DELTA_REMOVE, 0u8, 0i32),
+        (4u64, 14u32, types.DELTA_FULL_STATE, 2u8, 14000i32),
+        (5u64, 15u32, types.DELTA_FULL_STATE, 2u8, 15000i32),
+        (6u64, 16u32, types.DELTA_REMOVE, 0u8, 0i32),
+        (7u64, 18u32, types.DELTA_FULL_STATE, 3u8, 18000i32),
     ] {
         let seq: u32 = int.truncate(counter)
         let mut w = bitpack.writer_on(list.with_capacity(256u64))
@@ -2842,7 +2850,7 @@ fn law_remote_pose_wire_removal() -> Result[(), ()] {
             wire.write_sym(mut w, 0u64, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64)))
         result.unwrap(
             wire.write_sym(mut w, 0u64, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64)))
-        result.unwrap(wire.write_entity_record(mut w, cfg.max_entities, 1u16, mode, 0u8,
+        result.unwrap(wire.write_entity_record(mut w, cfg.max_entities, 1u16, mode, 0u8, life,
             remote_state_at_x(x_mm), types.empty_entity_state()))
         let plain = bitpack.finish(take w)
         let mut sealed: Bytes = list.with_capacity(cfg.max_datagram_bytes)
@@ -2854,7 +2862,9 @@ fn law_remote_pose_wire_removal() -> Result[(), ()] {
     let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
     let arrivals: Inline[(u64, u64, Option[f32]), 7] = [
         (0u64, 10000000u64, Some(1.0f32)),
-        (3u64, 20000000u64, Some(14.0f32)), // full state 14 starts a new lifetime, dropping 10
+        // Render time 13 lies between 10 and 14, but 14's life 2 drops life 1's tick 10, so
+        // the pose holds 14 rather than blending 1 + 13 * 0.75 = 10.75.
+        (3u64, 20000000u64, Some(14.0f32)),
         (2u64, 30000000u64, Some(14.0f32)), // late remove retains the newer lifetime
         (1u64, 40000000u64, Some(14.0f32)), // late state cannot resurrect the retired lifetime
         (5u64, 50000000u64, None),
@@ -3279,6 +3289,93 @@ fn law_lost_removal_then_return_starts_a_new_life() -> Result[(), ()] {
             }
         }
         if !want_mode || !held_ok {
+            ok = false
+        }
+    }
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
+    holds(ok)
+}
+
+/// `RM_E`'s state on `tick` in the resync law: a straight line along x at 0.1 m per tick
+/// (6 m/s at 60 Hz), so any pose between two of its states lies on `x = 0.1 * t`.
+fn resync_state(tick: u32) -> types.NetEntityState {
+    let t: i32 = int.truncate(tick)
+    let mut st = types.empty_entity_state()
+    st.pos_x_mm = t * 100i32
+    st
+}
+
+/// Removal law 5 (NACK resync keeps the lifetime): the inputs of ticks 11..17 are lost, so
+/// the server keeps deltas against snapshot 9 while the client's 4-slot ring moves past it.
+/// From tick 14 the client cannot decode the deltas and NACKs the entity; input 18 delivers
+/// the NACK, and snapshot 18 resyncs it with a full state carrying the life generation of the
+/// first one (tick 1), since the entity never left scope. The client keeps its samples up to
+/// tick 13 and interpolates across the resync: from tick 18 on, every pose sampled half a tick
+/// after the tick lies on the entity's line at the render time `t + 0.5 - delay`, bracketed
+/// by two distinct ticks.
+/// Catches: a client that starts a new lifetime on every full state, so a NACK resync (or a
+/// full state sent before the first ACK) drops the entity to one held sample and it stutters.
+@test
+fn law_nack_resync_keeps_interpolating() -> Result[(), ()] {
+    let cfg = removal_config()
+    let mut srv = full_server(cfg, 39u64, 40u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let (take c_seal_r, take c_open, take s_seal_r, take s_open) = result.unwrap(
+        wire.make_token_crypto_pair(b"removal-resync"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let no_vis: List[u64] = list.new()
+    let e: u64 = int.widen(RM_E)
+    let resync = 18u32
+    let mut first_life: Option[u8] = None
+    let mut ok = true
+    for tick in 1u32 ..= 30u32 {
+        let now_ns = removal_now(tick)
+        removal_input(mut cli, mut c_seal, mut srv, s_open, now_ns, tick < 11u32 || tick >= resync)
+        let ks = removal_world(mut srv, tick, true, 0i32)
+        baseline.set_world_entity(mut srv.world_ring, tick, RM_E, resync_state(tick))
+        let (sealed, recs) = removal_snapshot(mut srv, mut s_seal, now_ns, ks, no_vis, false,
+            cli.baselines)
+        let mode = removal_mode(recs)
+        let mut life: Option[u8] = None
+        for rec in recs {
+            if rec.entity_id == RM_E {
+                life = Some(rec.life)
+            }
+        }
+        if tick == 1u32 {
+            first_life = life
+        }
+        let want_mode = if tick == 1u32 {
+            mode == Some(types.DELTA_FULL_STATE)
+        } else if tick == resync {
+            mode == Some(types.DELTA_FULL_STATE) && option.is_some(life) && life == first_life
+        } else {
+            option.is_some(mode) && mode != Some(types.DELTA_REMOVE) && mode != Some(
+                types.DELTA_FULL_STATE)
+        }
+        let nacks_before = cli.nack_triggers
+        removal_deliver(mut cli, c_open, sealed, now_ns)
+        // Ticks 14..17 are the deltas against the evicted snapshot 9, and only those.
+        let nacked = cli.nack_triggers > nacks_before
+        let nack_ok = nacked == (tick >= 14u32 && tick < resync)
+        let pose_ok = if tick < resync {
+            true
+        } else {
+            let t: f64 = float.from_int(tick)
+            let delay: f64 = float.from_int(cli.remotes[e].interp_delay_q8)
+            let render_t = t + 0.5 - delay / 256.0
+            match predict.sample_remote_pose(cli.remotes[e], t + 0.5) {
+                Some(pose) => pose.lower_tick < pose.upper_tick && float.lt(
+                    float.abs(float.widen(pose.pos_x) - 0.1 * render_t), 0.0005),
+                None => false,
+            }
+        }
+        if !want_mode || !nack_ok || !pose_ok {
             ok = false
         }
     }

@@ -771,15 +771,19 @@ pub fn read_own_player_state(mut r: bitpack.Reader) -> Result[types.OwnPlayerSta
     Ok(own)
 }
 
+/// Write one entity record. `life` is written only for `DELTA_FULL_STATE`, as one wrapping
+/// byte: the client misreads a new lifetime as the same one only after missing a multiple of
+/// 256 consecutive lifetimes of one id, and a full record already spends over 100 bits.
 pub fn write_entity_record(mut w: bitpack.Writer, max_entities: u64, entity_id: u16, delta_mode: u8,
-    base_tick_tag: u8, cur: types.NetEntityState, base: types.NetEntityState) -> Result[(),
-    types.WireError] {
+    base_tick_tag: u8, life: u8, cur: types.NetEntityState, base: types.NetEntityState) -> Result[
+    (), types.WireError] {
     write_sym(mut w, int.widen(entity_id), m_entity_id(max_entities))?
     write_sym(mut w, int.widen(delta_mode & 3u8), m_u2(types.MODEL_DELTA_MODE))?
     if delta_mode == types.DELTA_REMOVE {
         return Ok(())
     }
     if delta_mode == types.DELTA_FULL_STATE {
+        write_sym(mut w, int.widen(life), m_u8(types.MODEL_LIFE_GEN))?
         write_sym_i32(mut w, cur.pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
         write_sym_i32(mut w, cur.pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
         write_sym_i32(mut w, cur.pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
@@ -908,10 +912,11 @@ pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBasel
     let entity_id: u16 = int.truncate(eid64)
     let delta_mode: u8 = int.truncate(read_sym(mut r, m_u2(types.MODEL_DELTA_MODE))?)
     if delta_mode == types.DELTA_REMOVE {
-        return Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8,
+        return Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8, life: 0u8,
             state: types.empty_entity_state()), true))
     }
     if delta_mode == types.DELTA_FULL_STATE {
+        let life: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_LIFE_GEN))?)
         let mut st = types.empty_entity_state()
         st.pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
         st.pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
@@ -931,8 +936,8 @@ pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBasel
         if (flags & 4u64) != 0u64 {
             st.event_seq_type = int.truncate(read_sym(mut r, m_u16(types.MODEL_EVENT_SEQ_TYPE))?)
         }
-        return Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8, state: st),
-            true))
+        return Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8, life,
+            state: st), true))
     }
     let base_tick_tag: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_BASE_TICK_TAG))?)
     let (found, base) = match baseline.find_client_baseline(baselines, entity_id, base_tick_tag) {
@@ -971,7 +976,8 @@ pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBasel
     if (mask & 64u64) != 0u64 {
         st.event_seq_type = int.truncate(read_sym(mut r, m_u16(types.MODEL_EVENT_SEQ_TYPE))?)
     }
-    Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag, state: st), found))
+    Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag, life: 0u8, state: st),
+        found))
 }
 
 pub fn write_control_event(mut w: bitpack.Writer, ev: types.ControlEvent) -> Result[(),

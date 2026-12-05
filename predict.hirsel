@@ -493,14 +493,16 @@ pub type RemoteInterpBuffer: send + cross {
     target_delay_q8: u16,
     cadence_q8: u16,
     last_server_tick: u32,
-    retired_through: Option[i64]
+    retired_through: Option[i64],
+    // Life generation of the newest full state record applied, if any.
+    life: Option[u8]
 }
 
 pub fn empty_remote_interp_buffer() -> RemoteInterpBuffer noalloc {
     RemoteInterpBuffer(ticks: [0i64; 8], states: [types.empty_entity_state(); 8], count: 0,
         in_duel_set: false, interp_delay_q8: priority.DELAY_Q8_DUEL,
         target_delay_q8: priority.DELAY_Q8_DUEL, cadence_q8: 256u16, last_server_tick: 0,
-        retired_through: None)
+        retired_through: None, life: None)
 }
 
 const TICK_PERIOD: i64 = 4294967296i64
@@ -590,10 +592,16 @@ pub fn retire_remote_samples(mut buf: RemoteInterpBuffer, server_tick: u32) noal
     }
 }
 
-/// Start a new lifetime at a full state record's `server_tick`: drop every sample older than
-/// it and exclude older samples that arrive later, so the sampler never blends across a
-/// removal the client may not have seen. Samples at or after `server_tick` stay.
-pkg fn begin_remote_life(mut buf: RemoteInterpBuffer, server_tick: u32) noalloc {
+/// Apply the life generation `life` of a full state record from `server_tick`. A generation
+/// other than the held one (or the first one) starts a new lifetime: drop every sample older
+/// than `server_tick` and exclude older samples that arrive later, so the sampler never blends
+/// across a removal the client may not have seen. The held generation (a NACK resync or a
+/// full state sent before the first ACK) keeps every sample.
+pkg fn note_remote_life(mut buf: RemoteInterpBuffer, server_tick: u32, life: u8) noalloc {
+    if buf.life == Some(life) {
+        return
+    }
+    buf.life = Some(life)
     if let Some(tick) = expand_remote_tick(buf, server_tick) {
         retire_through(mut buf, tick - 1i64)
     }
@@ -621,8 +629,8 @@ fn retire_through(mut buf: RemoteInterpBuffer, tick: i64) noalloc {
     }
 }
 
-/// Whether a sample from `server_tick` belongs to a lifetime that a removal or a newer full
-/// state record retired.
+/// Whether a sample from `server_tick` belongs to a lifetime that a removal or a newer
+/// lifetime's full state record retired.
 pub fn remote_tick_retired(buf: RemoteInterpBuffer, server_tick: u32) -> bool noalloc {
     let Some(retired) = buf.retired_through else {
         return false
