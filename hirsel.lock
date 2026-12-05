@@ -19,7 +19,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/netcode@1", LockRow(
             kind: Member(
-                version: "1.4.0",
+                version: "1.4.1",
                 dir: ".",
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/voxel@1", "std@1"],

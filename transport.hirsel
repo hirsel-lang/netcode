@@ -657,13 +657,17 @@ pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: 
             predict.retire_remote_samples(mut rb, snap_hdr.server_tick)
             cli.remotes[ei] = rb
         } else if predict.remote_tick_retired(cli.remotes[ei], snap_hdr.server_tick) {
-            // A reordered record from before a removal already applied: neither commit it as
-            // a baseline nor ask the server to resend it.
+            // A reordered record from an earlier lifetime (before an applied removal or a newer
+            // full state): neither commit it as a baseline nor ask the server to resend it.
             continue
         } else if base_ok {
             baseline.commit_client_entity(mut cli.baselines, snap_hdr.server_tick, rec.entity_id,
                 rec.state)
             let mut rb = cli.remotes[ei]
+            if rec.delta_mode == types.DELTA_FULL_STATE {
+                // A full record starts a new lifetime, whether or not a removal arrived first.
+                predict.begin_remote_life(mut rb, snap_hdr.server_tick)
+            }
             predict.push_remote_sample(mut rb, snap_hdr.server_tick, rec.state, rec.delta_mode ==
                 types.DELTA_DUEL_FROM_ACKED)
             cli.remotes[ei] = rb

@@ -2811,7 +2811,8 @@ fn law_remote_pose_wrap() -> Result[(), ()] {
     Ok(())
 }
 
-/// A removal separates lifetimes through the authenticated snapshot path, even when reordered.
+/// A removal or a full state separates lifetimes through the authenticated snapshot path, even
+/// when reordered.
 @test
 fn law_remote_pose_wire_removal() -> Result[(), ()] {
     let mut cfg = test_config_254()
@@ -2853,7 +2854,7 @@ fn law_remote_pose_wire_removal() -> Result[(), ()] {
     let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
     let arrivals: Inline[(u64, u64, Option[f32]), 7] = [
         (0u64, 10000000u64, Some(1.0f32)),
-        (3u64, 20000000u64, Some(10.75f32)),
+        (3u64, 20000000u64, Some(14.0f32)), // full state 14 starts a new lifetime, dropping 10
         (2u64, 30000000u64, Some(14.0f32)), // late remove retains the newer lifetime
         (1u64, 40000000u64, Some(14.0f32)), // late state cannot resurrect the retired lifetime
         (5u64, 50000000u64, None),
@@ -3196,6 +3197,86 @@ fn law_lost_removal_is_resent_and_never_resurrects() -> Result[(), ()] {
             client_holds_only(cli, tick, removal_state(tick, shift))
         } else {
             client_holds(cli, tick)
+        }
+        if !want_mode || !held_ok {
+            ok = false
+        }
+    }
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
+    holds(ok)
+}
+
+/// Removal law 4 (lost removal, early return): the only snapshot carrying the despawn's
+/// `DELTA_REMOVE` (tick 11) is dropped, and the entity is active again on tick 12, 40 m away,
+/// before the removal's resend. The ACKs of snapshots 12..14 are lost, so the server keeps
+/// sending full states until the ACK window of tick 16 installs one. From the re-entry record
+/// on, the client draws the entity only from samples of the new lifetime: every pose's
+/// bracket ticks are at or after tick 12, and its x lies inside the range the new lifetime's
+/// states span, never between the old pose and the new one.
+/// Catches: a client that blends samples from before an unseen removal into a returning
+/// entity's full state; a server that sends the return as a delta or keeps resending the
+/// removal of an entity that came back.
+@test
+fn law_lost_removal_then_return_starts_a_new_life() -> Result[(), ()] {
+    let cfg = removal_config()
+    let mut srv = full_server(cfg, 37u64, 38u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let (take c_seal_r, take c_open, take s_seal_r, take s_open) = result.unwrap(
+        wire.make_token_crypto_pair(b"removal-return"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let no_vis: List[u64] = list.new()
+    let e: u64 = int.widen(RM_E)
+    let reentry = 12u32
+    let shift = 40000i32
+    let mut ok = true
+    for tick in 1u32 ..= 30u32 {
+        let now_ns = removal_now(tick)
+        // The inputs of ticks 13..15 would acknowledge snapshots 12..14; they are lost.
+        removal_input(mut cli, mut c_seal, mut srv, s_open, now_ns, tick < 13u32 || tick > 15u32)
+        let present = tick != 11u32
+        let tick_shift: i32 = if tick >= reentry {
+            shift
+        } else {
+            0i32
+        }
+        let ks = removal_world(mut srv, tick, present, tick_shift)
+        let (sealed, recs) = removal_snapshot(mut srv, mut s_seal, now_ns, ks, no_vis, false,
+            cli.baselines)
+        let mode = removal_mode(recs)
+        let want_mode = if tick == 11u32 {
+            mode == Some(types.DELTA_REMOVE)
+        } else if tick == 1u32 || (tick >= reentry && tick <= 15u32) {
+            mode == Some(types.DELTA_FULL_STATE)
+        } else {
+            option.is_some(mode) && mode != Some(types.DELTA_REMOVE) && mode != Some(
+                types.DELTA_FULL_STATE)
+        }
+        if tick != 11u32 {
+            removal_deliver(mut cli, c_open, sealed, now_ns)
+        }
+        let held_ok = if tick < reentry {
+            client_holds(cli, tick)
+        } else {
+            let mut lo_x: f64 = 1000000.0
+            let mut hi_x: f64 = -1000000.0
+            for s in reentry ..= tick {
+                let x: f64 = float.from_int(removal_state(s, shift).pos_x_mm)
+                lo_x = float.min(lo_x, x / 1000.0)
+                hi_x = float.max(hi_x, x / 1000.0)
+            }
+            let t: f64 = float.from_int(tick)
+            let only = tick != reentry || client_holds_only(cli, tick, removal_state(tick, shift))
+            match predict.sample_remote_pose(cli.remotes[e], t) {
+                Some(pose) => only && pose.lower_tick >= reentry && pose.upper_tick >= reentry &&
+                    float.ge(float.widen(pose.pos_x), lo_x - 0.001) && float.le(
+                    float.widen(pose.pos_x), hi_x + 0.001),
+                None => false,
+            }
         }
         if !want_mode || !held_ok {
             ok = false

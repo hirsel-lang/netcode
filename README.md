@@ -63,7 +63,10 @@ same per-viewer snapshots as one full-range server.
   reinstalls the baseline. On receipt the client deletes the entity's baselines
   and interpolation samples (`baseline.remove_client_entity` with the snapshot
   tick, so a newer reappearance survives). A returning entity is sent as a full
-  state. Game code only despawns or de-scopes the entity; nothing hides by age.
+  state, and a full state starts a new lifetime on the client: it drops the
+  entity's interpolation samples from before the record's tick, so the sampler
+  never blends a returning entity with its old pose, even when the removal was
+  lost. Game code only despawns or de-scopes the entity; nothing hides by age.
 - **Prediction & Rollback (`predict`)**: deterministic fixed-tick entity and
   vehicle simulation, 64-tick rollback history, camera-safe exponential visual
   correction, 3-role vehicle seat/turret reconciliation with timeline switch
