@@ -6,7 +6,7 @@ on:
     branches: [main]
     tags: ['v*']
   schedule:
-    - cron: '0 2 * * *'
+    - cron: '50 2 * * *'
   workflow_dispatch:
 
 permissions:
@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@main
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@c80739d56db14466115377517ea348059ed8fb93
     with:
       allow: '{"io":"Net,Clock,Tasks","session":"Secret"}'
       add-paths: |-
