@@ -1117,11 +1117,12 @@ fn make_city_voxel_world() -> voxel.World {
 /// 2. Checks the 8x8 bit-lane ray bundle against the independent 1,024-ray L0 oracle on a
 ///    multi-building city map: wrongly-hidden pair-ticks must stay strictly below 0.01%, and
 ///    occluded enemies (e.g. inside sealed bunker / behind thick walls) must actually be hidden.
-/// 3. Measures staggered 30 Hz CPU cost for 254 bots (4,033 pairs/slice @ 120 Hz -> < 1 core).
+/// 3. Checks that one staggered 30 Hz sweep at 120 Hz (4 slices) tests each of the 16,129
+///    enemy pairs exactly once (4,033 + 3 x 4,032 per slice). CPU cost is benchmarked separately.
 /// Catches: A1 over-occlusion (hidden in plain sight), broken A3 air prefilter, asymmetry
-/// (A sees B != B sees A), broken 200 ms persistence, or >1-core CPU overrun.
+/// (A sees B != B sees A), broken 200 ms persistence, or a slice split that skips or repeats pairs.
 @test
-fn law_p1_fow_accuracy_and_gating(clk: Clock) -> Result[(), ()] waits {
+fn law_p1_fow_accuracy_and_gating() -> Result[(), ()] {
     let cfg = test_config_254()
     let fcfg = fow.FowConfig(max_entities: cfg.max_entities, fow_hz: cfg.fow_hz, server_hz: 120u32,
         persist_ms: cfg.fow_persist_ms, voxel_size_m: 0.5f32, look_ahead_s: 0.15f32,
@@ -1240,22 +1241,16 @@ fn law_p1_fow_accuracy_and_gating(clk: Clock) -> Result[(), ()] waits {
     // At t=1250 ms (> 1000 + 200 ms -> persistence expired -> occluded!).
     let _ = fow.step_fow_slice(mut eng, flat, pair_ents, 1250u64)
     assert(!fow.vis_get(eng.matrix, 0u16, 1u16))
-    // 3. Staggered 30 Hz slice CPU budget for 254 bots (< 1 core = < 33.3 ms per full
-    //    16,129-pair sweep) on an engine stepped in place.
+    // 3. Staggered 30 Hz slices for 254 bots: server_hz 120 / fow_hz 30 gives 4 slices, and the
+    //    127 x 127 = 16,129 enemy pairs split by pair index mod 4 into 4,033 + 3 x 4,032, so one
+    //    full sweep of an engine stepped in place tests every enemy pair exactly once.
     let mut sweep_eng = fow.new_fow_engine(fcfg)
-    let t_start = host.mono_ns(clk)
-    // 4 slices = 1 complete 30 Hz visibility sweep of all 127 x 127 = 16,129 enemy pairs.
-    let mut slices_done: u64 = 0u64
-    for s in 0u64 .. 4u64 {
-        let _ = fow.step_fow_slice(mut sweep_eng, flat, entities, 2000u64)
-        slices_done += 1u64
+    let mut tested: List[u64] = list.with_capacity(4u64)
+    for _ in 0u64 .. 4u64 {
+        list.push(mut tested, fow.step_fow_slice(mut sweep_eng, flat, entities, 2000u64))
     }
-    let t_end = host.mono_ns(clk)
-    let sweep_ns = if t_end > t_start {
-        t_end - t_start
-    } else {
-        0u64
-    }
+    assert(tested[0] == 4033u64 && tested[1] == 4032u64 && tested[2] == 4032u64 && tested[3] ==
+        4032u64)
     let published_mat: fow.VisMatrix = clone(sweep_eng.matrix)
     assert(!fow.vis_get(published_mat, 0u16, 1u16)) // sealed bunker enemy gated OFF
     assert(fow.vis_get(published_mat, 0u16, 3u16)) // open street enemy gated ON
@@ -1285,9 +1280,7 @@ fn law_p1_fow_accuracy_and_gating(clk: Clock) -> Result[(), ()] waits {
         }
     }
     assert(!saw_bunker_enemy && saw_street_enemy)
-    // Confirm all 4 staggered slices ran and stayed well below 1 core
-    // (33.3 ms budget per full 30 Hz sweep; checked build guard at < 500 ms, release benchmarked separately).
-    holds(slices_done == 4u64 && sweep_ns < 500000000u64)
+    Ok(())
 }
 
 // ============================================================================
