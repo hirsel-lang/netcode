@@ -19,8 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install the pinned Hirsel toolchain
-        run: tools/install-hirsel
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@main
       - name: Configure the preview registry
         run: |
           XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"

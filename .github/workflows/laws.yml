@@ -1,41 +1,32 @@
 name: Package laws
+
 on:
   pull_request:
   push:
     branches: [main]
     tags: ['v*']
+  schedule:
+    - cron: '0 2 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@main
     with:
-      package-paths: |-
+      allow: '{"io":"Net,Clock,Tasks","session":"Secret"}'
+      add-paths: |-
         .
         io
         session
-      package-allow: '{"io":"Net,Clock,Tasks","session":"Secret"}'
-
-  laws:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
-      - name: Check the format, the package and its authority
-        run: |
-          hirsel fmt --check .
-          hirsel fetch . --locked
-          hirsel check . --frozen
-          hirsel check io --frozen
-          hirsel check session --frozen
-          hirsel audit . --frozen
-          hirsel audit io --frozen
-          hirsel audit session --frozen
-      - name: Run the package laws
-        run: hirsel test --workspace . --locked --rerun --test-timeout 300 -j 2
+      paths: |-
+        .
+        io
+        session
+      arches: '["x86_64","aarch64"]'
