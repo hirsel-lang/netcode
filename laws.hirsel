@@ -3385,3 +3385,28 @@ fn law_nack_resync_keeps_interpolating() -> Result[(), ()] {
     let _ = take s_open
     holds(ok)
 }
+
+/// Version law: `version()` returns the root package version in `hirsel.hcfg`, so a release
+/// that bumps the manifest without the source (1.2.0 against 1.3.1 in netcode 1.3.1) fails.
+/// Hirsel gap: no compile-time read of the package manifest version, so the law reads the
+/// manifest through the read-only `package` fixture (`hirsel test . --fixture package=.`).
+@test
+fn law_version_matches_manifest(package: Dir) -> Result[(), String] waits {
+    let mut manifest = string.new()
+    std.file.read_string(package, mut manifest, "hirsel.hcfg") ?=> |_| "hirsel.hcfg unreadable"
+    let Some(root) = string.find(manifest, 0, "root_package: Some(Package(") else {
+        return Error("no root package")
+    }
+    let key = "version: \""
+    let Some(at) = string.find(manifest, root, key) else {
+        return Error("no root package version")
+    }
+    let start = at + string.byte_len(key)
+    let Some(end) = string.find(manifest, start, "\"") else {
+        return Error("unterminated version")
+    }
+    if list.slice(string.as_bytes(manifest), start, end) != string.as_bytes(netcode.version()) {
+        return Error("version() \(netcode.version()) differs from hirsel.hcfg")
+    }
+    Ok(())
+}

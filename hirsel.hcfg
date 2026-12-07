@@ -38,7 +38,7 @@ pkg_v1.Workspace(
         tests: Some(Tests(
             sources: [("laws.hirsel", "laws"), ("datagram_laws.hirsel", "laws")],
             root_limit: Some(536870912),
-            grants: [Tasks, Clock],
+            grants: [Tasks, Clock, ReadOnlyDir("package")],
             runs: [],
         )),
     )),

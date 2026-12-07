@@ -29,4 +29,8 @@ jobs:
         .
         io
         session
+      tests: |-
+        . --fixture package=.
+        io
+        session
       arches: '["x86_64","aarch64"]'
