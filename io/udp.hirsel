@@ -1,7 +1,14 @@
 /// Sends one datagram with the caller's ECN and DSCP markings.
 /// Refuses an oversized datagram or full transmit scratch before touching the socket.
-pub fn udp_send_one(mut sock: UdpSocket, to: Addr, max_datagram_bytes: u64, data: Bytes, ecn: u8,
-    dscp: u8, mut tx_scratch: List[UdpTx]) -> Result[u64, NetError] waits {
+pub fn udp_send_one(
+    mut sock: UdpSocket,
+    to: Addr,
+    max_datagram_bytes: u64,
+    data: Bytes,
+    ecn: u8,
+    dscp: u8,
+    mut tx_scratch: List[UdpTx],
+) -> Result[u64, NetError] waits {
     let len = list.len(data)
     if len > max_datagram_bytes {
         let narrow: Option[u32] = int.try_narrow(max_datagram_bytes)
@@ -24,9 +31,15 @@ pub fn udp_send_one(mut sock: UdpSocket, to: Addr, max_datagram_bytes: u64, data
 /// one outside `b.data`, with `Oversize`, and a batch larger than `tx_scratch` with `Exhausted`,
 /// before touching the socket. `Moved(k)` reports the `k` datagrams the host committed, a prefix
 /// of the batch; `Blocked` reports none committed by `until`, or an empty batch.
-pub fn udp_send_batch(mut sock: UdpSocket, to: Addr, b: netcode.datagram.Batch, ecn: u8, dscp: u8,
-    mut tx_scratch: List[UdpTx], until: Until) -> Result[netcode.datagram.Progress,
-    NetError] waits {
+pub fn udp_send_batch(
+    mut sock: UdpSocket,
+    to: Addr,
+    b: netcode.datagram.Batch,
+    ecn: u8,
+    dscp: u8,
+    mut tx_scratch: List[UdpTx],
+    until: Until,
+) -> Result[netcode.datagram.Progress, NetError] waits {
     let n = netcode.datagram.count(b)
     for i in 0u64 .. n {
         let netcode.datagram.Item(at, len, ..) = b.items[i]
@@ -63,9 +76,16 @@ pub fn udp_send_batch(mut sock: UdpSocket, to: Addr, b: netcode.datagram.Batch, 
 /// `b.data`'s spare capacity `truncated`; none is delivered in part, and their bytes stay unused
 /// in `b.data`. `pkt_scratch` bounds the batch and may not exceed `b`'s spare item capacity
 /// (`Exhausted`). `Moved(n)` reports admitted datagrams; `Blocked` reports none by `until`.
-pub fn udp_recv_batch(mut sock: UdpSocket, peer: Addr, mut b: netcode.datagram.Batch,
-    generation: u32, mut counters: netcode.datagram.Counters, mut pkt_scratch: List[UdpPacket],
-    clock: Clock, until: Until) -> Result[netcode.datagram.Progress, NetError] waits {
+pub fn udp_recv_batch(
+    mut sock: UdpSocket,
+    peer: Addr,
+    mut b: netcode.datagram.Batch,
+    generation: u32,
+    mut counters: netcode.datagram.Counters,
+    mut pkt_scratch: List[UdpPacket],
+    clock: Clock,
+    until: Until,
+) -> Result[netcode.datagram.Progress, NetError] waits {
     list.clear(mut pkt_scratch)
     if list.capacity(pkt_scratch) > list.capacity(b.items) - list.len(b.items) {
         return Error(Exhausted)

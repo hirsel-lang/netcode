@@ -71,11 +71,30 @@ pub type PredictedState: send + cross {
 }
 
 pub fn empty_predicted_state(tick: u32) -> PredictedState noalloc {
-    PredictedState(tick, pos_x: 0.0f32, pos_y: 0.0f32, pos_z: 0.0f32, vel_x: 0.0f32, vel_y: 0.0f32,
-        vel_z: 0.0f32, stance_flags: 0, vehicle_id: 0, seat_idx: 0, ammo: 30,
-        fire_cooldown_ticks: 0, teleport_seq: 0, veh_pos_x: 0.0f32, veh_pos_y: 0.0f32,
-        veh_pos_z: 0.0f32, veh_vel_x: 0.0f32, veh_vel_y: 0.0f32, veh_vel_z: 0.0f32,
-        veh_yaw_rad: 0.0f32, turret_yaw_local: 0.0f32, turret_pitch_local: 0.0f32)
+    PredictedState(
+        tick,
+        pos_x: 0.0f32,
+        pos_y: 0.0f32,
+        pos_z: 0.0f32,
+        vel_x: 0.0f32,
+        vel_y: 0.0f32,
+        vel_z: 0.0f32,
+        stance_flags: 0,
+        vehicle_id: 0,
+        seat_idx: 0,
+        ammo: 30,
+        fire_cooldown_ticks: 0,
+        teleport_seq: 0,
+        veh_pos_x: 0.0f32,
+        veh_pos_y: 0.0f32,
+        veh_pos_z: 0.0f32,
+        veh_vel_x: 0.0f32,
+        veh_vel_y: 0.0f32,
+        veh_vel_z: 0.0f32,
+        veh_yaw_rad: 0.0f32,
+        turret_yaw_local: 0.0f32,
+        turret_pitch_local: 0.0f32,
+    )
 }
 
 pub fn yaw_q16_to_rad(yaw_q16: u16) -> f32 noalloc {
@@ -133,8 +152,10 @@ fn i32_mm_from_f32(v: f32) -> i32 noalloc {
 }
 
 fn i16_cms_from_f32(v: f32) -> i16 {
-    let r: Result[i16, FloatError] = float.to_int(
-        float.clamp(float.round(float.widen(v) * 100.0), -32767.0, 32767.0))
+    let r: Result[
+        i16,
+        FloatError,
+    ] = float.to_int(float.clamp(float.round(float.widen(v) * 100.0), -32767.0, 32767.0))
     match r {
         Ok(x) => x,
         Error(_) => 0i16
@@ -142,30 +163,56 @@ fn i16_cms_from_f32(v: f32) -> i16 {
 }
 
 pub fn state_from_own_player(own: types.OwnPlayerState) -> PredictedState noalloc {
-    PredictedState(tick: own.ack_input_tick, pos_x: f32_from_i32_mm(own.pos_x_mm),
-        pos_y: f32_from_i32_mm(own.pos_y_mm), pos_z: f32_from_i32_mm(own.pos_z_mm),
-        vel_x: f32_from_i16_cms(own.vel_x_cms), vel_y: f32_from_i16_cms(own.vel_y_cms),
-        vel_z: f32_from_i16_cms(own.vel_z_cms), stance_flags: own.stance_flags,
-        vehicle_id: own.vehicle_id, seat_idx: own.seat_idx, ammo: own.ammo,
-        fire_cooldown_ticks: own.fire_cooldown_ticks, teleport_seq: own.teleport_seq,
-        veh_pos_x: f32_from_i32_mm(own.veh_pos_x_mm), veh_pos_y: f32_from_i32_mm(own.veh_pos_y_mm),
-        veh_pos_z: f32_from_i32_mm(own.veh_pos_z_mm), veh_vel_x: f32_from_i16_cms(
-        own.veh_vel_x_cms), veh_vel_y: f32_from_i16_cms(own.veh_vel_y_cms),
-        veh_vel_z: f32_from_i16_cms(own.veh_vel_z_cms), veh_yaw_rad: yaw_q16_to_rad(
-        own.veh_yaw_q16), turret_yaw_local: 0.0f32, turret_pitch_local: 0.0f32)
+    PredictedState(
+        tick: own.ack_input_tick,
+        pos_x: f32_from_i32_mm(own.pos_x_mm),
+        pos_y: f32_from_i32_mm(own.pos_y_mm),
+        pos_z: f32_from_i32_mm(own.pos_z_mm),
+        vel_x: f32_from_i16_cms(own.vel_x_cms),
+        vel_y: f32_from_i16_cms(own.vel_y_cms),
+        vel_z: f32_from_i16_cms(own.vel_z_cms),
+        stance_flags: own.stance_flags,
+        vehicle_id: own.vehicle_id,
+        seat_idx: own.seat_idx,
+        ammo: own.ammo,
+        fire_cooldown_ticks: own.fire_cooldown_ticks,
+        teleport_seq: own.teleport_seq,
+        veh_pos_x: f32_from_i32_mm(own.veh_pos_x_mm),
+        veh_pos_y: f32_from_i32_mm(own.veh_pos_y_mm),
+        veh_pos_z: f32_from_i32_mm(own.veh_pos_z_mm),
+        veh_vel_x: f32_from_i16_cms(own.veh_vel_x_cms),
+        veh_vel_y: f32_from_i16_cms(own.veh_vel_y_cms),
+        veh_vel_z: f32_from_i16_cms(own.veh_vel_z_cms),
+        veh_yaw_rad: yaw_q16_to_rad(own.veh_yaw_q16),
+        turret_yaw_local: 0.0f32,
+        turret_pitch_local: 0.0f32,
+    )
 }
 
 pub fn own_player_from_state(st: PredictedState, health: u8) -> types.OwnPlayerState {
-    types.OwnPlayerState(ack_input_tick: st.tick, pos_x_mm: i32_mm_from_f32(st.pos_x),
-        pos_y_mm: i32_mm_from_f32(st.pos_y), pos_z_mm: i32_mm_from_f32(st.pos_z),
-        vel_x_cms: i16_cms_from_f32(st.vel_x), vel_y_cms: i16_cms_from_f32(st.vel_y),
-        vel_z_cms: i16_cms_from_f32(st.vel_z), stance_flags: st.stance_flags,
-        vehicle_id: st.vehicle_id, seat_idx: st.seat_idx, health, ammo: st.ammo,
-        fire_cooldown_ticks: st.fire_cooldown_ticks, teleport_seq: st.teleport_seq,
-        veh_pos_x_mm: i32_mm_from_f32(st.veh_pos_x), veh_pos_y_mm: i32_mm_from_f32(st.veh_pos_y),
-        veh_pos_z_mm: i32_mm_from_f32(st.veh_pos_z), veh_vel_x_cms: i16_cms_from_f32(st.veh_vel_x),
-        veh_vel_y_cms: i16_cms_from_f32(st.veh_vel_y), veh_vel_z_cms: i16_cms_from_f32(
-        st.veh_vel_z), veh_yaw_q16: rad_to_yaw_q16(st.veh_yaw_rad))
+    types.OwnPlayerState(
+        ack_input_tick: st.tick,
+        pos_x_mm: i32_mm_from_f32(st.pos_x),
+        pos_y_mm: i32_mm_from_f32(st.pos_y),
+        pos_z_mm: i32_mm_from_f32(st.pos_z),
+        vel_x_cms: i16_cms_from_f32(st.vel_x),
+        vel_y_cms: i16_cms_from_f32(st.vel_y),
+        vel_z_cms: i16_cms_from_f32(st.vel_z),
+        stance_flags: st.stance_flags,
+        vehicle_id: st.vehicle_id,
+        seat_idx: st.seat_idx,
+        health,
+        ammo: st.ammo,
+        fire_cooldown_ticks: st.fire_cooldown_ticks,
+        teleport_seq: st.teleport_seq,
+        veh_pos_x_mm: i32_mm_from_f32(st.veh_pos_x),
+        veh_pos_y_mm: i32_mm_from_f32(st.veh_pos_y),
+        veh_pos_z_mm: i32_mm_from_f32(st.veh_pos_z),
+        veh_vel_x_cms: i16_cms_from_f32(st.veh_vel_x),
+        veh_vel_y_cms: i16_cms_from_f32(st.veh_vel_y),
+        veh_vel_z_cms: i16_cms_from_f32(st.veh_vel_z),
+        veh_yaw_q16: rad_to_yaw_q16(st.veh_yaw_rad),
+    )
 }
 
 /// Shared deterministic fixed-tick simulation step (bit-exact across x86_64 & ARM64).
@@ -175,8 +222,9 @@ pub fn step_sim(st: PredictedState, cmd: types.InputCmd, dt_s: f32) -> Predicted
     if next.fire_cooldown_ticks > 0u8 {
         next.fire_cooldown_ticks -= 1u8
     }
-    if (cmd.buttons & types.BTN_FIRE) != 0u16 && next.fire_cooldown_ticks == 0u8 && next.ammo >
-        0u16 {
+    if (cmd.buttons & types.BTN_FIRE) != 0u16
+        && next.fire_cooldown_ticks == 0u8
+        && next.ammo > 0u16 {
         next.ammo -= 1u16
         next.fire_cooldown_ticks = 6u8
     }
@@ -202,8 +250,16 @@ pub fn step_sim(st: PredictedState, cmd: types.InputCmd, dt_s: f32) -> Predicted
             } else if (cmd.buttons & types.BTN_CROUCH) != 0u16 {
                 speed = speed * CROUCH_MULT
             }
-            next.stance_flags = cmd.buttons & (types.BTN_CROUCH | types.BTN_PRONE |
-                types.BTN_SPRINT | types.BTN_ADS | types.BTN_LEAN_L | types.BTN_LEAN_R)
+            next
+                .stance_flags = cmd.buttons
+                & (
+                    types.BTN_CROUCH
+                        | types.BTN_PRONE
+                        | types.BTN_SPRINT
+                        | types.BTN_ADS
+                        | types.BTN_LEAN_L
+                        | types.BTN_LEAN_R
+                )
             let mut dir_x = fwd_x * my + right_x * mx
             let mut dir_z = fwd_z * my + right_z * mx
             let mag = float.sqrt(dir_x * dir_x + dir_z * dir_z)
@@ -270,8 +326,14 @@ pub type VisualCorrection: send + cross {
 }
 
 pub fn new_visual_correction() -> VisualCorrection noalloc {
-    VisualCorrection(err_pos_x: 0.0f32, err_pos_y: 0.0f32, err_pos_z: 0.0f32, err_veh_yaw: 0.0f32,
-        blend_remaining_s: 0.0, active_switch: NoSwitch)
+    VisualCorrection(
+        err_pos_x: 0.0f32,
+        err_pos_y: 0.0f32,
+        err_pos_z: 0.0f32,
+        err_veh_yaw: 0.0f32,
+        blend_remaining_s: 0.0,
+        active_switch: NoSwitch,
+    )
 }
 
 pub fn decay_visual_correction(mut vc: VisualCorrection, dt_s: f64, is_vehicle: bool) {
@@ -303,8 +365,9 @@ pub fn decay_visual_correction(mut vc: VisualCorrection, dt_s: f64, is_vehicle: 
     vc.err_pos_y = vc.err_pos_y * kf
     vc.err_pos_z = vc.err_pos_z * kf
     vc.err_veh_yaw = vc.err_veh_yaw * kf
-    let mag = float.sqrt(vc.err_pos_x * vc.err_pos_x + vc.err_pos_y * vc.err_pos_y + vc.err_pos_z *
-        vc.err_pos_z)
+    let mag = float.sqrt(
+        vc.err_pos_x * vc.err_pos_x + vc.err_pos_y * vc.err_pos_y + vc.err_pos_z * vc.err_pos_z,
+    )
     if float.lt(mag, ERROR_SNAP_ZERO_M) {
         vc.err_pos_x = 0.0f32
         vc.err_pos_y = 0.0f32
@@ -336,11 +399,22 @@ pub fn new_client_predictor(tick_hz: u32) -> ClientPredictor noalloc {
         float.from_int(tick_hz)
     }
     let empty = empty_predicted_state(0)
-    ClientPredictor(dt_s: 1.0f32 / hz_f, history: [empty; 64], valid: [false; 64], current: empty,
-        prev_tick_state: empty, confirmed_tick: 0, has_confirmed: false,
-        visual: new_visual_correction(), last_rendered_x: 0.0f32, last_rendered_y: 0.0f32,
-        last_rendered_z: 0.0f32, last_rendered_veh_yaw: 0.0f32, rollback_count: 0,
-        replayed_ticks: 0)
+    ClientPredictor(
+        dt_s: 1.0f32 / hz_f,
+        history: [empty; 64],
+        valid: [false; 64],
+        current: empty,
+        prev_tick_state: empty,
+        confirmed_tick: 0,
+        has_confirmed: false,
+        visual: new_visual_correction(),
+        last_rendered_x: 0.0f32,
+        last_rendered_y: 0.0f32,
+        last_rendered_z: 0.0f32,
+        last_rendered_veh_yaw: 0.0f32,
+        rollback_count: 0,
+        replayed_ticks: 0,
+    )
 }
 
 pub fn predict_tick(mut p: ClientPredictor, cmd: types.InputCmd) -> PredictedState {
@@ -378,15 +452,25 @@ fn states_match(a: PredictedState, b: PredictedState) -> bool noalloc {
     let dvx = float.abs(a.vel_x - b.vel_x)
     let dvy = float.abs(a.vel_y - b.vel_y)
     let dvz = float.abs(a.vel_z - b.vel_z)
-    float.le(dx, 0.001f32) && float.le(dy, 0.001f32) && float.le(dz, 0.001f32) && float.le(dvx,
-        0.01f32) && float.le(dvy, 0.01f32) && float.le(dvz, 0.01f32) && a.stance_flags ==
-        b.stance_flags && a.vehicle_id == b.vehicle_id && a.seat_idx == b.seat_idx &&
-        a.teleport_seq == b.teleport_seq
+    float.le(dx, 0.001f32)
+        && float.le(dy, 0.001f32)
+        && float.le(dz, 0.001f32)
+        && float.le(dvx, 0.01f32)
+        && float.le(dvy, 0.01f32)
+        && float.le(dvz, 0.01f32)
+        && a.stance_flags == b.stance_flags
+        && a.vehicle_id == b.vehicle_id
+        && a.seat_idx == b.seat_idx
+        && a.teleport_seq == b.teleport_seq
 }
 
 /// 4-stage rollback reconciliation (Check -> Prepare -> Replay -> Repair).
-pub fn reconcile_authoritative(mut p: ClientPredictor, own: types.OwnPlayerState,
-    inputs: input.ClientInputRing, render_alpha: f32) -> bool {
+pub fn reconcile_authoritative(
+    mut p: ClientPredictor,
+    own: types.OwnPlayerState,
+    inputs: input.ClientInputRing,
+    render_alpha: f32,
+) -> bool {
     let auth_tick = own.ack_input_tick
     let auth_state = state_from_own_player(own)
     let client_tick = p.current.tick
@@ -404,8 +488,9 @@ pub fn reconcile_authoritative(mut p: ClientPredictor, own: types.OwnPlayerState
     }
     let a64: u64 = int.widen(auth_tick)
     let auth_idx: u64 = a64 & types.RING_MASK
-    if p.valid[auth_idx] && p.history[auth_idx].tick == auth_tick && states_match(auth_state,
-        p.history[auth_idx]) {
+    if p.valid[auth_idx]
+        && p.history[auth_idx].tick == auth_tick
+        && states_match(auth_state, p.history[auth_idx]) {
         p.confirmed_tick = auth_tick
         p.has_confirmed = true
         return false
@@ -457,8 +542,8 @@ pub fn reconcile_authoritative(mut p: ClientPredictor, own: types.OwnPlayerState
     let new_x = p.prev_tick_state.pos_x + (p.current.pos_x - p.prev_tick_state.pos_x) * a
     let new_y = p.prev_tick_state.pos_y + (p.current.pos_y - p.prev_tick_state.pos_y) * a
     let new_z = p.prev_tick_state.pos_z + (p.current.pos_z - p.prev_tick_state.pos_z) * a
-    let new_yaw = p.prev_tick_state.veh_yaw_rad + angle_diff_rad(p.prev_tick_state.veh_yaw_rad,
-        p.current.veh_yaw_rad) * a
+    let new_yaw = p.prev_tick_state.veh_yaw_rad
+        + angle_diff_rad(p.prev_tick_state.veh_yaw_rad, p.current.veh_yaw_rad) * a
     let ex = prev_vis_x - new_x
     let ey = prev_vis_y - new_y
     let ez = prev_vis_z - new_z
@@ -499,10 +584,18 @@ pub type RemoteInterpBuffer: send + cross {
 }
 
 pub fn empty_remote_interp_buffer() -> RemoteInterpBuffer noalloc {
-    RemoteInterpBuffer(ticks: [0i64; 8], states: [types.empty_entity_state(); 8], count: 0,
-        in_duel_set: false, interp_delay_q8: priority.DELAY_Q8_DUEL,
-        target_delay_q8: priority.DELAY_Q8_DUEL, cadence_q8: 256u16, last_server_tick: 0,
-        retired_through: None, life: None)
+    RemoteInterpBuffer(
+        ticks: [0i64; 8],
+        states: [types.empty_entity_state(); 8],
+        count: 0,
+        in_duel_set: false,
+        interp_delay_q8: priority.DELAY_Q8_DUEL,
+        target_delay_q8: priority.DELAY_Q8_DUEL,
+        cadence_q8: 256u16,
+        last_server_tick: 0,
+        retired_through: None,
+        life: None,
+    )
 }
 
 const TICK_PERIOD: i64 = 4294967296i64
@@ -534,8 +627,12 @@ fn expand_remote_tick(buf: RemoteInterpBuffer, tick: u32) -> Option[i64] noalloc
 /// Keep the eight newest distinct server ticks. The first accepted sample at a tick owns that
 /// tick. Only a new head advances the cadence and priority class. Tick distances must be less
 /// than half the u32 range so each incoming tick has an unambiguous order relative to the head.
-pub fn push_remote_sample(mut buf: RemoteInterpBuffer, server_tick: u32,
-    state: types.NetEntityState, is_duel: bool) noalloc {
+pub fn push_remote_sample(
+    mut buf: RemoteInterpBuffer,
+    server_tick: u32,
+    state: types.NetEntityState,
+    is_duel: bool,
+) noalloc {
     let tick = match expand_remote_tick(buf, server_tick) {
         Some(t) => t,
         None => return
@@ -686,8 +783,10 @@ fn lerp_remote_yaw(lo: u16, hi: u16, alpha: f64) -> f32 noalloc {
 /// Sample all fields from one server-tick bracket. A finite server time can use wrapped u32
 /// ticks or a continuous estimate near the latest sample. Before or after the retained range
 /// the pose holds the nearest endpoint while the reported time still follows the render clock.
-pub fn sample_remote_pose(buf: RemoteInterpBuffer, server_est_tick: f64) -> Option[
-    RemotePoseSample] noalloc {
+pub fn sample_remote_pose(
+    buf: RemoteInterpBuffer,
+    server_est_tick: f64,
+) -> Option[RemotePoseSample] noalloc {
     if buf.count == 0u8 {
         return None
     }
@@ -757,8 +856,10 @@ pub fn sample_remote_pose(buf: RemoteInterpBuffer, server_est_tick: f64) -> Opti
     ))
 }
 
-pub fn sample_remote_entity(buf: RemoteInterpBuffer, server_est_tick: f64) -> Option[(f32, f32, f32,
-    u32, u8)] noalloc {
+pub fn sample_remote_entity(
+    buf: RemoteInterpBuffer,
+    server_est_tick: f64,
+) -> Option[(f32, f32, f32, u32, u8)] noalloc {
     match sample_remote_pose(buf, server_est_tick) {
         Some(pose) => Some((pose.pos_x, pose.pos_y, pose.pos_z, pose.base_tick, pose.interp_frac)),
         None => None

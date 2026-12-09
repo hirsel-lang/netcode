@@ -43,8 +43,13 @@ fn model_expire(mut m: ModelQueue, now: u64) {
 }
 
 /// The datagrams a batch of `k` items and `room` data bytes takes from the model's front.
-fn model_take(mut m: ModelQueue, k: u64, room: u64, mut got: List[Bytes], mut got_stamps: List[
-    u64]) {
+fn model_take(
+    mut m: ModelQueue,
+    k: u64,
+    room: u64,
+    mut got: List[Bytes],
+    mut got_stamps: List[u64],
+) {
     let mut used = 0u64
     while list.len(m.frames) > 0 && list.len(got) < k && used + list.len(m.frames[0]) <= room {
         used += list.len(m.frames[0])
@@ -79,9 +84,21 @@ fn law_datagram_queue_matches_list_model() -> Result[(), ()] {
     let payload = 1200u64
     let max_age = 50u64
     let mut q = netcode.datagram.new_queue(4, payload, max_age)
-    let mut m = ModelQueue(cap: 4, payload, max_age, frames: list.new(), stamps: list.new(),
-        shut: false, generation: 0, delivered: 0, expired: 0, oversize: 0, displaced: 0,
-        cancelled: 0, stale: 0)
+    let mut m = ModelQueue(
+        cap: 4,
+        payload,
+        max_age,
+        frames: list.new(),
+        stamps: list.new(),
+        shut: false,
+        generation: 0,
+        delivered: 0,
+        expired: 0,
+        oversize: 0,
+        displaced: 0,
+        cancelled: 0,
+        stale: 0,
+    )
     let sizes = [0u64, 1u64, 1199u64, 1200u64, 1201u64]
     let mut pcg = std.rand.new(0x43800001u64, 3u64)
     let mut now = 1000u64
@@ -96,8 +113,11 @@ fn law_datagram_queue_matches_list_model() -> Result[(), ()] {
         } else if op < 80 {
             let k = 1u64 + std.rand.below(mut pcg, 6u64)
             let room = (1u64 + std.rand.below(mut pcg, 4u64)) * 1000u64
-            let mut b = netcode.datagram.Batch(payload, data: list.with_capacity(room),
-                items: list.with_capacity(k))
+            let mut b = netcode.datagram.Batch(
+                payload,
+                data: list.with_capacity(room),
+                items: list.with_capacity(k),
+            )
             let progress = netcode.datagram.recv(mut q, mut b, now)
             model_expire(mut m, now)
             let mut got: List[Bytes] = list.new()
@@ -107,8 +127,10 @@ fn law_datagram_queue_matches_list_model() -> Result[(), ()] {
             ok = ok && netcode.datagram.count(b) == n
             for i in 0u64 .. order.min(n, netcode.datagram.count(b)) {
                 let netcode.datagram.Item(stamp_ns: stamp, generation: g, ..) = b.items[i]
-                ok = ok && netcode.datagram.bytes_of(b, i) == got[i] && stamp == got_stamps[i] &&
-                    g == m.generation
+                ok = ok
+                    && netcode.datagram.bytes_of(b, i) == got[i]
+                    && stamp == got_stamps[i]
+                    && g == m.generation
             }
             let expected_ok = match progress {
                 Moved(moved) => moved == n && n > 0,
@@ -142,9 +164,19 @@ fn law_datagram_queue_matches_list_model() -> Result[(), ()] {
         ok = ok && netcode.datagram.queued(q) == list.len(m.frames)
     }
     let c = netcode.datagram.counters(q)
-    holds(ok && c.moved == m.delivered && c.expired == m.expired && c.oversize == m.oversize &&
-        c.displaced == m.displaced && c.cancelled == m.cancelled && c.stale == m.stale &&
-        m.delivered > 500 && m.expired > 0 && m.displaced > 0 && m.generation > 0)
+    holds(
+        ok
+            && c.moved == m.delivered
+            && c.expired == m.expired
+            && c.oversize == m.oversize
+            && c.displaced == m.displaced
+            && c.cancelled == m.cancelled
+            && c.stale == m.stale
+            && m.delivered > 500
+            && m.expired > 0
+            && m.displaced > 0
+            && m.generation > 0,
+    )
 }
 
 /// Full-size edge law with hand-derived values: a 1,200-byte datagram crosses a 1,200-byte

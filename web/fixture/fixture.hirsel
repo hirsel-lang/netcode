@@ -24,9 +24,16 @@ pub type Fixture: send {
 pub fn init() -> Fixture {
     let mut frame: Bytes = list.with_capacity(PAYLOAD)
     list.fill(mut frame, PAYLOAD, 0u8)
-    Fixture(inbox: netcode.datagram.new_queue(64, PAYLOAD, 250000000),
-        batch: netcode.datagram.new_batch(64, PAYLOAD), out: netcode.datagram.new_batch(64,
-        PAYLOAD), frame, seen: list.with_capacity(SEEN), corrupt: 0, short: 0, next_seq: 0)
+    Fixture(
+        inbox: netcode.datagram.new_queue(64, PAYLOAD, 250000000),
+        batch: netcode.datagram.new_batch(64, PAYLOAD),
+        out: netcode.datagram.new_batch(64, PAYLOAD),
+        frame,
+        seen: list.with_capacity(SEEN),
+        corrupt: 0,
+        short: 0,
+        next_seq: 0,
+    )
 }
 
 fn pattern(seq: u32, j: u64) -> u8 {

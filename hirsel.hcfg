@@ -2,8 +2,8 @@ pkg_v1.Workspace(
     members: ["io", "session", "web/fixture"],
     root_package: Some(Package(
         name: "hirsel.ai/netcode",
-        version: "1.5.0",
-        min_hirsel: "0.4.4",
+        version: "1.5.1",
+        min_hirsel: "0.5.0",
         description: Some(
             "Effect-free realtime multiplayer transport packets, priority-accumulated delta replication, duel-set scheduling, lag-compensation policy, and voxel Fog of War."),
         charge: ChargeV1,
@@ -25,14 +25,14 @@ pkg_v1.Workspace(
         dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
             ("bitpack", Published(package: "hirsel.ai/bitpack", major: 1,
-                root: "sha256:fd8965f3285d418d92a77a72f13fec1166fd287a48ddbdaaf9a6a02c5b851416",
+                root: "sha256:7769b6fbfc53a268f4d10aae89e7ba9e9e9b755396f04efecba3a11bf44be662",
                 locator: Git(url: "https://github.com/hirsel-lang/bitpack.git",
-                rev: "0d14540a5197a5ca7c7786be5d10043b02a8585d", reference: Some("refs/heads/main"),
+                rev: "82bd41f6ba36ab00f6061e5ea61afc8c9b6e8b13", reference: Some("refs/heads/main"),
                 dir: None), authority: [])),
             ("voxel", Published(package: "hirsel.ai/voxel", major: 1,
-                root: "sha256:61273b598d526985a72723fa8fdef33a61edd1fbc7f51344a7537a812dd59115",
+                root: "sha256:dc803743b01bde45626c667058d777182ea13f6ceeb91639cd5a2c32c7d1a0cc",
                 locator: Git(url: "https://github.com/hirsel-lang/voxel.git",
-                rev: "8402e946dc05fcdd65d6ce85610d6cd36d117b5f", reference: Some("refs/heads/main"),
+                rev: "09d9cfed645f099e6164b717fe22ed1a2683ffea", reference: Some("refs/heads/main"),
                 dir: None), authority: [])),
         ],
         tests: Some(Tests(

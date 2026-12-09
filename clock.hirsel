@@ -122,8 +122,14 @@ pub type RttEstimator: send + cross {
 }
 
 pub fn new_rtt_estimator() -> RttEstimator noalloc {
-    RttEstimator(srtt_ns: 0.0, rtt_dev_ns: 0.0, samples: 0, bucket_min_ns: [0u64; 3],
-        bucket_time_ns: [0u64; 3], bucket_idx: 0)
+    RttEstimator(
+        srtt_ns: 0.0,
+        rtt_dev_ns: 0.0,
+        samples: 0,
+        bucket_min_ns: [0u64; 3],
+        bucket_time_ns: [0u64; 3],
+        bucket_idx: 0,
+    )
 }
 
 /// Update RTT and jitter with raw_rtt_ns = (now - t_send) - hold_32us * 32000.
@@ -231,9 +237,20 @@ pub fn new_clock_controller(tick_hz: u32) -> ClockController noalloc {
     } else {
         1000000000u64 / hz64
     }
-    ClockController(tick_dt_ns: dt_ns, rtt: new_rtt_estimator(), synced: false, relative_speed: 1.0,
-        integral: 0.0, prev_error: 0.0, has_prev_error: false, consec_err: 0, consec_sign: 0,
-        consec_hitch: 0, target_depth_ticks: 1.5, hard_snap_count: 0)
+    ClockController(
+        tick_dt_ns: dt_ns,
+        rtt: new_rtt_estimator(),
+        synced: false,
+        relative_speed: 1.0,
+        integral: 0.0,
+        prev_error: 0.0,
+        has_prev_error: false,
+        consec_err: 0,
+        consec_sign: 0,
+        consec_hitch: 0,
+        target_depth_ticks: 1.5,
+        hard_snap_count: 0,
+    )
 }
 
 /// Compute adaptive target server buffer depth D* in [1.0, 6.0] ticks.
@@ -257,9 +274,16 @@ fn round_lead_u32(lead_f: f64) -> u32 {
 }
 
 /// Process a snapshot's timing feedback and update relative_speed or emit a legal snap.
-pub fn on_snapshot(mut ctrl: ClockController, now_ns: u64, acked_send_ns: u64, has_ack_send: bool,
-    ack_hold_32us: u16, server_tick: u32, input_queue_q4: i8, input_starved_bits: u8) ->
-    ClockAction {
+pub fn on_snapshot(
+    mut ctrl: ClockController,
+    now_ns: u64,
+    acked_send_ns: u64,
+    has_ack_send: bool,
+    ack_hold_32us: u16,
+    server_tick: u32,
+    input_queue_q4: i8,
+    input_starved_bits: u8,
+) -> ClockAction {
     if has_ack_send {
         let _ = update_rtt(mut ctrl.rtt, now_ns, acked_send_ns, ack_hold_32us)
     }

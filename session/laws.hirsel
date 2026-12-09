@@ -9,53 +9,104 @@ fn law_imported_packet_keys_match_independent_tls13_vectors() -> Result[(), ()] 
         b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
     let s2c =
         b"\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f"
-    let (take cs, take co) = result.unwrap(keys.import_packet_keys(
-        traffic_secret(c2s, "traffic_import(send)"), traffic_secret(s2c,
-        "traffic_import(receive)")))
-    let (take ss, take so) = result.unwrap(keys.import_packet_keys(
-        traffic_secret(s2c, "traffic_import(send)"), traffic_secret(c2s,
-        "traffic_import(receive)")))
+    let (
+        take cs,
+        take co,
+    ) = result
+        .unwrap(keys.import_packet_keys(
+        traffic_secret(c2s, "traffic_import(send)"),
+        traffic_secret(s2c, "traffic_import(receive)"),
+    ))
+    let (
+        take ss,
+        take so,
+    ) = result
+        .unwrap(keys.import_packet_keys(
+        traffic_secret(s2c, "traffic_import(send)"),
+        traffic_secret(c2s, "traffic_import(receive)"),
+    ))
     let mut c_seal = take cs
     let mut s_seal = take ss
     let mut c_wire: Bytes = list.with_capacity(1200)
     let mut s_wire: Bytes = list.with_capacity(1200)
     let mut plain: Bytes = list.with_capacity(1200)
     let hdr = netcode.types.PacketOuterHeader(pkt_type: 0x45u8, conn_id: 0x1234u16, pkt_seq: 1u32)
-    let _ = result.unwrap(
-        netcode.wire.seal_packet(mut c_seal, hdr, 1u64, 1200u64, b"netcode", b"", mut c_wire))
-    let _ = result.unwrap(
-        netcode.wire.seal_packet(mut s_seal, hdr, 1u64, 1200u64, b"netcode", b"", mut s_wire))
+    let _ = result
+        .unwrap(netcode.wire.seal_packet(
+        mut c_seal,
+        hdr,
+        1u64,
+        1200u64,
+        b"netcode",
+        b"",
+        mut c_wire,
+    ))
+    let _ = result
+        .unwrap(netcode.wire.seal_packet(
+        mut s_seal,
+        hdr,
+        1u64,
+        1200u64,
+        b"netcode",
+        b"",
+        mut s_wire,
+    ))
     // RFC 8446 HKDF-Expand-Label and an independent AESGCM implementation.
-    assert(c_wire ==
-        b"\x45\x34\x12\x01\x00\x00\x00\x3b\x98\x4a\x7c\xc2\x06\x4c\xca\x20\xc2\x27\x5a\xf1\x49\x59\x79\x6d\xcb\x33\x45\x9b\x3c\xde")
-    assert(s_wire ==
-        b"\x45\x34\x12\x01\x00\x00\x00\x87\xc1\x46\x03\x14\xb7\x60\x86\x9b\x70\xa1\xf6\xcb\xe1\x3b\x02\x5a\x70\x06\x47\x0e\x82\xd1")
+    assert(
+        c_wire
+            == b"\x45\x34\x12\x01\x00\x00\x00\x3b\x98\x4a\x7c\xc2\x06\x4c\xca\x20\xc2\x27\x5a\xf1\x49\x59\x79\x6d\xcb\x33\x45\x9b\x3c\xde",
+    )
+    assert(
+        s_wire
+            == b"\x45\x34\x12\x01\x00\x00\x00\x87\xc1\x46\x03\x14\xb7\x60\x86\x9b\x70\xa1\xf6\xcb\xe1\x3b\x02\x5a\x70\x06\x47\x0e\x82\xd1",
+    )
     let mut c_replay = netcode.wire.new_replay_protector()
     let mut s_replay = netcode.wire.new_replay_protector()
-    assert(netcode.wire.open_packet(co, mut c_replay, 1200u64, c_wire, b"", mut plain) == Error(
-        AuthFailed))
-    assert(netcode.wire.open_packet(so, mut s_replay, 1200u64, s_wire, b"", mut plain) == Error(
-        AuthFailed))
+    assert(
+        netcode.wire.open_packet(co, mut c_replay, 1200u64, c_wire, b"", mut plain)
+            == Error(AuthFailed),
+    )
+    assert(
+        netcode.wire.open_packet(so, mut s_replay, 1200u64, s_wire, b"", mut plain)
+            == Error(AuthFailed),
+    )
     let mut changed: Bytes = clone(c_wire)
     changed[1] = 0xffu8
-    assert(netcode.wire.open_packet(so, mut s_replay, 1200u64, changed, b"", mut plain) == Error(
-        AuthFailed))
-    assert(result.unwrap(
-        netcode.wire.open_packet(so, mut s_replay, 1200u64, c_wire, b"", mut plain)) == (hdr,
-        1u64) && plain == b"netcode")
-    assert(result.unwrap(
-        netcode.wire.open_packet(co, mut c_replay, 1200u64, s_wire, b"", mut plain)) == (hdr,
-        1u64) && plain == b"netcode")
-    assert(netcode.wire.open_packet(so, mut s_replay, 1200u64, c_wire, b"", mut plain) == Error(
-        ReplayRejected))
-    assert(netcode.wire.seal_packet(mut c_seal, hdr, 1u64, 1200u64, b"netcode", b"", mut c_wire) ==
-        Error(Overflow))
-    let (_, take other_receive) = result.unwrap(keys.import_packet_keys(
+    assert(
+        netcode.wire.open_packet(so, mut s_replay, 1200u64, changed, b"", mut plain)
+            == Error(AuthFailed),
+    )
+    assert(
+        result.unwrap(netcode.wire.open_packet(so, mut s_replay, 1200u64, c_wire, b"", mut plain))
+            == (hdr, 1u64)
+            && plain == b"netcode",
+    )
+    assert(
+        result.unwrap(netcode.wire.open_packet(co, mut c_replay, 1200u64, s_wire, b"", mut plain))
+            == (hdr, 1u64)
+            && plain == b"netcode",
+    )
+    assert(
+        netcode.wire.open_packet(so, mut s_replay, 1200u64, c_wire, b"", mut plain)
+            == Error(ReplayRejected),
+    )
+    assert(
+        netcode.wire.seal_packet(mut c_seal, hdr, 1u64, 1200u64, b"netcode", b"", mut c_wire)
+            == Error(Overflow),
+    )
+    let (
+        _,
+        take other_receive,
+    ) = result
+        .unwrap(keys.import_packet_keys(
         traffic_secret(c2s, "traffic_import(send)"),
-        traffic_secret(b"distinct-session-receive-secret!", "traffic_import(receive)")))
+        traffic_secret(b"distinct-session-receive-secret!", "traffic_import(receive)"),
+    ))
     let mut other_replay = netcode.wire.new_replay_protector()
-    assert(netcode.wire.open_packet(other_receive, mut other_replay, 1200u64, s_wire, b"",
-        mut plain) == Error(AuthFailed))
+    assert(
+        netcode.wire.open_packet(other_receive, mut other_replay, 1200u64, s_wire, b"", mut plain)
+            == Error(AuthFailed),
+    )
     Ok(())
 }
 
@@ -63,15 +114,22 @@ fn law_imported_packet_keys_match_independent_tls13_vectors() -> Result[(), ()] 
 fn law_imported_packet_keys_refuse_policy_length_and_reissue() -> Result[(), ()] {
     let tx = b"send-secret-material-32-bytes!!!"
     let rx = b"recv-secret-material-32-bytes!!!"
-    for (send_use, receive_use, send_len, receive_len) in [
+    for (
+        send_use,
+        receive_use,
+        send_len,
+        receive_len,
+    ) in [
         ("traffic_import(receive)", "traffic_import(send)", 32u64, 32u64),
         ("mac", "traffic_import(receive)", 32u64, 32u64),
         ("traffic_import(send)", "mac", 32u64, 32u64),
         ("traffic_import(send)", "traffic_import(receive)", 16u64, 32u64),
         ("traffic_import(send)", "traffic_import(receive)", 32u64, 16u64),
     ] {
-        match keys.import_packet_keys(traffic_secret(list.slice(tx, 0u64, send_len), send_use),
-            traffic_secret(list.slice(rx, 0u64, receive_len), receive_use)) {
+        match keys.import_packet_keys(
+            traffic_secret(list.slice(tx, 0u64, send_len), send_use),
+            traffic_secret(list.slice(rx, 0u64, receive_len), receive_use),
+        ) {
             Error(Denied) => {},
             Error(Invalid) => {},
             _ => fail("bad packet key import returned a pair")
@@ -79,8 +137,8 @@ fn law_imported_packet_keys_refuse_policy_length_and_reissue() -> Result[(), ()]
     }
     let send = traffic_secret(tx, "traffic_import(send)")
     let alias = secret.share(send)
-    let _ = result.unwrap(
-        keys.import_packet_keys(take send, traffic_secret(rx, "traffic_import(receive)")))
+    let _ = result
+        .unwrap(keys.import_packet_keys(take send, traffic_secret(rx, "traffic_import(receive)")))
     match keys.import_packet_keys(take alias, traffic_secret(rx, "traffic_import(receive)")) {
         Error(Spent) => Ok(()),
         _ => Error(())

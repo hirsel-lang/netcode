@@ -1,13 +1,17 @@
 // Root module for hirsel.ai/netcode: generic realtime multiplayer UDP transport,
 // priority-accumulated delta replication, duel-set scheduling, and lag-comp policy.
 pub fn version() -> String {
-    "1.5.0"
+    "1.5.1"
 }
 
 /// Builds a server that owns the viewers in `viewers` (`0..max_entities` for one server that
 /// serves every viewer). Refuses a slice outside `0..max_entities` with `InvalidValue`.
-pub fn server(cfg: types.NetConfig, viewers: types.ViewerSlice, cookie_k0: u64, cookie_k1: u64) ->
-    Result[transport.NetServer, types.WireError] {
+pub fn server(
+    cfg: types.NetConfig,
+    viewers: types.ViewerSlice,
+    cookie_k0: u64,
+    cookie_k1: u64,
+) -> Result[transport.NetServer, types.WireError] {
     transport.new_net_server(cfg, viewers, cookie_k0, cookie_k1)
 }
 

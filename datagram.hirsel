@@ -56,8 +56,11 @@ pub fn zero_counters() -> Counters {
 
 /// A batch admitting up to `datagrams` datagrams of up to `payload` bytes each.
 pub fn new_batch(datagrams: u64, payload: u64) -> Batch {
-    Batch(payload, data: list.with_capacity(datagrams * payload),
-        items: list.with_capacity(datagrams))
+    Batch(
+        payload,
+        data: list.with_capacity(datagrams * payload),
+        items: list.with_capacity(datagrams),
+    )
 }
 
 pub fn clear(mut b: Batch) {
@@ -99,8 +102,8 @@ pub fn adopt(mut b: Batch, at: u64, len: u64, stamp_ns: u64, gen: u32) -> Result
     if len > b.payload {
         return Error(Oversize(len, max: b.payload))
     }
-    if at + len > list.len(b.data) || !list.push_within(mut b.items,
-        Item(at, len, stamp_ns, generation: gen)) {
+    if at + len > list.len(b.data)
+        || !list.push_within(mut b.items, Item(at, len, stamp_ns, generation: gen)) {
         return Error(Full)
     }
     Ok(())
@@ -133,8 +136,19 @@ pub fn new_queue(slots: u64, payload: u64, max_age_ns: u64) -> Queue {
     list.fill(mut lens, slots, 0)
     let mut stamps: List[u64] = list.with_capacity(slots)
     list.fill(mut stamps, slots, 0)
-    Queue(payload, max_age_ns, slots, data, lens, stamps, head: 0, queued: 0, generation: 0,
-        shut: None, counters: zero_counters())
+    Queue(
+        payload,
+        max_age_ns,
+        slots,
+        data,
+        lens,
+        stamps,
+        head: 0,
+        queued: 0,
+        generation: 0,
+        shut: None,
+        counters: zero_counters(),
+    )
 }
 
 pub fn queued(q: Queue) -> u64 {
@@ -224,8 +238,12 @@ pub fn recv(mut q: Queue, mut b: Batch, now_ns: u64) -> Progress {
     while q.queued > 0 {
         let slot = q.head
         let at = slot * q.payload
-        let pushed = push(mut b, list.slice(q.data, at, at + q.lens[slot]), q.stamps[slot],
-            q.generation)
+        let pushed = push(
+            mut b,
+            list.slice(q.data, at, at + q.lens[slot]),
+            q.stamps[slot],
+            q.generation,
+        )
         match pushed {
             Ok(()) => {
                 q.head = (q.head + 1) % q.slots

@@ -30,8 +30,17 @@ pub type FowEntity: shareable + send + cross {
 }
 
 pub fn empty_fow_entity() -> FowEntity noalloc {
-    FowEntity(entity_id: 0, team: 0, active: false, pos_x: 0.0f32, pos_y: 0.0f32, pos_z: 0.0f32,
-        vel_x: 0.0f32, vel_y: 0.0f32, vel_z: 0.0f32)
+    FowEntity(
+        entity_id: 0,
+        team: 0,
+        active: false,
+        pos_x: 0.0f32,
+        pos_y: 0.0f32,
+        pos_z: 0.0f32,
+        vel_x: 0.0f32,
+        vel_y: 0.0f32,
+        vel_z: 0.0f32,
+    )
 }
 
 /// Published N x N visibility bit matrix (row-major; bit (v, t) = 1 iff viewer v may receive t).
@@ -115,10 +124,24 @@ pub type FlatVoxelWorld: shareable + send + cross {
 pub fn flatten_voxel_world(w: voxel.World) -> FlatVoxelWorld {
     let n = voxel.world_chunk_count(w)
     if n == 0u64 {
-        return FlatVoxelWorld(min_cx: 0i32, min_cy: 0i32, min_cz: 0i32, dim_x: 0u64, dim_y: 0u64,
-            dim_z: 0u64, chunk_count: 0u64, slot_grid: list.new(), occ_l0: list.new(),
-            occ_l1: list.new(), and_l1: list.new(), occ_l2: list.new(), and_l2: list.new(),
-            air_vis: list.new(), solid_sides: list.new(), homo_mat: list.new())
+        return FlatVoxelWorld(
+            min_cx: 0i32,
+            min_cy: 0i32,
+            min_cz: 0i32,
+            dim_x: 0u64,
+            dim_y: 0u64,
+            dim_z: 0u64,
+            chunk_count: 0u64,
+            slot_grid: list.new(),
+            occ_l0: list.new(),
+            occ_l1: list.new(),
+            and_l1: list.new(),
+            occ_l2: list.new(),
+            and_l2: list.new(),
+            air_vis: list.new(),
+            solid_sides: list.new(),
+            homo_mat: list.new(),
+        )
     }
     let c0 = w.coords[0]
     let mut min_x = c0.x
@@ -188,10 +211,24 @@ pub fn flatten_voxel_world(w: voxel.World) -> FlatVoxelWorld {
             }
         }
     }
-    FlatVoxelWorld(min_cx: min_x, min_cy: min_y, min_cz: min_z, dim_x: dx, dim_y: dy, dim_z: dz,
-        chunk_count: n, slot_grid: take slot_grid, occ_l0: take occ_l0, occ_l1: take occ_l1,
-        and_l1: take and_l1, occ_l2: take occ_l2, and_l2: take and_l2, air_vis: take air_vis,
-        solid_sides: take solid_sides, homo_mat: take homo_mat)
+    FlatVoxelWorld(
+        min_cx: min_x,
+        min_cy: min_y,
+        min_cz: min_z,
+        dim_x: dx,
+        dim_y: dy,
+        dim_z: dz,
+        chunk_count: n,
+        slot_grid: take slot_grid,
+        occ_l0: take occ_l0,
+        occ_l1: take occ_l1,
+        and_l1: take and_l1,
+        occ_l2: take occ_l2,
+        and_l2: take and_l2,
+        air_vis: take air_vis,
+        solid_sides: take solid_sides,
+        homo_mat: take homo_mat,
+    )
 }
 
 fn flat_chunk_slot(fw: FlatVoxelWorld, cx: i32, cy: i32, cz: i32) -> i32 noalloc {
@@ -256,8 +293,12 @@ fn flat_brick_any_solid(fw: FlatVoxelWorld, bx_w: i32, by_w: i32, bz_w: i32) -> 
 /// Sound A3 air-connectivity prefilter over `FlatVoxelWorld` using each chunk's 15-bit `air_vis`
 /// and 6-bit `solid_sides`. Uses O(1) sealed-chunk rejection and a zero-alloc straight-line
 /// chunk probe before falling back to the full bounded BFS.
-pub fn flat_has_air_path(fw: FlatVoxelWorld, src: voxel.ChunkCoord, dst: voxel.ChunkCoord,
-    max_radius: i32) -> bool {
+pub fn flat_has_air_path(
+    fw: FlatVoxelWorld,
+    src: voxel.ChunkCoord,
+    dst: voxel.ChunkCoord,
+    max_radius: i32,
+) -> bool {
     if src == dst {
         return true
     }
@@ -374,8 +415,8 @@ pub fn flat_has_air_path(fw: FlatVoxelWorld, src: voxel.ChunkCoord, dst: voxel.C
     qy[0] = src.y
     qz[0] = src.z
     qin[0] = 255u8
-    let s_vidx = (nonneg_i32_to_u64(src.y - min_y) * rz + nonneg_i32_to_u64(src.z - min_z)) * rx +
-        nonneg_i32_to_u64(src.x - min_x)
+    let s_vidx = (nonneg_i32_to_u64(src.y - min_y) * rz + nonneg_i32_to_u64(src.z - min_z)) * rx
+        + nonneg_i32_to_u64(src.x - min_x)
     visited[s_vidx] = 63u8
     while head < tail {
         let cx = qx[head]
@@ -404,27 +445,36 @@ pub fn flat_has_air_path(fw: FlatVoxelWorld, src: voxel.ChunkCoord, dst: voxel.C
             if enter_face != 255u8 && !voxel.air_vis_connected(air_vis, enter_face, face) {
                 continue
             }
-            let nx = cx + (if face == voxel.FACE_PX {
-                1i32
-            } else if face == voxel.FACE_NX {
-                -1i32
-            } else {
-                0i32
-            })
-            let ny = cy + (if face == voxel.FACE_PY {
-                1i32
-            } else if face == voxel.FACE_NY {
-                -1i32
-            } else {
-                0i32
-            })
-            let nz = cz + (if face == voxel.FACE_PZ {
-                1i32
-            } else if face == voxel.FACE_NZ {
-                -1i32
-            } else {
-                0i32
-            })
+            let nx = cx
+                + (
+                    if face == voxel.FACE_PX {
+                        1i32
+                    } else if face == voxel.FACE_NX {
+                        -1i32
+                    } else {
+                        0i32
+                    }
+                )
+            let ny = cy
+                + (
+                    if face == voxel.FACE_PY {
+                        1i32
+                    } else if face == voxel.FACE_NY {
+                        -1i32
+                    } else {
+                        0i32
+                    }
+                )
+            let nz = cz
+                + (
+                    if face == voxel.FACE_PZ {
+                        1i32
+                    } else if face == voxel.FACE_NZ {
+                        -1i32
+                    } else {
+                        0i32
+                    }
+                )
             let n_enter = voxel.opposite_face(face)
             let n_slot = flat_chunk_slot(fw, nx, ny, nz)
             if n_slot >= 0i32 {
@@ -439,8 +489,8 @@ pub fn flat_has_air_path(fw: FlatVoxelWorld, src: voxel.ChunkCoord, dst: voxel.C
             if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
                 continue
             }
-            let vidx = (nonneg_i32_to_u64(ny - min_y) * rz + nonneg_i32_to_u64(nz - min_z)) * rx +
-                nonneg_i32_to_u64(nx - min_x)
+            let vidx = (nonneg_i32_to_u64(ny - min_y) * rz + nonneg_i32_to_u64(nz - min_z)) * rx
+                + nonneg_i32_to_u64(nx - min_x)
             let fbit: u8 = 1u8 << n_enter
             if (visited[vidx] & fbit) == 0u8 && tail < 512u64 {
                 visited[vidx] = visited[vidx] | fbit
@@ -487,9 +537,14 @@ pub fn entity_expanded_voxel_box(e: FowEntity, cfg: FowConfig) -> VoxelBox {
     let y1 = float.max_f32(e.pos_y, e.pos_y + dy) + cfg.height_m
     let z0 = float.min_f32(e.pos_z, e.pos_z + dz) - cfg.half_width_m
     let z1 = float.max_f32(e.pos_z, e.pos_z + dz) + cfg.half_width_m
-    VoxelBox(min_x: floor_i32(x0 * inv_v), min_y: floor_i32(y0 * inv_v), min_z: floor_i32(z0 *
-        inv_v), max_x: floor_i32(x1 * inv_v), max_y: floor_i32(y1 * inv_v), max_z: floor_i32(z1 *
-        inv_v))
+    VoxelBox(
+        min_x: floor_i32(x0 * inv_v),
+        min_y: floor_i32(y0 * inv_v),
+        min_z: floor_i32(z0 * inv_v),
+        max_x: floor_i32(x1 * inv_v),
+        max_y: floor_i32(y1 * inv_v),
+        max_z: floor_i32(z1 * inv_v),
+    )
 }
 
 fn lerp_i32(lo: i32, hi: i32, idx: u64, steps_m1: u64) -> i32 noalloc {
@@ -505,13 +560,20 @@ fn lerp_i32(lo: i32, hi: i32, idx: u64, steps_m1: u64) -> i32 noalloc {
 
 /// P1 Core Algorithm: Single-DDA 8x8 bit-lane ray bundle (`u64` of 64 live parallel rays)
 /// over voxel L1 OR/AND pyramids (A1), prefiltered by A3 face-pair air connectivity.
-pub fn test_pair_bitlane_bundle(fw: FlatVoxelWorld, a: FowEntity, b: FowEntity, cfg: FowConfig) ->
-    bool {
+pub fn test_pair_bitlane_bundle(
+    fw: FlatVoxelWorld,
+    a: FowEntity,
+    b: FowEntity,
+    cfg: FowConfig,
+) -> bool {
     let box_a = entity_expanded_voxel_box(a, cfg)
     let box_b = entity_expanded_voxel_box(b, cfg)
-    if box_a.max_x + 1i32 >= box_b.min_x && box_b.max_x + 1i32 >= box_a.min_x && box_a.max_y +
-        1i32 >= box_b.min_y && box_b.max_y + 1i32 >= box_a.min_y && box_a.max_z + 1i32 >=
-        box_b.min_z && box_b.max_z + 1i32 >= box_a.min_z {
+    if box_a.max_x + 1i32 >= box_b.min_x
+        && box_b.max_x + 1i32 >= box_a.min_x
+        && box_a.max_y + 1i32 >= box_b.min_y
+        && box_b.max_y + 1i32 >= box_a.min_y
+        && box_a.max_z + 1i32 >= box_b.min_z
+        && box_b.max_z + 1i32 >= box_a.min_z {
         return true
     }
     let ca_min = voxel.voxel_to_chunk(box_a.min_x, box_a.min_y, box_a.min_z)
@@ -700,8 +762,15 @@ pub fn test_pair_bitlane_bundle(fw: FlatVoxelWorld, a: FowEntity, b: FowEntity, 
 
 /// Fast hierarchical single-ray segment test caching chunk slot + L1 4^3 brick OR/AND state,
 /// descending to direct L0 column reads only inside mixed bricks.
-fn ray_segment_clear_a1(fw: FlatVoxelWorld, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) ->
-    bool {
+fn ray_segment_clear_a1(
+    fw: FlatVoxelWorld,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+) -> bool {
     let dx = x1 - x0
     let dy = y1 - y0
     let dz = z1 - z0
@@ -794,16 +863,23 @@ pub fn entity_stationary_voxel_box(e: FowEntity, cfg: FowConfig) -> VoxelBox {
     } else {
         2.0f32
     }
-    VoxelBox(min_x: floor_i32((e.pos_x - cfg.half_width_m) * inv_v), min_y: floor_i32(e.pos_y *
-        inv_v), min_z: floor_i32((e.pos_z - cfg.half_width_m) * inv_v), max_x: floor_i32((e.pos_x +
-        cfg.half_width_m) * inv_v), max_y: floor_i32((e.pos_y + cfg.height_m) * inv_v),
-        max_z: floor_i32((e.pos_z + cfg.half_width_m) * inv_v))
+    VoxelBox(
+        min_x: floor_i32((e.pos_x - cfg.half_width_m) * inv_v),
+        min_y: floor_i32(e.pos_y * inv_v),
+        min_z: floor_i32((e.pos_z - cfg.half_width_m) * inv_v),
+        max_x: floor_i32((e.pos_x + cfg.half_width_m) * inv_v),
+        max_y: floor_i32((e.pos_y + cfg.height_m) * inv_v),
+        max_z: floor_i32((e.pos_z + cfg.half_width_m) * inv_v),
+    )
 }
 
 /// Step from an entity's current head voxel toward its velocity look-ahead position (`vel * look_ahead_s`),
 /// stopping before any solid voxel so the look-ahead probe stays in reachable air.
-pub fn entity_future_head_air_safe(fw: FlatVoxelWorld, e: FowEntity, cfg: FowConfig) -> (i32, i32,
-    i32) {
+pub fn entity_future_head_air_safe(
+    fw: FlatVoxelWorld,
+    e: FowEntity,
+    cfg: FowConfig,
+) -> (i32, i32, i32) {
     let inv_v = if float.gt(cfg.voxel_size_m, 0.0001f32) {
         1.0f32 / cfg.voxel_size_m
     } else {
@@ -857,11 +933,20 @@ pub fn entity_future_head_air_safe(fw: FlatVoxelWorld, e: FowEntity, cfg: FowCon
 /// across all 4 XZ corners of A's box x all 4 XZ corners of B's box over A1 L1 OR+AND
 /// pyramids + A3 air prefilter, plus an air-safe velocity look-ahead probe when occluded.
 /// Canonicalizes (a, b) for exact symmetry.
-pub fn test_pair_16_rays_boxes(fw: FlatVoxelWorld, box_a: VoxelBox, box_b: VoxelBox, fut_a: (i32,
-    i32, i32), fut_b: (i32, i32, i32), max_air_chunk_radius: i32) -> bool {
-    if box_a.max_x + 1i32 >= box_b.min_x && box_b.max_x + 1i32 >= box_a.min_x && box_a.max_y +
-        1i32 >= box_b.min_y && box_b.max_y + 1i32 >= box_a.min_y && box_a.max_z + 1i32 >=
-        box_b.min_z && box_b.max_z + 1i32 >= box_a.min_z {
+pub fn test_pair_16_rays_boxes(
+    fw: FlatVoxelWorld,
+    box_a: VoxelBox,
+    box_b: VoxelBox,
+    fut_a: (i32, i32, i32),
+    fut_b: (i32, i32, i32),
+    max_air_chunk_radius: i32,
+) -> bool {
+    if box_a.max_x + 1i32 >= box_b.min_x
+        && box_b.max_x + 1i32 >= box_a.min_x
+        && box_a.max_y + 1i32 >= box_b.min_y
+        && box_b.max_y + 1i32 >= box_a.min_y
+        && box_a.max_z + 1i32 >= box_b.min_z
+        && box_b.max_z + 1i32 >= box_a.min_z {
         return true
     }
     let ca_min = voxel.voxel_to_chunk(box_a.min_x, box_a.min_y, box_a.min_z)
@@ -873,8 +958,14 @@ pub fn test_pair_16_rays_boxes(fw: FlatVoxelWorld, box_a: VoxelBox, box_b: Voxel
             return false
         }
     }
-    let swap_dir = box_a.min_x > box_b.min_x || (box_a.min_x == box_b.min_x && (box_a.min_y >
-        box_b.min_y || (box_a.min_y == box_b.min_y && box_a.min_z > box_b.min_z)))
+    let swap_dir = box_a.min_x > box_b.min_x
+        || (
+            box_a.min_x == box_b.min_x
+                && (
+                    box_a.min_y > box_b.min_y
+                        || (box_a.min_y == box_b.min_y && box_a.min_z > box_b.min_z)
+                )
+        )
     let (bsa, bsb, fa, fb) = if swap_dir {
         (box_b, box_a, fut_b, fut_a)
     } else {
@@ -899,8 +990,10 @@ pub fn test_pair_16_rays_boxes(fw: FlatVoxelWorld, box_a: VoxelBox, box_b: Voxel
     // Velocity look-ahead probe: reveal peekers `look_ahead_s` before they cross a corner.
     let (fax, fay, faz) = fa
     let (fbx, fby, fbz) = fb
-    if fax != ((bsa.min_x + bsa.max_x) >> 1i32) || faz != ((bsa.min_z + bsa.max_z) >> 1i32) ||
-        fbx != ((bsb.min_x + bsb.max_x) >> 1i32) || fbz != ((bsb.min_z + bsb.max_z) >> 1i32) {
+    if fax != ((bsa.min_x + bsa.max_x) >> 1i32)
+        || faz != ((bsa.min_z + bsa.max_z) >> 1i32)
+        || fbx != ((bsb.min_x + bsb.max_x) >> 1i32)
+        || fbz != ((bsb.min_z + bsb.max_z) >> 1i32) {
         if ray_segment_clear_a1(fw, fax, fay, faz, fbx, fby, fbz) {
             return true
         }
@@ -917,8 +1010,12 @@ pub fn test_pair_16_rays(fw: FlatVoxelWorld, a: FowEntity, b: FowEntity, cfg: Fo
 }
 
 /// Independent 1,024-ray L0 brute-force oracle for P1 verification.
-pub fn oracle_pair_visible_1024_l0(fw: FlatVoxelWorld, a: FowEntity, b: FowEntity,
-    cfg: FowConfig) -> bool {
+pub fn oracle_pair_visible_1024_l0(
+    fw: FlatVoxelWorld,
+    a: FowEntity,
+    b: FowEntity,
+    cfg: FowConfig,
+) -> bool {
     let inv_v = if float.gt(cfg.voxel_size_m, 0.0001f32) {
         1.0f32 / cfg.voxel_size_m
     } else {
@@ -952,8 +1049,15 @@ pub fn oracle_pair_visible_1024_l0(fw: FlatVoxelWorld, a: FowEntity, b: FowEntit
     false
 }
 
-fn l0_segment_clear(fw: FlatVoxelWorld, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) ->
-    bool {
+fn l0_segment_clear(
+    fw: FlatVoxelWorld,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+) -> bool {
     let dx = x1 - x0
     let dy = y1 - y0
     let dz = z1 - z0
@@ -979,8 +1083,12 @@ fn l0_segment_clear(fw: FlatVoxelWorld, x0: i32, y0: i32, z0: i32, x1: i32, y1: 
         px += dx_fp
         py += dy_fp
         pz += dz_fp
-        if flat_is_solid(fw, int.truncate(px >> 16i64), int.truncate(py >> 16i64),
-            int.truncate(pz >> 16i64)) {
+        if flat_is_solid(
+            fw,
+            int.truncate(px >> 16i64),
+            int.truncate(py >> 16i64),
+            int.truncate(pz >> 16i64),
+        ) {
             return false
         }
     }
@@ -1016,9 +1124,17 @@ pub fn new_fow_engine(cfg: FowConfig) -> FowEngine {
     list.fill(mut boxes, n, empty_voxel_box())
     let mut futs: List[(i32, i32, i32)] = list.with_capacity(n)
     list.fill(mut futs, n, (0i32, 0i32, 0i32))
-    FowEngine(cfg, slice_count: slices, current_slice: 0u64, last_vis_ms: take last_vis_ms,
-        has_ever_vis: take has_ever_vis, matrix: new_vis_matrix(n, true), pairs_tested_total: 0u64,
-        boxes: take boxes, futs: take futs)
+    FowEngine(
+        cfg,
+        slice_count: slices,
+        current_slice: 0u64,
+        last_vis_ms: take last_vis_ms,
+        has_ever_vis: take has_ever_vis,
+        matrix: new_vis_matrix(n, true),
+        pairs_tested_total: 0u64,
+        boxes: take boxes,
+        futs: take futs,
+    )
 }
 
 fn empty_voxel_box() -> VoxelBox noalloc {
@@ -1029,8 +1145,12 @@ fn empty_voxel_box() -> VoxelBox noalloc {
 /// Precomputes air-safe velocity-expanded boxes once per entity (O(N)) and runs the 16-ray
 /// A1+A3 test on this slice's enemy pairs. Box scratch lives on `eng`, so a call allocates
 /// nothing.
-pub fn step_fow_slice(mut eng: FowEngine, fw: FlatVoxelWorld, entities: List[FowEntity],
-    now_ms: u64) -> u64 {
+pub fn step_fow_slice(
+    mut eng: FowEngine,
+    fw: FlatVoxelWorld,
+    entities: List[FowEntity],
+    now_ms: u64,
+) -> u64 {
     let n = order.min(eng.cfg.max_entities, list.len(entities))
     let slice = eng.current_slice
     let sc = eng.slice_count
@@ -1068,8 +1188,14 @@ pub fn step_fow_slice(mut eng: FowEngine, fw: FlatVoxelWorld, entities: List[Fow
             let p_ij = i * eng.cfg.max_entities + j
             let p_ji = j * eng.cfg.max_entities + i
             if in_slice {
-                let clear = test_pair_16_rays_boxes(fw, eng.boxes[i], eng.boxes[j], eng.futs[i],
-                    eng.futs[j], eng.cfg.max_air_chunk_radius)
+                let clear = test_pair_16_rays_boxes(
+                    fw,
+                    eng.boxes[i],
+                    eng.boxes[j],
+                    eng.futs[i],
+                    eng.futs[j],
+                    eng.cfg.max_air_chunk_radius,
+                )
                 tested += 1u64
                 if clear {
                     eng.last_vis_ms[p_ij] = now_ms
@@ -1079,13 +1205,13 @@ pub fn step_fow_slice(mut eng: FowEngine, fw: FlatVoxelWorld, entities: List[Fow
                     vis_set(mut eng.matrix, i16, j16, true)
                     vis_set(mut eng.matrix, j16, i16, true)
                 } else {
-                    let persist = eng.has_ever_vis[p_ij] != 0u8 && now_ms <= eng.last_vis_ms[p_ij] +
-                        eng.cfg.persist_ms
+                    let persist = eng.has_ever_vis[p_ij] != 0u8
+                        && now_ms <= eng.last_vis_ms[p_ij] + eng.cfg.persist_ms
                     vis_set(mut eng.matrix, i16, j16, persist)
                     vis_set(mut eng.matrix, j16, i16, persist)
                 }
-            } else if eng.has_ever_vis[p_ij] != 0u8 && now_ms > eng.last_vis_ms[p_ij] +
-                eng.cfg.persist_ms {
+            } else if eng.has_ever_vis[p_ij] != 0u8
+                && now_ms > eng.last_vis_ms[p_ij] + eng.cfg.persist_ms {
                 if vis_get(eng.matrix, i16, j16) {
                     vis_set(mut eng.matrix, i16, j16, false)
                     vis_set(mut eng.matrix, j16, i16, false)

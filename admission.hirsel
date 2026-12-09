@@ -39,17 +39,25 @@ pub opaque type Admission: send {
 /// generated hash key. Passing now_ns from the transport clock makes the
 /// limiter usable in both a native receive loop and a deterministic replay.
 pub fn new(limits: Limits, hash_k0: u64, hash_k1: u64, now_ns: u64) -> Result[Admission, Refusal] {
-    if limits.source_sets == 0u64 || limits.source_sets > 0x3fff_ffff_ffff_ffffu64 ||
-        limits.per_source_burst == 0u64 || limits.aggregate_burst == 0u64 ||
-        limits.per_source_refill_ns == 0u64 || limits.aggregate_refill_ns == 0u64 {
+    if limits.source_sets == 0u64
+        || limits.source_sets > 0x3fff_ffff_ffff_ffffu64
+        || limits.per_source_burst == 0u64
+        || limits.aggregate_burst == 0u64
+        || limits.per_source_refill_ns == 0u64
+        || limits.aggregate_refill_ns == 0u64 {
         return Error(InvalidLimits)
     }
     let slots = limits.source_sets * ways
     let mut sources: List[Option[Source]] = list.with_capacity(slots)
     list.fill(mut sources, slots, None)
-    Ok(Admission(limits, hash_k0, hash_k1, last_now_ns: now_ns,
+    Ok(Admission(
+        limits,
+        hash_k0,
+        hash_k1,
+        last_now_ns: now_ns,
         aggregate: Bucket(tokens: limits.aggregate_burst, refilled_at: now_ns),
-        sources: take sources))
+        sources: take sources,
+    ))
 }
 
 fn refill(bucket: Bucket, burst: u64, interval: u64, now_ns: u64) -> Bucket noalloc {
@@ -94,8 +102,12 @@ pub fn admit(mut a: Admission, transport_source: Ip, now_ns: u64) -> Result[(), 
     for slot in start .. start + ways {
         match a.sources[slot] {
             Some(source) => {
-                let mut bucket = refill(source.bucket, limits.per_source_burst,
-                    limits.per_source_refill_ns, now_ns)
+                let mut bucket = refill(
+                    source.bucket,
+                    limits.per_source_burst,
+                    limits.per_source_refill_ns,
+                    now_ns,
+                )
                 if source.ip == ip {
                     if bucket.tokens == 0u64 {
                         return Error(SourceLimit)
@@ -119,8 +131,12 @@ pub fn admit(mut a: Admission, transport_source: Ip, now_ns: u64) -> Result[(), 
     let Some(slot) = vacant else {
         return Error(SourceTableFull)
     }
-    a.sources[slot] = Some(
-        Source(ip, bucket: Bucket(tokens: limits.per_source_burst - 1u64, refilled_at: now_ns)))
+    a.sources[
+        slot
+    ] = Some(Source(
+        ip,
+        bucket: Bucket(tokens: limits.per_source_burst - 1u64, refilled_at: now_ns),
+    ))
     a.aggregate.tokens -= 1u64
     Ok(())
 }

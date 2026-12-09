@@ -1,10 +1,24 @@
 // Verification laws for hirsel.ai/netcode_io.
 // Each law names the bug it catches and checks against an independent oracle.
 fn empty_flat_world() -> netcode.fow.FlatVoxelWorld {
-    netcode.fow.FlatVoxelWorld(min_cx: 0i32, min_cy: 0i32, min_cz: 0i32, dim_x: 0u64, dim_y: 0u64,
-        dim_z: 0u64, chunk_count: 0u64, slot_grid: list.new(), occ_l0: list.new(),
-        occ_l1: list.new(), and_l1: list.new(), occ_l2: list.new(), and_l2: list.new(),
-        air_vis: list.new(), solid_sides: list.new(), homo_mat: list.new())
+    netcode.fow.FlatVoxelWorld(
+        min_cx: 0i32,
+        min_cy: 0i32,
+        min_cz: 0i32,
+        dim_x: 0u64,
+        dim_y: 0u64,
+        dim_z: 0u64,
+        chunk_count: 0u64,
+        slot_grid: list.new(),
+        occ_l0: list.new(),
+        occ_l1: list.new(),
+        and_l1: list.new(),
+        occ_l2: list.new(),
+        and_l2: list.new(),
+        air_vis: list.new(),
+        solid_sides: list.new(),
+        homo_mat: list.new(),
+    )
 }
 
 /// Fog of War unit law: a worker spawned with `fow_unit.spawn_fow_unit`, pumped once per
@@ -16,9 +30,17 @@ fn empty_flat_world() -> netcode.fow.FlatVoxelWorld {
 @test
 fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
     let n = 64u64
-    let fcfg = netcode.fow.FowConfig(max_entities: n, fow_hz: 30u32, server_hz: 120u32,
-        persist_ms: 200u64, voxel_size_m: 0.5f32, look_ahead_s: 0.15f32, half_width_m: 0.4f32,
-        height_m: 1.8f32, max_air_chunk_radius: 6i32)
+    let fcfg = netcode.fow.FowConfig(
+        max_entities: n,
+        fow_hz: 30u32,
+        server_hz: 120u32,
+        persist_ms: 200u64,
+        voxel_size_m: 0.5f32,
+        look_ahead_s: 0.15f32,
+        half_width_m: 0.4f32,
+        height_m: 1.8f32,
+        max_air_chunk_radius: 6i32,
+    )
     let flat = empty_flat_world()
     let mut pcg = std.rand.new(422510u64, 23u64)
     let mut entities: List[netcode.fow.FowEntity] = list.with_capacity(n)
@@ -34,8 +56,13 @@ fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
         e.pos_z = float.from_int(pz)
         list.push(mut entities, e)
     }
-    let world_latest = latest.new(arc.new(fow_unit.FowWorldSnapshot(world: shared.new(clone(flat)),
-        entities: clone(entities), now_ms: 1000u64)))
+    let world_latest = latest
+        .new(arc
+        .new(fow_unit.FowWorldSnapshot(
+        world: shared.new(clone(flat)),
+        entities: clone(entities),
+        now_ms: 1000u64,
+    )))
     let vis_latest = latest.new(arc.new(netcode.fow.new_vis_matrix(n, false)))
     let handle = result.unwrap(fow_unit.spawn_fow_unit(tasks, fcfg, world_latest, vis_latest))
     let mut inline = netcode.fow.new_fow_engine(fcfg)
@@ -45,13 +72,21 @@ fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
         // Deactivate and reactivate entities between slices so persistence state matters.
         let flip = (s * 7u64) % n
         entities[flip].active = !entities[flip].active
-        latest.publish(world_latest, arc.new(fow_unit.FowWorldSnapshot(
-            world: shared.new(clone(flat)), entities: clone(entities), now_ms)))
+        latest.publish(
+            world_latest,
+            arc
+                .new(fow_unit.FowWorldSnapshot(
+                world: shared.new(clone(flat)),
+                entities: clone(entities),
+                now_ms,
+            )),
+        )
         let stamp = result.unwrap(fow_unit.pump_fow_unit_once(handle))
         let _ = netcode.fow.step_fow_slice(mut inline, flat, entities, now_ms)
         let published = latest.read(vis_latest)
-        if stamp != now_ms || published.stamp_ms != inline.matrix.stamp_ms || published.bits !=
-            inline.matrix.bits {
+        if stamp != now_ms
+            || published.stamp_ms != inline.matrix.stamp_ms
+            || published.bits != inline.matrix.bits {
             all_equal = false
         }
     }
@@ -64,8 +99,10 @@ fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
 }
 
 @test
-fn law_udp_send_marks_and_refuses_before_sending(network: Net, clock: Clock) -> Result[(),
-    ()] waits {
+fn law_udp_send_marks_and_refuses_before_sending(
+    network: Net,
+    clock: Clock,
+) -> Result[(), ()] waits {
     let options = UdpOptions(slots: 4, slot_bytes: 1536, recv_bytes: 4096, send_bytes: 4096)
     let (take socket, addr) = result.unwrap(host.udp_bind(network, net.localhost(0), options))
     let mut receiver = take socket
@@ -75,8 +112,9 @@ fn law_udp_send_marks_and_refuses_before_sending(network: Net, clock: Clock) -> 
     let mut packets: List[UdpPacket] = list.with_capacity(4)
     let mut received: Bytes = list.with_capacity(16)
     let message = string.as_bytes("abc")
-    let Error(Oversize(max: 2)) = udp.udp_send_one(mut sender, addr, 2, message, 2, 46,
-        mut tx) else {
+    let Error(
+        Oversize(max: 2),
+    ) = udp.udp_send_one(mut sender, addr, 2, message, 2, 46, mut tx) else {
         return Error(())
     }
     let Error(Exhausted) = udp.udp_send_one(mut sender, addr, 3, message, 2, 46, mut absent) else {
@@ -115,13 +153,17 @@ fn pattern_frame(seed: u64, len: u64) -> Bytes {
 /// marks, a stranger's or truncated datagram admitted as the peer's, an oversize datagram
 /// admitted because it fit the buffer, and a send that issues part of an over-long batch.
 @test
-fn law_udp_batch_moves_whole_datagrams_from_the_peer(network: Net, clock: Clock) -> Result[(),
-    ()] waits {
+fn law_udp_batch_moves_whole_datagrams_from_the_peer(
+    network: Net,
+    clock: Clock,
+) -> Result[(), ()] waits {
     let options = UdpOptions(slots: 16, slot_bytes: 2048, recv_bytes: 65536, send_bytes: 65536)
     let (take socket, addr) = result.unwrap(host.udp_bind(network, net.localhost(0), options))
     let mut receiver = take socket
-    let (take peer_socket, peer_addr) = result.unwrap(
-        host.udp_bind(network, net.localhost(0), options))
+    let (
+        take peer_socket,
+        peer_addr,
+    ) = result.unwrap(host.udp_bind(network, net.localhost(0), options))
     let mut peer = take peer_socket
     let mut stranger = result.unwrap(host.udp_open(network, false, options))
     let sizes = [1200u64, 1200u64, 1199u64, 0u64]
@@ -134,8 +176,9 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(network: Net, clock: Clock)
     let mut short_tx: List[UdpTx] = list.with_capacity(3)
     let mut tx: List[UdpTx] = list.with_capacity(4)
     let until = At(clock, host.mono_ns(clock) + 5000000000)
-    let Error(Exhausted) = udp.udp_send_batch(mut peer, addr, out, 1, 46, mut short_tx,
-        until) else {
+    let Error(
+        Exhausted,
+    ) = udp.udp_send_batch(mut peer, addr, out, 1, 46, mut short_tx, until) else {
         return Error(())
     }
     let mut big = netcode.datagram.new_batch(1, 1201)
@@ -143,8 +186,9 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(network: Net, clock: Clock)
         return Error(())
     }
     // Order on the wire: stranger 1,200; peer 1,201; peer batch of four.
-    let Ok(Moved(1)) = udp.udp_send_batch(mut stranger, addr, big_slice(out), 1, 46, mut tx,
-        until) else {
+    let Ok(
+        Moved(1),
+    ) = udp.udp_send_batch(mut stranger, addr, big_slice(out), 1, 46, mut tx, until) else {
         return Error(())
     }
     let Ok(Moved(1)) = udp.udp_send_batch(mut peer, addr, big, 1, 46, mut tx, until) else {
@@ -159,8 +203,18 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(network: Net, clock: Clock)
     let before = host.mono_ns(clock)
     let mut seen = 0u64
     while seen < 6 {
-        let Ok(_) = udp.udp_recv_batch(mut receiver, peer_addr, mut b, 7, mut counters, mut pkts,
-            clock, until) else {
+        let Ok(
+            _,
+        ) = udp.udp_recv_batch(
+            mut receiver,
+            peer_addr,
+            mut b,
+            7,
+            mut counters,
+            mut pkts,
+            clock,
+            until,
+        ) else {
             return Error(())
         }
         seen = netcode.datagram.count(b) + counters.stale + counters.oversize
@@ -169,14 +223,18 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(network: Net, clock: Clock)
         }
     }
     let after = host.mono_ns(clock)
-    if netcode.datagram.count(b) != 4 || counters.stale != 1 || counters.oversize != 1 ||
-        counters.moved != 4 {
+    if netcode.datagram.count(b) != 4
+        || counters.stale != 1
+        || counters.oversize != 1
+        || counters.moved != 4 {
         return Error(())
     }
     for i in 0u64 .. 4 {
         let netcode.datagram.Item(stamp_ns, generation, ..) = b.items[i]
-        if netcode.datagram.bytes_of(b, i) != pattern_frame(i, sizes[i]) || generation != 7 ||
-            stamp_ns < before || stamp_ns > after {
+        if netcode.datagram.bytes_of(b, i) != pattern_frame(i, sizes[i])
+            || generation != 7
+            || stamp_ns < before
+            || stamp_ns > after {
             return Error(())
         }
     }
@@ -196,15 +254,29 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(network: Net, clock: Clock)
         }
     }
     // A 1,200-byte datagram into 1,000 spare bytes is truncated by the host: counted, refused.
-    let mut small = netcode.datagram.Batch(payload: 1200, data: list.with_capacity(1000),
-        items: list.with_capacity(1))
+    let mut small = netcode.datagram.Batch(
+        payload: 1200,
+        data: list.with_capacity(1000),
+        items: list.with_capacity(1),
+    )
     let mut one: List[UdpPacket] = list.with_capacity(1)
-    let Ok(Moved(1)) = udp.udp_send_batch(mut peer, addr, big_slice(out), 1, 46, mut tx,
-        until) else {
+    let Ok(
+        Moved(1),
+    ) = udp.udp_send_batch(mut peer, addr, big_slice(out), 1, 46, mut tx, until) else {
         return Error(())
     }
-    let Ok(Blocked) = udp.udp_recv_batch(mut receiver, peer_addr, mut small, 7, mut counters,
-        mut one, clock, until) else {
+    let Ok(
+        Blocked,
+    ) = udp.udp_recv_batch(
+        mut receiver,
+        peer_addr,
+        mut small,
+        7,
+        mut counters,
+        mut one,
+        clock,
+        until,
+    ) else {
         return Error(())
     }
     if counters.truncated != 1 || netcode.datagram.count(small) != 0 {

@@ -14,9 +14,16 @@ pub type ClientInputRing: send + cross {
 }
 
 pub fn new_client_input_ring() -> ClientInputRing noalloc {
-    ClientInputRing(cmds: [types.empty_input_cmd(0); 64], present: [false; 64], latest_tick: 0,
-        has_latest: false, last_acked_tick: 0, has_acked: false, latched_buttons: 0,
-        latched_subtick_fire: 0)
+    ClientInputRing(
+        cmds: [types.empty_input_cmd(0); 64],
+        present: [false; 64],
+        latest_tick: 0,
+        has_latest: false,
+        last_acked_tick: 0,
+        has_acked: false,
+        latched_buttons: 0,
+        latched_subtick_fire: 0,
+    )
 }
 
 /// Latch momentary button presses so clicks shorter than one tick are never dropped.
@@ -65,8 +72,13 @@ pub fn get_client_cmd(ring: ClientInputRing, tick: u32) -> Option[types.InputCmd
 }
 
 /// Build an ACK-driven redundant InputBundle (newest-first: cmds[0] = end_tick, cmds[i] = end_tick - i).
-pub fn build_input_bundle(ring: ClientInputRing, interp_tick_offset: u8, interp_frac: u8,
-    nack_count: u8, nack_ids: Inline[u16, 16]) -> types.InputBundle {
+pub fn build_input_bundle(
+    ring: ClientInputRing,
+    interp_tick_offset: u8,
+    interp_frac: u8,
+    nack_count: u8,
+    nack_ids: Inline[u16, 16],
+) -> types.InputBundle {
     let mut bundle = types.empty_input_bundle()
     bundle.interp_tick_offset = interp_tick_offset
     bundle.interp_frac = interp_frac
@@ -123,16 +135,29 @@ pub type ServerInputRing: send + cross {
 }
 
 pub fn new_server_input_ring() -> ServerInputRing noalloc {
-    ServerInputRing(cmds: [types.empty_input_cmd(0); 64], present: [false; 64],
-        bundle_end_ticks: [0u32; 64], interp_offsets: [0u8; 64], interp_fracs: [0u8; 64],
-        last_consumed_tick: 0, has_consumed: false, last_cmd: types.empty_input_cmd(0),
-        highest_received_tick: 0, has_received: false, total_consumed: 0, total_starved: 0,
-        total_rejected: 0)
+    ServerInputRing(
+        cmds: [types.empty_input_cmd(0); 64],
+        present: [false; 64],
+        bundle_end_ticks: [0u32; 64],
+        interp_offsets: [0u8; 64],
+        interp_fracs: [0u8; 64],
+        last_consumed_tick: 0,
+        has_consumed: false,
+        last_cmd: types.empty_input_cmd(0),
+        highest_received_tick: 0,
+        has_received: false,
+        total_consumed: 0,
+        total_starved: 0,
+        total_rejected: 0,
+    )
 }
 
 /// Ingest a client InputBundle on the server with strict DoS bounds and monotonicity.
-pub fn ingest_bundle(mut ring: ServerInputRing, server_tick: u32, bundle: types.InputBundle) ->
-    Result[u64, types.WireError] noalloc {
+pub fn ingest_bundle(
+    mut ring: ServerInputRing,
+    server_tick: u32,
+    bundle: types.InputBundle,
+) -> Result[u64, types.WireError] noalloc {
     let count: u64 = int.widen(bundle.cmd_count)
     if count == 0u64 || count > types.MAX_INPUT_CMD_COUNT {
         ring.total_rejected += 1u64
@@ -228,19 +253,32 @@ pub fn consume_server_tick(mut ring: ServerInputRing, server_tick: u32) -> Consu
         ring.last_consumed_tick = server_tick
         ring.has_consumed = true
         ring.last_cmd = cmd
-        ConsumedInput(cmd, bundle_end_tick: Some(bundle_end_tick), interp_tick_offset: off,
-            interp_frac: frac, starved: false, queue_depth_ticks: depth)
+        ConsumedInput(
+            cmd,
+            bundle_end_tick: Some(bundle_end_tick),
+            interp_tick_offset: off,
+            interp_frac: frac,
+            starved: false,
+            queue_depth_ticks: depth,
+        )
     } else {
         ring.total_starved += 1u64
         ring.last_consumed_tick = server_tick
         ring.has_consumed = true
         let mut ext = ring.last_cmd
         ext.tick = server_tick
-        ext.buttons = ext.buttons & (types.BTN_ADS | types.BTN_CROUCH | types.BTN_PRONE |
-            types.BTN_SPRINT)
+        ext
+            .buttons = ext.buttons
+            & (types.BTN_ADS | types.BTN_CROUCH | types.BTN_PRONE | types.BTN_SPRINT)
         ext.subtick_fire = 0u8
-        ConsumedInput(cmd: ext, bundle_end_tick: None, interp_tick_offset: 0u8, interp_frac: 0u8,
-            starved: true, queue_depth_ticks: depth)
+        ConsumedInput(
+            cmd: ext,
+            bundle_end_tick: None,
+            interp_tick_offset: 0u8,
+            interp_frac: 0u8,
+            starved: true,
+            queue_depth_ticks: depth,
+        )
     }
 }
 

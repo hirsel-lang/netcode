@@ -39,13 +39,28 @@ pub type ServerPeer: send + cross {
 }
 
 pub fn empty_server_peer(client_id: u16) -> ServerPeer noalloc {
-    ServerPeer(active: false, client_id, conn_id: client_id + 1u16, activation: 0u64,
-        peer_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16), next_send_seq: 1u64,
-        sent_snapshots: [SentSnapshot(counter: 0u64, sent_ns: 0u64); 64], last_rtt_ack: 0u64,
-        replay: wire.new_replay_protector(), ack_tracker: wire.new_seq_ack_tracker(),
-        input_ring: input.new_server_input_ring(), queue_mon: clock.new_server_queue_monitor(),
-        srtt_ns: None, ch0_queue: [types.empty_control_event(); 8], ch0_count: 0u8, ch1_head: 0u64,
-        ch1_len: 0u64, bytes_sent_total: 0u64, packets_sent_total: 0u64, packets_recv_total: 0u64)
+    ServerPeer(
+        active: false,
+        client_id,
+        conn_id: client_id + 1u16,
+        activation: 0u64,
+        peer_addr: Addr(ip: net.LOCALHOST_V4, port: 0u16),
+        next_send_seq: 1u64,
+        sent_snapshots: [SentSnapshot(counter: 0u64, sent_ns: 0u64); 64],
+        last_rtt_ack: 0u64,
+        replay: wire.new_replay_protector(),
+        ack_tracker: wire.new_seq_ack_tracker(),
+        input_ring: input.new_server_input_ring(),
+        queue_mon: clock.new_server_queue_monitor(),
+        srtt_ns: None,
+        ch0_queue: [types.empty_control_event(); 8],
+        ch0_count: 0u8,
+        ch1_head: 0u64,
+        ch1_len: 0u64,
+        bytes_sent_total: 0u64,
+        packets_sent_total: 0u64,
+        packets_recv_total: 0u64,
+    )
 }
 
 /// Bytes reserved past the datagram limit so an entity record that overflows the budget is
@@ -59,8 +74,11 @@ pub type PacketScratch: send {
 }
 
 pub fn new_packet_scratch(cfg: types.NetConfig) -> PacketScratch {
-    PacketScratch(plain: list.with_capacity(cfg.max_datagram_bytes + OVERFLOW_SLACK_BYTES),
-        sealed: list.with_capacity(cfg.max_datagram_bytes), empty_extra: list.with_capacity(0u64))
+    PacketScratch(
+        plain: list.with_capacity(cfg.max_datagram_bytes + OVERFLOW_SLACK_BYTES),
+        sealed: list.with_capacity(cfg.max_datagram_bytes),
+        empty_extra: list.with_capacity(0u64),
+    )
 }
 
 pub type SnapshotToSeal: send {
@@ -89,8 +107,12 @@ pub type NetServer: send {
 
 /// Allocate a server owning the viewers in `viewers` (`0..cfg.max_entities` for every viewer).
 /// Per-viewer state scales with the slice length. Refuses a reversed or out-of-range slice.
-pub fn new_net_server(cfg: types.NetConfig, viewers: types.ViewerSlice, cookie_k0: u64,
-    cookie_k1: u64) -> Result[NetServer, types.WireError] {
+pub fn new_net_server(
+    cfg: types.NetConfig,
+    viewers: types.ViewerSlice,
+    cookie_k0: u64,
+    cookie_k1: u64,
+) -> Result[NetServer, types.WireError] {
     let baselines = baseline.new_server_baselines(cfg, viewers)?
     let scheduler = priority.new_priority_scheduler(cfg, viewers)?
     let nv = types.slice_len(viewers)
@@ -101,10 +123,20 @@ pub fn new_net_server(cfg: types.NetConfig, viewers: types.ViewerSlice, cookie_k
     let ch1_total = nv * cfg.ch1_queue_capacity
     let mut ch1_queue: List[types.BlockFragment] = list.with_capacity(ch1_total)
     list.fill(mut ch1_queue, ch1_total, types.empty_block_fragment())
-    Ok(NetServer(config: cfg, viewers, server_tick: 0u32, cookie_k0, cookie_k1, peers: take peers,
-        ch1_queue: take ch1_queue, world_ring: baseline.new_world_snapshot_ring(cfg.max_entities),
-        baselines: take baselines, scheduler: take scheduler, scratch: new_packet_scratch(cfg),
-        snapshot_to_seal: None))
+    Ok(NetServer(
+        config: cfg,
+        viewers,
+        server_tick: 0u32,
+        cookie_k0,
+        cookie_k1,
+        peers: take peers,
+        ch1_queue: take ch1_queue,
+        world_ring: baseline.new_world_snapshot_ring(cfg.max_entities),
+        baselines: take baselines,
+        scheduler: take scheduler,
+        scratch: new_packet_scratch(cfg),
+        snapshot_to_seal: None,
+    ))
 }
 
 pub fn activate_peer(mut srv: NetServer, client_id: u16, conn_id: u16, peer_addr: Addr) noalloc {
@@ -143,8 +175,11 @@ pub fn server_rewind_rtt_ns(srv: NetServer, client_id: u16) -> Option[u64] noall
 /// local monotonic acceptance time in the clock domain used by the receive path. For a batch,
 /// report only the accepted prefix. Duplicate reports preserve the first acceptance time.
 /// Returns false when the peer activation or sequence is no longer tracked.
-pub fn server_note_snapshot_sent(mut srv: NetServer, send: SnapshotSend, sent_ns: u64) ->
-    bool noalloc {
+pub fn server_note_snapshot_sent(
+    mut srv: NetServer,
+    send: SnapshotSend,
+    sent_ns: u64,
+) -> bool noalloc {
     let Some(local) = types.slice_local(srv.viewers, send.viewer) else {
         return false
     }
@@ -181,19 +216,24 @@ fn sample_peer_rtt(mut peer: ServerPeer, ack: types.AckHeader, now_ns: u64) noal
     let sample = now_ns - sent.sent_ns
     // The peer supplies ACK sequence numbers. Both timestamps come from the server clock.
     // Use an integer 1/8 EWMA after the first sample, with no overflow in the adjustment.
-    peer.srtt_ns = Some(match peer.srtt_ns {
-        None => sample,
-        Some(previous) => if sample >= previous {
-            previous + (sample - previous) / 8u64
-        } else {
-            previous - (previous - sample) / 8u64
-        }
-    })
+    peer.srtt_ns = Some(
+        match peer.srtt_ns {
+            None => sample,
+            Some(previous) => if sample >= previous {
+                previous + (sample - previous) / 8u64
+            } else {
+                previous - (previous - sample) / 8u64
+            }
+        },
+    )
     peer.last_rtt_ack = counter
 }
 
-pub fn queue_control_event(mut srv: NetServer, client_id: u16, ev: types.ControlEvent) ->
-    bool noalloc {
+pub fn queue_control_event(
+    mut srv: NetServer,
+    client_id: u16,
+    ev: types.ControlEvent,
+) -> bool noalloc {
     let local = match types.slice_local(srv.viewers, client_id) {
         Some(l) => l,
         None => return false
@@ -211,8 +251,11 @@ pub fn queue_control_event(mut srv: NetServer, client_id: u16, ev: types.Control
 /// Refuses with `CapacityRefused` while the queue holds `cfg.ch1_queue_capacity` fragments
 /// (nothing queued is overwritten), and with `InvalidValue` for a viewer outside the slice or
 /// a fragment that can never fit `cfg.ch1_budget_bytes`.
-pub fn queue_block_fragment(mut srv: NetServer, client_id: u16, frag: types.BlockFragment) ->
-    Result[(), types.WireError] noalloc {
+pub fn queue_block_fragment(
+    mut srv: NetServer,
+    client_id: u16,
+    frag: types.BlockFragment,
+) -> Result[(), types.WireError] noalloc {
     let local = match types.slice_local(srv.viewers, client_id) {
         Some(l) => l,
         None => return Error(InvalidValue)
@@ -234,15 +277,21 @@ pub fn queue_block_fragment(mut srv: NetServer, client_id: u16, frag: types.Bloc
 
 /// Ingest a client input packet after opening it with this peer's opener and replay window.
 /// Pass the authenticated outer header from open_packet and the local monotonic receive time.
-pub fn server_handle_input_payload(mut srv: NetServer, client_id: u16,
-    header: types.PacketOuterHeader, peer_addr: Addr, now_ns: u64, plain: Bytes) -> Result[u64,
-    types.WireError] {
+pub fn server_handle_input_payload(
+    mut srv: NetServer,
+    client_id: u16,
+    header: types.PacketOuterHeader,
+    peer_addr: Addr,
+    now_ns: u64,
+    plain: Bytes,
+) -> Result[u64, types.WireError] {
     let local = match types.slice_local(srv.viewers, client_id) {
         Some(l) => l,
         None => return Error(InvalidValue)
     }
-    if !srv.peers[local].active || header.conn_id != srv.peers[local].conn_id || header.pkt_type !=
-        types.PKT_INPUT {
+    if !srv.peers[local].active
+        || header.conn_id != srv.peers[local].conn_id
+        || header.pkt_type != types.PKT_INPUT {
         return Error(InvalidValue)
     }
     let pkt_seq = header.pkt_seq
@@ -254,8 +303,14 @@ pub fn server_handle_input_payload(mut srv: NetServer, client_id: u16,
     wire.record_received_seq(mut srv.peers[local].ack_tracker, pkt_seq, now_ns)
     clock.note_client_packet_arrival(mut srv.peers[local].queue_mon, now_ns)
     sample_peer_rtt(mut srv.peers[local], ack_hdr, now_ns)
-    let _ = baseline.process_ack_window(mut srv.baselines, srv.world_ring, client_id,
-        srv.server_tick, ack_hdr.ack, ack_hdr.ack_bits)
+    let _ = baseline.process_ack_window(
+        mut srv.baselines,
+        srv.world_ring,
+        client_id,
+        srv.server_tick,
+        ack_hdr.ack,
+        ack_hdr.ack_bits,
+    )
     if bundle.nack_count > 0u8 {
         baseline.apply_nack_ids(mut srv.baselines, client_id, bundle.nack_count, bundle.nack_ids)
     }
@@ -292,9 +347,16 @@ type EntityCursor {
 
 /// Encode state-record candidates `from..to` of the scheduler's selection greedily in order:
 /// each is written once in place and rolled back when it overflows `max_plain_bits`.
-fn emit_state_records(mut srv: NetServer, mut w: bitpack.Writer, mut cur: EntityCursor,
-    client_id: u16, seq: u32, from: u64, to: u64, max_plain_bits: u64) -> Result[(),
-    types.WireError] {
+fn emit_state_records(
+    mut srv: NetServer,
+    mut w: bitpack.Writer,
+    mut cur: EntityCursor,
+    client_id: u16,
+    seq: u32,
+    from: u64,
+    to: u64,
+    max_plain_bits: u64,
+) -> Result[(), types.WireError] {
     let min_bits = wire.min_entity_record_bits(srv.config.max_entities)
     for i in from .. to {
         let used = cur.base_bits + bitpack.bits_written(w)
@@ -316,8 +378,16 @@ fn emit_state_records(mut srv: NetServer, mut w: bitpack.Writer, mut cur: Entity
             types.DELTA_FROM_ACKED
         }
         let life = baseline.record_life(srv.baselines, client_id, eid)
-        wire.write_entity_record(mut w, srv.config.max_entities, eid, mode, base_tag, life,
-            cur_state, base_st)?
+        wire.write_entity_record(
+            mut w,
+            srv.config.max_entities,
+            eid,
+            mode,
+            base_tag,
+            life,
+            cur_state,
+            base_st,
+        )?
         if cur.base_bits + bitpack.bits_written(w) > max_plain_bits {
             let blank = bitpack.writer()
             let full = replace(mut w, take blank)
@@ -336,22 +406,36 @@ fn emit_state_records(mut srv: NetServer, mut w: bitpack.Writer, mut cur: Entity
 /// Write a `DELTA_REMOVE` for every entity the client may hold that is out of this tick's
 /// scope (despawned, hidden, or past the entity count), in ascending id order while it fits.
 /// A removal is resent in every snapshot until the client acknowledges one.
-fn emit_removals(mut srv: NetServer, mut w: bitpack.Writer, mut cur: EntityCursor, client_id: u16,
-    seq: u32, max_plain_bits: u64) -> Result[(), types.WireError] {
+fn emit_removals(
+    mut srv: NetServer,
+    mut w: bitpack.Writer,
+    mut cur: EntityCursor,
+    client_id: u16,
+    seq: u32,
+    max_plain_bits: u64,
+) -> Result[(), types.WireError] {
     let bits = wire.removal_record_bits(srv.config.max_entities)
     let none = types.empty_entity_state()
     for e in 0u64 .. srv.config.max_entities {
-        if cur.chosen >= srv.baselines.max_per_pkt || cur.base_bits + bitpack.bits_written(w) +
-            bits > max_plain_bits {
+        if cur.chosen >= srv.baselines.max_per_pkt
+            || cur.base_bits + bitpack.bits_written(w) + bits > max_plain_bits {
             break
         }
         let eid: u16 = int.truncate(e)
-        if !baseline.client_may_hold(srv.baselines, client_id, eid) || priority.entity_in_scope(
-            srv.scheduler, client_id, eid) {
+        if !baseline.client_may_hold(srv.baselines, client_id, eid)
+            || priority.entity_in_scope(srv.scheduler, client_id, eid) {
             continue
         }
-        wire.write_entity_record(mut w, srv.config.max_entities, eid, types.DELTA_REMOVE, 0u8, 0u8,
-            none, none)?
+        wire.write_entity_record(
+            mut w,
+            srv.config.max_entities,
+            eid,
+            types.DELTA_REMOVE,
+            0u8,
+            0u8,
+            none,
+            none,
+        )?
         baseline.record_sent_removal(mut srv.baselines, client_id, seq, eid)
         cur.chosen += 1u64
     }
@@ -362,22 +446,45 @@ fn emit_removals(mut srv: NetServer, mut w: bitpack.Writer, mut cur: EntityCurso
 /// scheduler's selection, then pending removals, then the rest of the selection, each state
 /// record encoded once in place and rolled back when it overflows `max_plain_bits`.
 /// Returns `(record_count, header_end_bit)`.
-fn emit_snapshot(mut srv: NetServer, mut w: bitpack.Writer, local: u64, client_id: u16, seq: u32,
-    ack_hdr: types.AckHeader, own_state: types.OwnPlayerState, avg_q4: i8, starved_bits: u8,
-    sel_len: u64, duel_len: u64, ch0_count: u64, ch1_active: bool, max_plain_bits: u64) -> Result[(
-    u64, u64), types.WireError] {
+fn emit_snapshot(
+    mut srv: NetServer,
+    mut w: bitpack.Writer,
+    local: u64,
+    client_id: u16,
+    seq: u32,
+    ack_hdr: types.AckHeader,
+    own_state: types.OwnPlayerState,
+    avg_q4: i8,
+    starved_bits: u8,
+    sel_len: u64,
+    duel_len: u64,
+    ch0_count: u64,
+    ch1_active: bool,
+    max_plain_bits: u64,
+) -> Result[(u64, u64), types.WireError] {
     wire.write_ack_header(mut w, seq, ack_hdr)?
-    wire.write_snapshot_header(mut w, types.SnapshotHeader(server_tick: srv.server_tick,
-        input_queue_q4: avg_q4, input_starved_bits: starved_bits, duel_count: int.truncate(
-        duel_len), entity_count: 0u8))?
+    wire.write_snapshot_header(
+        mut w,
+        types.SnapshotHeader(
+            server_tick: srv.server_tick,
+            input_queue_q4: avg_q4,
+            input_starved_bits: starved_bits,
+            duel_count: int.truncate(duel_len),
+            entity_count: 0u8,
+        ),
+    )?
     let header_end_bit = bitpack.bits_written(w)
     wire.write_own_player_state(mut w, own_state)?
     wire.write_sym(mut w, ch0_count, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64))?
-    wire.write_sym(mut w, if ch1_active {
-        1u64
-    } else {
-        0u64
-    }, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64))?
+    wire.write_sym(
+        mut w,
+        if ch1_active {
+            1u64
+        } else {
+            0u64
+        },
+        bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64),
+    )?
     for i in 0u64 .. ch0_count {
         wire.write_control_event(mut w, srv.peers[local].ch0_queue[i])?
     }
@@ -400,21 +507,44 @@ fn emit_snapshot(mut srv: NetServer, mut w: bitpack.Writer, local: u64, client_i
 /// Build one plaintext snapshot payload for `client_id` within `cfg.max_datagram_bytes`
 /// and the client's token bucket, in a single encoding pass. Returns `(0, 0, 0)` for an
 /// inactive viewer or one outside the slice. Zero heap allocation under `bound bytes 0`.
-pub fn server_build_snapshot_plain(mut srv: NetServer, client_id: u16, now_ns: u64,
-    own_state: types.OwnPlayerState, kinematics: List[priority.EntityKinematics], vis_matrix: List[
-    u64], use_fow: bool, entity_count: u64) -> Result[(u32, u64, u64), types.WireError] {
-    server_build_snapshot_plain_with_trailer(mut srv, client_id, now_ns, own_state, kinematics,
-        vis_matrix, use_fow, entity_count, 0u64)
+pub fn server_build_snapshot_plain(
+    mut srv: NetServer,
+    client_id: u16,
+    now_ns: u64,
+    own_state: types.OwnPlayerState,
+    kinematics: List[priority.EntityKinematics],
+    vis_matrix: List[u64],
+    use_fow: bool,
+    entity_count: u64,
+) -> Result[(u32, u64, u64), types.WireError] {
+    server_build_snapshot_plain_with_trailer(
+        mut srv,
+        client_id,
+        now_ns,
+        own_state,
+        kinematics,
+        vis_matrix,
+        use_fow,
+        entity_count,
+        0u64,
+    )
 }
 
 /// Build a snapshot while reserving exactly `trailer_bytes` of application plaintext.
 /// The returned plaintext length covers only the encoded snapshot. For a built
 /// packet the token debit and sent-byte counter already include the trailer.
 /// Pass the trailer to `server_seal_snapshot_with_trailer` before another build.
-pub fn server_build_snapshot_plain_with_trailer(mut srv: NetServer, client_id: u16, now_ns: u64,
-    own_state: types.OwnPlayerState, kinematics: List[priority.EntityKinematics], vis_matrix: List[
-    u64], use_fow: bool, entity_count: u64, trailer_bytes: u64) -> Result[(u32, u64, u64),
-    types.WireError] {
+pub fn server_build_snapshot_plain_with_trailer(
+    mut srv: NetServer,
+    client_id: u16,
+    now_ns: u64,
+    own_state: types.OwnPlayerState,
+    kinematics: List[priority.EntityKinematics],
+    vis_matrix: List[u64],
+    use_fow: bool,
+    entity_count: u64,
+    trailer_bytes: u64,
+) -> Result[(u32, u64, u64), types.WireError] {
     srv.snapshot_to_seal = None
     let local = match types.slice_local(srv.viewers, client_id) {
         Some(l) => l,
@@ -435,21 +565,48 @@ pub fn server_build_snapshot_plain_with_trailer(mut srv: NetServer, client_id: u
     let seq: u32 = int.truncate(srv.peers[local].next_send_seq)
     let ack_hdr = wire.build_ack_header(srv.peers[local].ack_tracker, now_ns)
     let (avg_q4, starved_bits, _) = clock.queue_telemetry(srv.peers[local].queue_mon)
-    let (sel_len, duel_len) = priority.schedule_viewer_tick(mut srv.scheduler, client_id,
-        srv.server_tick, kinematics, vis_matrix, use_fow, entity_count)
+    let (
+        sel_len,
+        duel_len,
+    ) = priority.schedule_viewer_tick(
+        mut srv.scheduler,
+        client_id,
+        srv.server_tick,
+        kinematics,
+        vis_matrix,
+        use_fow,
+        entity_count,
+    )
     let pending_ch0: u64 = int.widen(srv.peers[local].ch0_count)
     let ch0_count = order.min(pending_ch0, srv.config.ch0_budget_bytes / 16u64)
     let ch1_active = srv.peers[local].ch1_len > 0u64
     let empty: Bytes = list.new()
     let mut w = bitpack.writer_on(replace(mut srv.scratch.plain, take empty))
     bitpack.reset(mut w)
-    let res = emit_snapshot(mut srv, mut w, local, client_id, seq, ack_hdr, own_state, avg_q4,
-        starved_bits, sel_len, duel_len, ch0_count, ch1_active, max_plain * 8u64)
+    let res = emit_snapshot(
+        mut srv,
+        mut w,
+        local,
+        client_id,
+        seq,
+        ack_hdr,
+        own_state,
+        avg_q4,
+        starved_bits,
+        sel_len,
+        duel_len,
+        ch0_count,
+        ch1_active,
+        max_plain * 8u64,
+    )
     srv.scratch.plain = bitpack.finish(take w)
     let (chosen_count, header_end_bit) = res?
     srv.peers[local].next_send_seq += 1u64
-    wire.patch_snapshot_entity_count(mut srv.scratch.plain, header_end_bit,
-        int.truncate(chosen_count))
+    wire.patch_snapshot_entity_count(
+        mut srv.scratch.plain,
+        header_end_bit,
+        int.truncate(chosen_count),
+    )
     if ch0_count > 0u64 {
         let rem = pending_ch0 - ch0_count
         for i in 0u64 .. rem {
@@ -458,8 +615,8 @@ pub fn server_build_snapshot_plain_with_trailer(mut srv: NetServer, client_id: u
         srv.peers[local].ch0_count = int.truncate(rem)
     }
     if ch1_active {
-        srv.peers[local].ch1_head = (srv.peers[local].ch1_head + 1u64) %
-            srv.config.ch1_queue_capacity
+        srv.peers[local]
+            .ch1_head = (srv.peers[local].ch1_head + 1u64) % srv.config.ch1_queue_capacity
         srv.peers[local].ch1_len -= 1u64
     }
     let plain_len = list.len(srv.scratch.plain)
@@ -471,8 +628,12 @@ pub fn server_build_snapshot_plain_with_trailer(mut srv: NetServer, client_id: u
     Ok((seq, plain_len, chosen_count))
 }
 
-pub fn server_seal_snapshot(mut srv: NetServer, mut sealer: packet.Sealer, client_id: u16,
-    pkt_seq: u32) -> Result[(u64, SnapshotSend), types.WireError] {
+pub fn server_seal_snapshot(
+    mut srv: NetServer,
+    mut sealer: packet.Sealer,
+    client_id: u16,
+    pkt_seq: u32,
+) -> Result[(u64, SnapshotSend), types.WireError] {
     server_seal_snapshot_with_trailer(mut srv, mut sealer, client_id, pkt_seq, b"")
 }
 
@@ -480,21 +641,30 @@ pub fn server_seal_snapshot(mut srv: NetServer, mut sealer: packet.Sealer, clien
 /// them together. A mismatched viewer, sequence or length refuses before sealing.
 /// Returns the wire length and a send record for server_note_snapshot_sent after carrier
 /// acceptance. This call leaves the plaintext scratch at its original snapshot length.
-pub fn server_seal_snapshot_with_trailer(mut srv: NetServer, mut sealer: packet.Sealer,
-    client_id: u16, pkt_seq: u32, trailer: Bytes) -> Result[(u64, SnapshotSend), types.WireError] {
+pub fn server_seal_snapshot_with_trailer(
+    mut srv: NetServer,
+    mut sealer: packet.Sealer,
+    client_id: u16,
+    pkt_seq: u32,
+    trailer: Bytes,
+) -> Result[(u64, SnapshotSend), types.WireError] {
     let Some(pending) = srv.snapshot_to_seal else {
         return Error(InvalidValue)
     }
-    if pending.viewer != client_id || pending.sequence != pkt_seq || pending.trailer_bytes !=
-        list.len(trailer) {
+    if pending.viewer != client_id
+        || pending.sequence != pkt_seq
+        || pending.trailer_bytes != list.len(trailer) {
         return Error(InvalidValue)
     }
     let local = match types.slice_local(srv.viewers, client_id) {
         Some(l) => l,
         None => return Error(InvalidValue)
     }
-    let hdr = types.PacketOuterHeader(pkt_type: types.PKT_SNAPSHOT,
-        conn_id: srv.peers[local].conn_id, pkt_seq)
+    let hdr = types.PacketOuterHeader(
+        pkt_type: types.PKT_SNAPSHOT,
+        conn_id: srv.peers[local].conn_id,
+        pkt_seq,
+    )
     let counter = srv.peers[local].next_send_seq - 1u64
     let wire_seq: u32 = int.truncate(counter)
     if counter == 0u64 || wire_seq != pkt_seq {
@@ -507,8 +677,15 @@ pub fn server_seal_snapshot_with_trailer(mut srv: NetServer, mut sealer: packet.
     for byte in trailer {
         assert(list.push_within(mut srv.scratch.plain, byte))
     }
-    let sealed = wire.seal_packet(mut sealer, hdr, counter, srv.config.max_datagram_bytes,
-        srv.scratch.plain, srv.scratch.empty_extra, mut srv.scratch.sealed)
+    let sealed = wire.seal_packet(
+        mut sealer,
+        hdr,
+        counter,
+        srv.config.max_datagram_bytes,
+        srv.scratch.plain,
+        srv.scratch.empty_extra,
+        mut srv.scratch.sealed,
+    )
     list.truncate(mut srv.scratch.plain, plain_len)
     Ok((sealed?, SnapshotSend(viewer: client_id, activation: srv.peers[local].activation, counter)))
 }
@@ -543,14 +720,29 @@ pub fn new_net_client(cfg: types.NetConfig, client_id: u16, conn_id: u16) -> Net
     list.fill(mut remotes, cfg.max_entities, predict.empty_remote_interp_buffer())
     let mut control_ring: List[types.ControlEvent] = list.with_capacity(cfg.control_ring_capacity)
     list.fill(mut control_ring, cfg.control_ring_capacity, types.empty_control_event())
-    NetClient(config: cfg, client_id, conn_id, client_tick: 0u32, next_send_seq: 1u64,
-        sent_times_ns: [0u64; 64], sent_seqs: [0u64; 64], replay: wire.new_replay_protector(),
-        ack_tracker: wire.new_seq_ack_tracker(), clock_ctrl: clock.new_clock_controller(
-        cfg.tick_hz), input_ring: input.new_client_input_ring(),
-        baselines: baseline.new_client_baselines(cfg.max_entities), remotes: take remotes,
-        reassembler: wire.new_block_reassembler(), last_server_tick: 0u32,
-        scratch: new_packet_scratch(cfg), control_ring: take control_ring, control_head: 0u64,
-        control_len: 0u64, ch1_completed: 0u64, nack_triggers: 0u64)
+    NetClient(
+        config: cfg,
+        client_id,
+        conn_id,
+        client_tick: 0u32,
+        next_send_seq: 1u64,
+        sent_times_ns: [0u64; 64],
+        sent_seqs: [0u64; 64],
+        replay: wire.new_replay_protector(),
+        ack_tracker: wire.new_seq_ack_tracker(),
+        clock_ctrl: clock.new_clock_controller(cfg.tick_hz),
+        input_ring: input.new_client_input_ring(),
+        baselines: baseline.new_client_baselines(cfg.max_entities),
+        remotes: take remotes,
+        reassembler: wire.new_block_reassembler(),
+        last_server_tick: 0u32,
+        scratch: new_packet_scratch(cfg),
+        control_ring: take control_ring,
+        control_head: 0u64,
+        control_len: 0u64,
+        ch1_completed: 0u64,
+        nack_triggers: 0u64,
+    )
 }
 
 /// Take the oldest decoded Ch 0 control event, in the order the server sent them.
@@ -568,9 +760,14 @@ pub fn client_next_control_event(mut cli: NetClient) -> Option[types.ControlEven
 /// predictor and runs exactly once with this tick's merged input; the client runs no predictor of
 /// its own. Pass `predict.predict_tick` on a caller-held `predict.ClientPredictor` for the built-in
 /// one, the caller's physics step for an external one, or a no-op to predict nothing.
-pub fn client_step_and_build_input(mut cli: NetClient, now_ns: u64, raw_cmd: types.InputCmd,
-    interp_tick_offset: u8, interp_frac: u8, predict_own: scoped fn(types.InputCmd)) -> Result[(u32,
-    u64), types.WireError] {
+pub fn client_step_and_build_input(
+    mut cli: NetClient,
+    now_ns: u64,
+    raw_cmd: types.InputCmd,
+    interp_tick_offset: u8,
+    interp_frac: u8,
+    predict_own: scoped fn(types.InputCmd),
+) -> Result[(u32, u64), types.WireError] {
     cli.client_tick = int.wrapping_add(cli.client_tick, 1u32)
     let mut cmd = raw_cmd
     cmd.tick = cli.client_tick
@@ -591,8 +788,13 @@ pub fn client_step_and_build_input(mut cli: NetClient, now_ns: u64, raw_cmd: typ
     cli.sent_times_ns[slot] = now_ns
     let ack_hdr = wire.build_ack_header(cli.ack_tracker, now_ns)
     let (ncount, nids) = baseline.collect_nacks(cli.baselines)
-    let bundle = input.build_input_bundle(cli.input_ring, interp_tick_offset, interp_frac, ncount,
-        nids)
+    let bundle = input.build_input_bundle(
+        cli.input_ring,
+        interp_tick_offset,
+        interp_frac,
+        ncount,
+        nids,
+    )
     let empty: Bytes = list.new()
     let mut w = bitpack.writer_on(replace(mut cli.scratch.plain, take empty))
     bitpack.reset(mut w)
@@ -604,16 +806,26 @@ pub fn client_step_and_build_input(mut cli: NetClient, now_ns: u64, raw_cmd: typ
     Ok((seq, list.len(cli.scratch.plain)))
 }
 
-pub fn client_seal_input(mut cli: NetClient, mut sealer: packet.Sealer, pkt_seq: u32) -> Result[u64,
-    types.WireError] {
+pub fn client_seal_input(
+    mut cli: NetClient,
+    mut sealer: packet.Sealer,
+    pkt_seq: u32,
+) -> Result[u64, types.WireError] {
     let hdr = types.PacketOuterHeader(pkt_type: types.PKT_INPUT, conn_id: cli.conn_id, pkt_seq)
     let counter = cli.next_send_seq - 1u64
     let wire_seq: u32 = int.truncate(counter)
     if counter == 0u64 || wire_seq != pkt_seq {
         return Error(InvalidValue)
     }
-    wire.seal_packet(mut sealer, hdr, counter, cli.config.max_datagram_bytes, cli.scratch.plain,
-        cli.scratch.empty_extra, mut cli.scratch.sealed)
+    wire.seal_packet(
+        mut sealer,
+        hdr,
+        counter,
+        cli.config.max_datagram_bytes,
+        cli.scratch.plain,
+        cli.scratch.empty_extra,
+        mut cli.scratch.sealed,
+    )
 }
 
 /// Apply one opened snapshot payload. Each Ch 0 control event goes to the client's control
@@ -622,16 +834,20 @@ pub fn client_seal_input(mut cli: NetClient, mut sealer: packet.Sealer, pkt_seq:
 /// the same payload. `reconcile` receives the authoritative own-player state with the client's
 /// input ring once per applied payload; pass the counterpart of `client_step_and_build_input`'s
 /// predictor (for the built-in one, `predict.reconcile_authoritative`).
-pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: u64, plain: Bytes,
-    reconcile: scoped fn(types.OwnPlayerState, input.ClientInputRing)) -> Result[(
-    types.SnapshotHeader, clock.ClockAction), types.WireError] {
+pub fn client_handle_snapshot_payload(
+    mut cli: NetClient,
+    pkt_seq: u32,
+    now_ns: u64,
+    plain: Bytes,
+    reconcile: scoped fn(types.OwnPlayerState, input.ClientInputRing),
+) -> Result[(types.SnapshotHeader, clock.ClockAction), types.WireError] {
     let mut r = bitpack.reader(plain)
     let ack_hdr = wire.read_ack_header(mut r, pkt_seq)?
     let snap_hdr = wire.read_snapshot_header(mut r)?
     let own = wire.read_own_player_state(mut r)?
     let ch0_count = wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64))?
-    let has_ch1 = wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64))? !=
-        0u64
+    let has_ch1 = wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64))?
+        != 0u64
     if ch0_count > cli.config.control_ring_capacity - cli.control_len {
         return Error(CapacityRefused)
     }
@@ -663,16 +879,24 @@ pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: 
             // resend it.
             continue
         } else if base_ok {
-            baseline.commit_client_entity(mut cli.baselines, snap_hdr.server_tick, rec.entity_id,
-                rec.state)
+            baseline.commit_client_entity(
+                mut cli.baselines,
+                snap_hdr.server_tick,
+                rec.entity_id,
+                rec.state,
+            )
             let mut rb = cli.remotes[ei]
             if rec.delta_mode == types.DELTA_FULL_STATE {
                 // A new life generation starts a new lifetime, whether or not a removal
                 // arrived first; a resync of the held one keeps the samples.
                 predict.note_remote_life(mut rb, snap_hdr.server_tick, rec.life)
             }
-            predict.push_remote_sample(mut rb, snap_hdr.server_tick, rec.state, rec.delta_mode ==
-                types.DELTA_DUEL_FROM_ACKED)
+            predict.push_remote_sample(
+                mut rb,
+                snap_hdr.server_tick,
+                rec.state,
+                rec.delta_mode == types.DELTA_DUEL_FROM_ACKED,
+            )
             cli.remotes[ei] = rb
         } else {
             baseline.set_nack(mut cli.baselines, rec.entity_id)
@@ -683,16 +907,24 @@ pub fn client_handle_snapshot_payload(mut cli: NetClient, pkt_seq: u32, now_ns: 
     reconcile(own, cli.input_ring)
     let ack_counter = wire.expand_seq_u32(cli.next_send_seq - 1u64, ack_hdr.ack)
     let ack_slot = ack_counter & types.RING_MASK
-    let has_send_t = (ack_hdr.ack_bits & 1u32) != 0u32 && ack_counter != 0u64 &&
-        cli.sent_seqs[ack_slot] == ack_counter
+    let has_send_t = (ack_hdr.ack_bits & 1u32) != 0u32
+        && ack_counter != 0u64
+        && cli.sent_seqs[ack_slot] == ack_counter
     let send_ns = if has_send_t {
         cli.sent_times_ns[ack_slot]
     } else {
         0u64
     }
-    let action = clock.on_snapshot(mut cli.clock_ctrl, now_ns, send_ns, has_send_t,
-        ack_hdr.ack_hold_32us, snap_hdr.server_tick, snap_hdr.input_queue_q4,
-        snap_hdr.input_starved_bits)
+    let action = clock.on_snapshot(
+        mut cli.clock_ctrl,
+        now_ns,
+        send_ns,
+        has_send_t,
+        ack_hdr.ack_hold_32us,
+        snap_hdr.server_tick,
+        snap_hdr.input_queue_q4,
+        snap_hdr.input_starved_bits,
+    )
     match action {
         InitialSnap(target_tick) => {
             cli.client_tick = target_tick

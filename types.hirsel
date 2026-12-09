@@ -270,8 +270,16 @@ pub type InputCmd: key + send + cross {
 }
 
 pub fn empty_input_cmd(tick: u32) -> InputCmd noalloc {
-    InputCmd(tick, yaw_q16: 0, pitch_q16: 0, move_x: 0, move_y: 0, buttons: 0, weapon_slot: 0,
-        subtick_fire: 0)
+    InputCmd(
+        tick,
+        yaw_q16: 0,
+        pitch_q16: 0,
+        move_x: 0,
+        move_y: 0,
+        buttons: 0,
+        weapon_slot: 0,
+        subtick_fire: 0,
+    )
 }
 
 /// Client->Server redundant input bundle carrying up to 16 fixed-tick commands and targeted NACK IDs.
@@ -286,8 +294,15 @@ pub type InputBundle: key + send + cross {
 }
 
 pub fn empty_input_bundle() -> InputBundle noalloc {
-    InputBundle(end_tick: 0, interp_tick_offset: 0, interp_frac: 0, cmd_count: 0, nack_count: 0,
-        nack_ids: [0u16; 16], cmds: [empty_input_cmd(0); 16])
+    InputBundle(
+        end_tick: 0,
+        interp_tick_offset: 0,
+        interp_frac: 0,
+        cmd_count: 0,
+        nack_count: 0,
+        nack_ids: [0u16; 16],
+        cmds: [empty_input_cmd(0); 16],
+    )
 }
 
 /// Quantized 24-byte canonical entity state (1 mm position, 1 cm/s velocity).
@@ -305,8 +320,18 @@ pub type NetEntityState: key + send + cross {
 }
 
 pub fn empty_entity_state() -> NetEntityState noalloc {
-    NetEntityState(pos_x_mm: 0, pos_y_mm: 0, pos_z_mm: 0, vel_x_cms: 0, vel_y_cms: 0, vel_z_cms: 0,
-        yaw_pitch: 0, anim_stance_health: 100, vehicle_seat: 0, event_seq_type: 0)
+    NetEntityState(
+        pos_x_mm: 0,
+        pos_y_mm: 0,
+        pos_z_mm: 0,
+        vel_x_cms: 0,
+        vel_y_cms: 0,
+        vel_z_cms: 0,
+        yaw_pitch: 0,
+        anim_stance_health: 100,
+        vehicle_seat: 0,
+        event_seq_type: 0,
+    )
 }
 
 /// Authoritative own-player state delivered in every snapshot for client prediction/rollback.
@@ -335,10 +360,29 @@ pub type OwnPlayerState: key + send + cross {
 }
 
 pub fn empty_own_player_state() -> OwnPlayerState noalloc {
-    OwnPlayerState(ack_input_tick: 0, pos_x_mm: 0, pos_y_mm: 0, pos_z_mm: 0, vel_x_cms: 0,
-        vel_y_cms: 0, vel_z_cms: 0, stance_flags: 0, vehicle_id: 0, seat_idx: 0, health: 100,
-        ammo: 30, fire_cooldown_ticks: 0, teleport_seq: 0, veh_pos_x_mm: 0, veh_pos_y_mm: 0,
-        veh_pos_z_mm: 0, veh_vel_x_cms: 0, veh_vel_y_cms: 0, veh_vel_z_cms: 0, veh_yaw_q16: 0)
+    OwnPlayerState(
+        ack_input_tick: 0,
+        pos_x_mm: 0,
+        pos_y_mm: 0,
+        pos_z_mm: 0,
+        vel_x_cms: 0,
+        vel_y_cms: 0,
+        vel_z_cms: 0,
+        stance_flags: 0,
+        vehicle_id: 0,
+        seat_idx: 0,
+        health: 100,
+        ammo: 30,
+        fire_cooldown_ticks: 0,
+        teleport_seq: 0,
+        veh_pos_x_mm: 0,
+        veh_pos_y_mm: 0,
+        veh_pos_z_mm: 0,
+        veh_vel_x_cms: 0,
+        veh_vel_y_cms: 0,
+        veh_vel_z_cms: 0,
+        veh_yaw_q16: 0,
+    )
 }
 
 /// Reliable Ch 0 control/combat event (fixed 16-byte record).
@@ -381,8 +425,13 @@ pub type SnapshotEntityRecord: key + send + cross {
 }
 
 pub fn empty_snapshot_entity_record() -> SnapshotEntityRecord noalloc {
-    SnapshotEntityRecord(entity_id: 0, delta_mode: DELTA_REMOVE, base_tick_tag: 0, life: 0,
-        state: empty_entity_state())
+    SnapshotEntityRecord(
+        entity_id: 0,
+        delta_mode: DELTA_REMOVE,
+        base_tick_tag: 0,
+        life: 0,
+        state: empty_entity_state(),
+    )
 }
 
 /// Cleartext 7-byte outer AAD packet header.

@@ -77,8 +77,12 @@ pub fn read_sym(mut r: bitpack.Reader, m: bitpack.Model) -> Result[u64, types.Wi
     }
 }
 
-fn write_sym_i32(mut w: bitpack.Writer, v: i32, bits: u32, m: bitpack.Model) -> Result[(),
-    types.WireError] {
+fn write_sym_i32(
+    mut w: bitpack.Writer,
+    v: i32,
+    bits: u32,
+    m: bitpack.Model,
+) -> Result[(), types.WireError] {
     let u: u32 = int.truncate(v)
     let u64v: u64 = int.widen(u)
     let raw: u64 = if bits == 32u32 {
@@ -91,8 +95,11 @@ fn write_sym_i32(mut w: bitpack.Writer, v: i32, bits: u32, m: bitpack.Model) -> 
     write_sym(mut w, raw, m)
 }
 
-fn read_sym_i32(mut r: bitpack.Reader, bits: u32, m: bitpack.Model) -> Result[i32,
-    types.WireError] noalloc {
+fn read_sym_i32(
+    mut r: bitpack.Reader,
+    bits: u32,
+    m: bitpack.Model,
+) -> Result[i32, types.WireError] noalloc {
     let v = read_sym(mut r, m)?
     if bits == 32u32 {
         let u: u32 = int.truncate(v)
@@ -178,8 +185,10 @@ pub fn verify_challenge_cookie(k0: u64, k1: u64, now_ns: u64, peer: Addr, cookie
     expected_cookie == cookie
 }
 
-pub fn encode_challenge_request(mut out: Bytes, client_nonce: u64) -> Result[u64,
-    types.WireError] noalloc {
+pub fn encode_challenge_request(
+    mut out: Bytes,
+    client_nonce: u64,
+) -> Result[u64, types.WireError] noalloc {
     if list.capacity(out) - list.len(out) < types.CHALLENGE_PAD_BYTES {
         return Error(Overflow)
     }
@@ -204,8 +213,11 @@ pub fn decode_challenge_request(src: Bytes) -> Result[u64, types.WireError] noal
     Ok(list.word_le(src, 1))
 }
 
-pub fn encode_challenge_response(mut out: Bytes, client_nonce: u64, cookie: u64) -> Result[u64,
-    types.WireError] noalloc {
+pub fn encode_challenge_response(
+    mut out: Bytes,
+    client_nonce: u64,
+    cookie: u64,
+) -> Result[u64, types.WireError] noalloc {
     if list.capacity(out) - list.len(out) < 17u64 {
         return Error(Overflow)
     }
@@ -251,8 +263,8 @@ pub fn replay_check(rp: ReplayProtector, seq: u64) -> bool noalloc {
     if seq > rp.most_recent {
         return true
     }
-    if rp.most_recent >= types.SEQ_REPLAY_WINDOW && seq <= rp.most_recent -
-        types.SEQ_REPLAY_WINDOW {
+    if rp.most_recent >= types.SEQ_REPLAY_WINDOW
+        && seq <= rp.most_recent - types.SEQ_REPLAY_WINDOW {
         return false
     }
     let slot = seq & 255u64
@@ -298,8 +310,10 @@ pub fn expand_seq_u32(expected: u64, wire_seq: u32) -> u64 noalloc {
 // ============================================================================
 // Outer 7-byte AAD Header + AEAD Sealing via packet.Sealer / packet.Opener
 // ============================================================================
-pub fn write_outer_header(mut out: Bytes, hdr: types.PacketOuterHeader) -> Result[(),
-    types.WireError] noalloc {
+pub fn write_outer_header(
+    mut out: Bytes,
+    hdr: types.PacketOuterHeader,
+) -> Result[(), types.WireError] noalloc {
     if list.capacity(out) - list.len(out) < types.OUTER_HEADER_BYTES {
         return Error(Overflow)
     }
@@ -323,9 +337,15 @@ pub fn read_outer_header(src: Bytes) -> Result[types.PacketOuterHeader, types.Wi
     Ok(types.PacketOuterHeader(pkt_type, conn_id, pkt_seq))
 }
 
-pub fn seal_packet(mut sealer: packet.Sealer, hdr: types.PacketOuterHeader, seq64: u64,
-    max_datagram_bytes: u64, plain: Bytes, empty_extra: Bytes, mut out: Bytes) -> Result[u64,
-    types.WireError] {
+pub fn seal_packet(
+    mut sealer: packet.Sealer,
+    hdr: types.PacketOuterHeader,
+    seq64: u64,
+    max_datagram_bytes: u64,
+    plain: Bytes,
+    empty_extra: Bytes,
+    mut out: Bytes,
+) -> Result[u64, types.WireError] {
     let total = types.OUTER_HEADER_BYTES + list.len(plain) + types.AEAD_TAG_BYTES
     if total > max_datagram_bytes {
         return Error(Oversize)
@@ -338,9 +358,14 @@ pub fn seal_packet(mut sealer: packet.Sealer, hdr: types.PacketOuterHeader, seq6
     }
 }
 
-pub fn open_packet(opener: packet.Opener, mut rp: ReplayProtector, max_datagram_bytes: u64,
-    wire_pkt: Bytes, empty_extra: Bytes, mut plain_out: Bytes) -> Result[(types.PacketOuterHeader,
-    u64), types.WireError] {
+pub fn open_packet(
+    opener: packet.Opener,
+    mut rp: ReplayProtector,
+    max_datagram_bytes: u64,
+    wire_pkt: Bytes,
+    empty_extra: Bytes,
+    mut plain_out: Bytes,
+) -> Result[(types.PacketOuterHeader, u64), types.WireError] {
     if list.len(wire_pkt) < types.OUTER_HEADER_BYTES + types.AEAD_TAG_BYTES {
         return Error(Truncated)
     }
@@ -353,8 +378,16 @@ pub fn open_packet(opener: packet.Opener, mut rp: ReplayProtector, max_datagram_
         return Error(ReplayRejected)
     }
     list.clear(mut plain_out)
-    match packet.open_into(opener, 0u64, seq64, wire_pkt, 0u64, types.OUTER_HEADER_BYTES,
-        empty_extra, mut plain_out) {
+    match packet.open_into(
+        opener,
+        0u64,
+        seq64,
+        wire_pkt,
+        0u64,
+        types.OUTER_HEADER_BYTES,
+        empty_extra,
+        mut plain_out,
+    ) {
         Ok(_) => {
             replay_advance(mut rp, seq64)
             Ok((hdr, seq64))
@@ -367,8 +400,9 @@ pub fn open_packet(opener: packet.Opener, mut rp: ReplayProtector, max_datagram_
 /// derive both directions' keys and open or forge packets. Keep this helper
 /// for fixtures and public Initial traffic. Use netcode_session after
 /// authenticated key establishment for confidential sessions.
-pub fn make_token_crypto_pair(token: Bytes) -> Result[(packet.Sealer, packet.Opener, packet.Sealer,
-    packet.Opener), types.WireError] {
+pub fn make_token_crypto_pair(
+    token: Bytes,
+) -> Result[(packet.Sealer, packet.Opener, packet.Sealer, packet.Opener), types.WireError] {
     let mut c_sched = match schedule.quic_initial(Client, token) {
         Ok(take s) => take s,
         Error(_) => return Error(AuthFailed)
@@ -448,8 +482,11 @@ pub fn build_ack_header(tr: SequenceAckTracker, now_ns: u64) -> types.AckHeader 
     types.AckHeader(ack: tr.highest_recv, ack_bits: tr.recv_bits, ack_hold_32us: hold)
 }
 
-pub fn write_ack_header(mut w: bitpack.Writer, pkt_seq: u32, ack: types.AckHeader) -> Result[(),
-    types.WireError] {
+pub fn write_ack_header(
+    mut w: bitpack.Writer,
+    pkt_seq: u32,
+    ack: types.AckHeader,
+) -> Result[(), types.WireError] {
     let delta = int.wrapping_sub(pkt_seq, ack.ack)
     let seq_delta_fits = delta <= 255u32
     let b0: u8 = int.truncate(ack.ack_bits & 255u32)
@@ -493,8 +530,10 @@ pub fn write_ack_header(mut w: bitpack.Writer, pkt_seq: u32, ack: types.AckHeade
     write_sym(mut w, int.widen(ack.ack_hold_32us), m_u16(types.MODEL_ACK_HOLD_32US))
 }
 
-pub fn read_ack_header(mut r: bitpack.Reader, pkt_seq: u32) -> Result[types.AckHeader,
-    types.WireError] noalloc {
+pub fn read_ack_header(
+    mut r: bitpack.Reader,
+    pkt_seq: u32,
+) -> Result[types.AckHeader, types.WireError] noalloc {
     let prefix = read_sym(mut r, m_u8(types.MODEL_ACK_PREFIX))?
     let ack_seq: u32 = if (prefix & 1u64) != 0u64 {
         let delta: u32 = int.truncate(read_sym(mut r, m_u8(types.MODEL_ACK_SEQ_DELTA))?)
@@ -530,8 +569,11 @@ pub fn read_ack_header(mut r: bitpack.Reader, pkt_seq: u32) -> Result[types.AckH
 // ============================================================================
 // Mechanism 2 Codec: Redundant InputBundle (with targeted NACK entity IDs)
 // ============================================================================
-pub fn write_input_bundle(mut w: bitpack.Writer, max_entities: u64, b: types.InputBundle) -> Result[
-    (), types.WireError] {
+pub fn write_input_bundle(
+    mut w: bitpack.Writer,
+    max_entities: u64,
+    b: types.InputBundle,
+) -> Result[(), types.WireError] {
     let count: u64 = int.widen(b.cmd_count)
     let nacks: u64 = int.widen(b.nack_count)
     if count == 0u64 || count > types.MAX_INPUT_CMD_COUNT || nacks > types.MAX_NACKS_PER_PACKET {
@@ -549,27 +591,43 @@ pub fn write_input_bundle(mut w: bitpack.Writer, max_entities: u64, b: types.Inp
     let c0 = b.cmds[0]
     write_sym(mut w, int.widen(c0.yaw_q16), m_u16(types.MODEL_YAW_U16))?
     write_sym_i32(mut w, int.widen(c0.pitch_q16), 16u32, m_u16(types.MODEL_PITCH_I16))?
-    write_sym_i32(mut w, int.widen(types.clamp_move_axis(c0.move_x)), 8u32,
-        m_u8(types.MODEL_MOVE_AXIS))?
-    write_sym_i32(mut w, int.widen(types.clamp_move_axis(c0.move_y)), 8u32,
-        m_u8(types.MODEL_MOVE_AXIS))?
+    write_sym_i32(
+        mut w,
+        int.widen(types.clamp_move_axis(c0.move_x)),
+        8u32,
+        m_u8(types.MODEL_MOVE_AXIS),
+    )?
+    write_sym_i32(
+        mut w,
+        int.widen(types.clamp_move_axis(c0.move_y)),
+        8u32,
+        m_u8(types.MODEL_MOVE_AXIS),
+    )?
     write_sym(mut w, int.widen(c0.buttons), m_u16(types.MODEL_BUTTONS_U16))?
     write_sym(mut w, int.widen(c0.weapon_slot), m_u8(types.MODEL_WEAPON_SLOT))?
     let has_sub0 = c0.subtick_fire != 0u8
-    write_sym(mut w, if has_sub0 {
-        1u64
-    } else {
-        0u64
-    }, m_u1(types.MODEL_BOOL_FLAG))?
+    write_sym(
+        mut w,
+        if has_sub0 {
+            1u64
+        } else {
+            0u64
+        },
+        m_u1(types.MODEL_BOOL_FLAG),
+    )?
     if has_sub0 {
         write_sym(mut w, int.widen(c0.subtick_fire), m_u8(types.MODEL_SUBTICK_FIRE))?
     }
     let mut prev = c0
     for i in 1u64 .. count {
         let cur = b.cmds[i]
-        let same_all = cur.yaw_q16 == prev.yaw_q16 && cur.pitch_q16 == prev.pitch_q16 &&
-            cur.move_x == prev.move_x && cur.move_y == prev.move_y && cur.buttons == prev.buttons &&
-            cur.weapon_slot == prev.weapon_slot && cur.subtick_fire == prev.subtick_fire
+        let same_all = cur.yaw_q16 == prev.yaw_q16
+            && cur.pitch_q16 == prev.pitch_q16
+            && cur.move_x == prev.move_x
+            && cur.move_y == prev.move_y
+            && cur.buttons == prev.buttons
+            && cur.weapon_slot == prev.weapon_slot
+            && cur.subtick_fire == prev.subtick_fire
         if same_all {
             write_sym(mut w, 1u64, m_u1(types.MODEL_BOOL_FLAG))?
         } else {
@@ -620,10 +678,18 @@ pub fn write_input_bundle(mut w: bitpack.Writer, max_entities: u64, b: types.Inp
                 write_sym_i32(mut w, int.widen(cur.pitch_q16), 16u32, m_u16(types.MODEL_PITCH_I16))?
             }
             if (m & 16u64) != 0u64 {
-                write_sym_i32(mut w, int.widen(types.clamp_move_axis(cur.move_x)), 8u32,
-                    m_u8(types.MODEL_MOVE_AXIS))?
-                write_sym_i32(mut w, int.widen(types.clamp_move_axis(cur.move_y)), 8u32,
-                    m_u8(types.MODEL_MOVE_AXIS))?
+                write_sym_i32(
+                    mut w,
+                    int.widen(types.clamp_move_axis(cur.move_x)),
+                    8u32,
+                    m_u8(types.MODEL_MOVE_AXIS),
+                )?
+                write_sym_i32(
+                    mut w,
+                    int.widen(types.clamp_move_axis(cur.move_y)),
+                    8u32,
+                    m_u8(types.MODEL_MOVE_AXIS),
+                )?
             }
             if (m & 32u64) != 0u64 {
                 write_sym(mut w, int.widen(cur.buttons), m_u16(types.MODEL_BUTTONS_U16))?
@@ -638,8 +704,10 @@ pub fn write_input_bundle(mut w: bitpack.Writer, max_entities: u64, b: types.Inp
     Ok(())
 }
 
-pub fn read_input_bundle(mut r: bitpack.Reader, max_entities: u64) -> Result[types.InputBundle,
-    types.WireError] noalloc {
+pub fn read_input_bundle(
+    mut r: bitpack.Reader,
+    max_entities: u64,
+) -> Result[types.InputBundle, types.WireError] noalloc {
     let mut b = types.empty_input_bundle()
     b.end_tick = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
     b.interp_tick_offset = int.truncate(read_sym(mut r, m_u8(types.MODEL_INTERP_OFFSET))?)
@@ -658,10 +726,12 @@ pub fn read_input_bundle(mut r: bitpack.Reader, max_entities: u64) -> Result[typ
     let mut c0 = types.empty_input_cmd(b.end_tick)
     c0.yaw_q16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_U16))?)
     c0.pitch_q16 = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_PITCH_I16))?)
-    c0.move_x = types.clamp_move_axis(
-        int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
-    c0.move_y = types.clamp_move_axis(
-        int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
+    c0
+        .move_x = types
+        .clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
+    c0
+        .move_y = types
+        .clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
     c0.buttons = int.truncate(read_sym(mut r, m_u16(types.MODEL_BUTTONS_U16))?)
     c0.weapon_slot = int.truncate(read_sym(mut r, m_u8(types.MODEL_WEAPON_SLOT))?)
     if read_sym(mut r, m_u1(types.MODEL_BOOL_FLAG))? != 0u64 {
@@ -688,14 +758,22 @@ pub fn read_input_bundle(mut r: bitpack.Reader, max_entities: u64) -> Result[typ
                 let pp: i32 = int.widen(prev.pitch_q16)
                 cur.pitch_q16 = int.truncate(pp + d)
             } else if (m & 8u64) != 0u64 {
-                cur.pitch_q16 = int.truncate(
-                    read_sym_i32(mut r, 16u32, m_u16(types.MODEL_PITCH_I16))?)
+                cur
+                    .pitch_q16 = int.truncate(
+                    read_sym_i32(mut r, 16u32, m_u16(types.MODEL_PITCH_I16))?,
+                )
             }
             if (m & 16u64) != 0u64 {
-                cur.move_x = types.clamp_move_axis(
-                    int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
-                cur.move_y = types.clamp_move_axis(
-                    int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
+                cur
+                    .move_x = types
+                    .clamp_move_axis(int.truncate(
+                    read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?,
+                ))
+                cur
+                    .move_y = types
+                    .clamp_move_axis(int.truncate(
+                    read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?,
+                ))
             }
             if (m & 32u64) != 0u64 {
                 cur.buttons = int.truncate(read_sym(mut r, m_u16(types.MODEL_BUTTONS_U16))?)
@@ -714,8 +792,10 @@ pub fn read_input_bundle(mut r: bitpack.Reader, max_entities: u64) -> Result[typ
 // ============================================================================
 // Mechanism 3 & 4 Codecs: OwnPlayerState, NetEntityState Delta, Ch0/Ch1
 // ============================================================================
-pub fn write_own_player_state(mut w: bitpack.Writer, own: types.OwnPlayerState) -> Result[(),
-    types.WireError] {
+pub fn write_own_player_state(
+    mut w: bitpack.Writer,
+    own: types.OwnPlayerState,
+) -> Result[(), types.WireError] {
     write_sym(mut w, int.widen(own.ack_input_tick), m_u32(types.MODEL_TICK_U32))?
     write_sym_i32(mut w, own.pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
     write_sym_i32(mut w, own.pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
@@ -742,8 +822,9 @@ pub fn write_own_player_state(mut w: bitpack.Writer, own: types.OwnPlayerState) 
     Ok(())
 }
 
-pub fn read_own_player_state(mut r: bitpack.Reader) -> Result[types.OwnPlayerState,
-    types.WireError] noalloc {
+pub fn read_own_player_state(
+    mut r: bitpack.Reader,
+) -> Result[types.OwnPlayerState, types.WireError] noalloc {
     let mut own = types.empty_own_player_state()
     own.ack_input_tick = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
     own.pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
@@ -774,9 +855,16 @@ pub fn read_own_player_state(mut r: bitpack.Reader) -> Result[types.OwnPlayerSta
 /// Write one entity record. `life` is written only for `DELTA_FULL_STATE`, as one wrapping
 /// byte: the client misreads a new lifetime as the same one only after missing a multiple of
 /// 256 consecutive lifetimes of one id, and a full record already spends over 100 bits.
-pub fn write_entity_record(mut w: bitpack.Writer, max_entities: u64, entity_id: u16, delta_mode: u8,
-    base_tick_tag: u8, life: u8, cur: types.NetEntityState, base: types.NetEntityState) -> Result[
-    (), types.WireError] {
+pub fn write_entity_record(
+    mut w: bitpack.Writer,
+    max_entities: u64,
+    entity_id: u16,
+    delta_mode: u8,
+    base_tick_tag: u8,
+    life: u8,
+    cur: types.NetEntityState,
+    base: types.NetEntityState,
+) -> Result[(), types.WireError] {
     write_sym(mut w, int.widen(entity_id), m_entity_id(max_entities))?
     write_sym(mut w, int.widen(delta_mode & 3u8), m_u2(types.MODEL_DELTA_MODE))?
     if delta_mode == types.DELTA_REMOVE {
@@ -790,19 +878,27 @@ pub fn write_entity_record(mut w: bitpack.Writer, max_entities: u64, entity_id: 
         let has_vel = cur.vel_x_cms != 0i16 || cur.vel_y_cms != 0i16 || cur.vel_z_cms != 0i16
         let has_veh = cur.vehicle_seat != 0u16
         let has_evt = cur.event_seq_type != 0u16
-        let flags: u64 = (if has_vel {
-            1u64
-        } else {
-            0u64
-        }) | (if has_veh {
-            2u64
-        } else {
-            0u64
-        }) | (if has_evt {
-            4u64
-        } else {
-            0u64
-        })
+        let flags: u64 = (
+            if has_vel {
+                1u64
+            } else {
+                0u64
+            }
+        )
+            | (
+                if has_veh {
+                    2u64
+                } else {
+                    0u64
+                }
+            )
+            | (
+                if has_evt {
+                    4u64
+                } else {
+                    0u64
+                }
+            )
         write_sym(mut w, flags, m_u3(types.MODEL_ENTITY_MASK))?
         if has_vel {
             write_sym_i32(mut w, int.widen(cur.vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
@@ -830,8 +926,12 @@ pub fn write_entity_record(mut w: bitpack.Writer, max_entities: u64, entity_id: 
     let dy: i64 = cy64 - by64
     let dz: i64 = cz64 - bz64
     let pos_changed = dx != 0i64 || dy != 0i64 || dz != 0i64
-    let pos_small = dx >= -32767i64 && dx <= 32767i64 && dy >= -32767i64 && dy <= 32767i64 && dz >=
-        -32767i64 && dz <= 32767i64
+    let pos_small = dx >= -32767i64
+        && dx <= 32767i64
+        && dy >= -32767i64
+        && dy <= 32767i64
+        && dz >= -32767i64
+        && dz <= 32767i64
     let mut mask: u64 = 0u64
     if pos_changed {
         if pos_small {
@@ -840,8 +940,9 @@ pub fn write_entity_record(mut w: bitpack.Writer, max_entities: u64, entity_id: 
             mask = mask | 2u64
         }
     }
-    if cur.vel_x_cms != base.vel_x_cms || cur.vel_y_cms != base.vel_y_cms || cur.vel_z_cms !=
-        base.vel_z_cms {
+    if cur.vel_x_cms != base.vel_x_cms
+        || cur.vel_y_cms != base.vel_y_cms
+        || cur.vel_z_cms != base.vel_z_cms {
         mask = mask | 4u64
     }
     if cur.yaw_pitch != base.yaw_pitch {
@@ -903,8 +1004,10 @@ pub fn removal_record_bits(max_entities: u64) -> u64 noalloc {
     id_bits + mode_bits
 }
 
-pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBaselines) -> Result[(
-    types.SnapshotEntityRecord, bool), types.WireError] noalloc {
+pub fn read_entity_record(
+    mut r: bitpack.Reader,
+    baselines: baseline.ClientBaselines,
+) -> Result[(types.SnapshotEntityRecord, bool), types.WireError] noalloc {
     let eid64 = read_sym(mut r, m_entity_id(baselines.max_entities))?
     if eid64 >= baselines.max_entities {
         return Error(InvalidValue)
@@ -912,8 +1015,16 @@ pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBasel
     let entity_id: u16 = int.truncate(eid64)
     let delta_mode: u8 = int.truncate(read_sym(mut r, m_u2(types.MODEL_DELTA_MODE))?)
     if delta_mode == types.DELTA_REMOVE {
-        return Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8, life: 0u8,
-            state: types.empty_entity_state()), true))
+        return Ok((
+            types.SnapshotEntityRecord(
+                entity_id,
+                delta_mode,
+                base_tick_tag: 0u8,
+                life: 0u8,
+                state: types.empty_entity_state(),
+            ),
+            true,
+        ))
     }
     if delta_mode == types.DELTA_FULL_STATE {
         let life: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_LIFE_GEN))?)
@@ -928,16 +1039,20 @@ pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBasel
             st.vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
         }
         st.yaw_pitch = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_PITCH_PACKED))?)
-        st.anim_stance_health = int.truncate(
-            read_sym(mut r, m_u16(types.MODEL_ANIM_STANCE_HEALTH))?)
+        st
+            .anim_stance_health = int.truncate(
+            read_sym(mut r, m_u16(types.MODEL_ANIM_STANCE_HEALTH))?,
+        )
         if (flags & 2u64) != 0u64 {
             st.vehicle_seat = int.truncate(read_sym(mut r, m_u16(types.MODEL_VEHICLE_SEAT))?)
         }
         if (flags & 4u64) != 0u64 {
             st.event_seq_type = int.truncate(read_sym(mut r, m_u16(types.MODEL_EVENT_SEQ_TYPE))?)
         }
-        return Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8, life,
-            state: st), true))
+        return Ok((
+            types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8, life, state: st),
+            true,
+        ))
     }
     let base_tick_tag: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_BASE_TICK_TAG))?)
     let (found, base) = match baseline.find_client_baseline(baselines, entity_id, base_tick_tag) {
@@ -967,8 +1082,10 @@ pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBasel
         st.yaw_pitch = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_PITCH_PACKED))?)
     }
     if (mask & 16u64) != 0u64 {
-        st.anim_stance_health = int.truncate(
-            read_sym(mut r, m_u16(types.MODEL_ANIM_STANCE_HEALTH))?)
+        st
+            .anim_stance_health = int.truncate(
+            read_sym(mut r, m_u16(types.MODEL_ANIM_STANCE_HEALTH))?,
+        )
     }
     if (mask & 32u64) != 0u64 {
         st.vehicle_seat = int.truncate(read_sym(mut r, m_u16(types.MODEL_VEHICLE_SEAT))?)
@@ -976,12 +1093,16 @@ pub fn read_entity_record(mut r: bitpack.Reader, baselines: baseline.ClientBasel
     if (mask & 64u64) != 0u64 {
         st.event_seq_type = int.truncate(read_sym(mut r, m_u16(types.MODEL_EVENT_SEQ_TYPE))?)
     }
-    Ok((types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag, life: 0u8, state: st),
-        found))
+    Ok((
+        types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag, life: 0u8, state: st),
+        found,
+    ))
 }
 
-pub fn write_control_event(mut w: bitpack.Writer, ev: types.ControlEvent) -> Result[(),
-    types.WireError] {
+pub fn write_control_event(
+    mut w: bitpack.Writer,
+    ev: types.ControlEvent,
+) -> Result[(), types.WireError] {
     write_sym(mut w, int.widen(ev.seq), m_u16(types.MODEL_CH_SEQ))?
     write_sym(mut w, int.widen(ev.kind), m_u8(types.MODEL_CH_BYTE))?
     write_sym(mut w, int.widen(ev.flags), m_u8(types.MODEL_CH_BYTE))?
@@ -991,8 +1112,9 @@ pub fn write_control_event(mut w: bitpack.Writer, ev: types.ControlEvent) -> Res
     write_sym(mut w, int.widen(ev.param_b), m_u32(types.MODEL_TICK_U32))
 }
 
-pub fn read_control_event(mut r: bitpack.Reader) -> Result[types.ControlEvent,
-    types.WireError] noalloc {
+pub fn read_control_event(
+    mut r: bitpack.Reader,
+) -> Result[types.ControlEvent, types.WireError] noalloc {
     let seq: u16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_CH_SEQ))?)
     let kind: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_CH_BYTE))?)
     let flags: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_CH_BYTE))?)
@@ -1003,11 +1125,14 @@ pub fn read_control_event(mut r: bitpack.Reader) -> Result[types.ControlEvent,
     Ok(types.ControlEvent(seq, kind, flags, actor_id, target_id, param_a, param_b))
 }
 
-pub fn write_block_fragment(mut w: bitpack.Writer, frag: types.BlockFragment) -> Result[(),
-    types.WireError] {
+pub fn write_block_fragment(
+    mut w: bitpack.Writer,
+    frag: types.BlockFragment,
+) -> Result[(), types.WireError] {
     let plen64: u64 = int.widen(frag.payload_len)
-    if plen64 > types.CH1_FRAG_MAX_BYTES || frag.frag_count == 0u8 || frag.frag_idx >=
-        frag.frag_count {
+    if plen64 > types.CH1_FRAG_MAX_BYTES
+        || frag.frag_count == 0u8
+        || frag.frag_idx >= frag.frag_count {
         return Error(InvalidValue)
     }
     write_sym(mut w, int.widen(frag.block_id), m_u16(types.MODEL_CH_SEQ))?
@@ -1020,8 +1145,9 @@ pub fn write_block_fragment(mut w: bitpack.Writer, frag: types.BlockFragment) ->
     Ok(())
 }
 
-pub fn read_block_fragment(mut r: bitpack.Reader) -> Result[types.BlockFragment,
-    types.WireError] noalloc {
+pub fn read_block_fragment(
+    mut r: bitpack.Reader,
+) -> Result[types.BlockFragment, types.WireError] noalloc {
     let mut f = types.empty_block_fragment()
     f.block_id = int.truncate(read_sym(mut r, m_u16(types.MODEL_CH_SEQ))?)
     f.frag_idx = int.truncate(read_sym(mut r, m_u8(types.MODEL_FRAG_IDX))?)
@@ -1037,8 +1163,10 @@ pub fn read_block_fragment(mut r: bitpack.Reader) -> Result[types.BlockFragment,
     Ok(f)
 }
 
-pub fn write_snapshot_header(mut w: bitpack.Writer, hdr: types.SnapshotHeader) -> Result[(),
-    types.WireError] {
+pub fn write_snapshot_header(
+    mut w: bitpack.Writer,
+    hdr: types.SnapshotHeader,
+) -> Result[(), types.WireError] {
     write_sym(mut w, int.widen(hdr.server_tick), m_u32(types.MODEL_TICK_U32))?
     write_sym_i32(mut w, int.widen(hdr.input_queue_q4), 8u32, m_u8(types.MODEL_QUEUE_Q4))?
     write_sym(mut w, int.widen(hdr.input_starved_bits & 31u8), m_u5(types.MODEL_STARVED_BITS))?
@@ -1065,15 +1193,21 @@ pub fn patch_snapshot_entity_count(mut plain: Bytes, header_end_bit: u64, count:
     }
 }
 
-pub fn read_snapshot_header(mut r: bitpack.Reader) -> Result[types.SnapshotHeader,
-    types.WireError] noalloc {
+pub fn read_snapshot_header(
+    mut r: bitpack.Reader,
+) -> Result[types.SnapshotHeader, types.WireError] noalloc {
     let server_tick: u32 = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
     let input_queue_q4: i8 = int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_QUEUE_Q4))?)
     let input_starved_bits: u8 = int.truncate(read_sym(mut r, m_u5(types.MODEL_STARVED_BITS))?)
     let duel_count: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_DUEL_RANK))?)
     let entity_count: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_CH_COUNT))?)
-    Ok(types.SnapshotHeader(server_tick, input_queue_q4, input_starved_bits, duel_count,
-        entity_count))
+    Ok(types.SnapshotHeader(
+        server_tick,
+        input_queue_q4,
+        input_starved_bits,
+        duel_count,
+        entity_count,
+    ))
 }
 
 /// Preallocated zero-allocation Ch 1 block reassembler.
@@ -1087,8 +1221,14 @@ pub type BlockReassembler: send + cross {
 }
 
 pub fn new_block_reassembler() -> BlockReassembler noalloc {
-    BlockReassembler(active_block_id: 0u16, expected_frags: 0u8, received_mask: 0u64,
-        total_bytes: 0u32, buf: [0u8; 4096], complete: false)
+    BlockReassembler(
+        active_block_id: 0u16,
+        expected_frags: 0u8,
+        received_mask: 0u64,
+        total_bytes: 0u32,
+        buf: [0u8; 4096],
+        complete: false,
+    )
 }
 
 pub fn ingest_block_fragment(mut re: BlockReassembler, frag: types.BlockFragment) -> bool noalloc {
