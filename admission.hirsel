@@ -26,6 +26,8 @@ type Source {
     bucket: Bucket,
 }
 
+type Plan = Existing(u64, Bucket) | Vacant(u64)
+
 const ways: u64 = 4
 
 pub opaque type Admission: send {
@@ -83,28 +85,17 @@ fn first_slot(a: Admission, ip: Ip) -> u64 noalloc {
     (digest % a.limits.source_sets) * ways
 }
 
-/// Admit one unauthenticated datagram before parsing a handshake, replying or
-/// creating peer state. Supply the transport source IP. IPv4 and its mapped
-/// IPv6 form share a bucket. The caller handles authenticated traffic separately.
-/// Checks at most four source slots and allocates nothing. A full set may
-/// replace a source only after that source's bucket has completely refilled.
-pub fn admit(mut a: Admission, transport_source: Ip, now_ns: u64) -> Result[(), Refusal] noalloc {
-    if now_ns < a.last_now_ns {
-        return Error(ClockRegressed)
-    }
-    a.last_now_ns = now_ns
-    let limits = a.limits
-    a.aggregate = refill(a.aggregate, limits.aggregate_burst, limits.aggregate_refill_ns, now_ns)
-    if a.aggregate.tokens == 0u64 {
+fn evaluate(a: Admission, ip: Ip, aggregate: Bucket, now_ns: u64) -> Result[Plan, Refusal] noalloc {
+    if aggregate.tokens == 0u64 {
         return Error(AggregateLimit)
     }
-    let ip = net.unmap_v4(transport_source)
+    let limits = a.limits
     let start = first_slot(a, ip)
     let mut vacant: Option[u64] = None
     for slot in start .. start + ways {
         match a.sources[slot] {
             Some(source) => {
-                let mut bucket = refill(
+                let bucket = refill(
                     source.bucket,
                     limits.per_source_burst,
                     limits.per_source_refill_ns,
@@ -114,10 +105,7 @@ pub fn admit(mut a: Admission, transport_source: Ip, now_ns: u64) -> Result[(), 
                     if bucket.tokens == 0u64 {
                         return Error(SourceLimit)
                     }
-                    bucket.tokens -= 1u64
-                    a.sources[slot] = Some(Source(ip, bucket))
-                    a.aggregate.tokens -= 1u64
-                    return Ok(())
+                    return Ok(Existing(slot, bucket))
                 }
                 if bucket.tokens == limits.per_source_burst && vacant == None {
                     vacant = Some(slot)
@@ -133,12 +121,59 @@ pub fn admit(mut a: Admission, transport_source: Ip, now_ns: u64) -> Result[(), 
     let Some(slot) = vacant else {
         return Error(SourceTableFull)
     }
-    a.sources[
-        slot
-    ] = Some(Source(
-        ip,
-        bucket: Bucket(tokens: limits.per_source_burst - 1u64, refilled_at: now_ns),
-    ))
-    a.aggregate.tokens -= 1u64
-    Ok(())
+    Ok(Vacant(slot))
+}
+
+/// Check whether one datagram from `transport_source` would be admitted at
+/// `now_ns` without spending aggregate or source tokens, claiming a source
+/// slot, or advancing the limiter clock. IPv4 and its mapped IPv6 form share a
+/// bucket. Returns the same refusal `admit` would return at `now_ns`. Checks at
+/// most four source slots and allocates nothing.
+pub fn check(a: Admission, transport_source: Ip, now_ns: u64) -> Result[(), Refusal] noalloc {
+    if now_ns < a.last_now_ns {
+        return Error(ClockRegressed)
+    }
+    let limits = a.limits
+    let aggregate = refill(a.aggregate, limits.aggregate_burst, limits.aggregate_refill_ns, now_ns)
+    let ip = net.unmap_v4(transport_source)
+    match evaluate(a, ip, aggregate, now_ns) {
+        Ok(_) => Ok(()),
+        Error(refusal) => Error(refusal),
+    }
+}
+
+/// Admit one unauthenticated datagram before parsing a handshake, replying or
+/// creating peer state. Supply the transport source IP. IPv4 and its mapped
+/// IPv6 form share a bucket. The caller handles authenticated traffic separately.
+/// Checks at most four source slots and allocates nothing. A full set may
+/// replace a source only after that source's bucket has completely refilled.
+pub fn admit(mut a: Admission, transport_source: Ip, now_ns: u64) -> Result[(), Refusal] noalloc {
+    if now_ns < a.last_now_ns {
+        return Error(ClockRegressed)
+    }
+    a.last_now_ns = now_ns
+    let limits = a.limits
+    let aggregate = refill(a.aggregate, limits.aggregate_burst, limits.aggregate_refill_ns, now_ns)
+    a.aggregate = aggregate
+    let ip = net.unmap_v4(transport_source)
+    match evaluate(a, ip, aggregate, now_ns) {
+        Error(refusal) => Error(refusal),
+        Ok(Existing(slot, bucket)) => {
+            let mut next = bucket
+            next.tokens -= 1u64
+            a.sources[slot] = Some(Source(ip, bucket: next))
+            a.aggregate.tokens -= 1u64
+            Ok(())
+        },
+        Ok(Vacant(slot)) => {
+            a.sources[
+                slot
+            ] = Some(Source(
+                ip,
+                bucket: Bucket(tokens: limits.per_source_burst - 1u64, refilled_at: now_ns),
+            ))
+            a.aggregate.tokens -= 1u64
+            Ok(())
+        },
+    }
 }

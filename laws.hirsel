@@ -4035,6 +4035,125 @@ fn law_unauthenticated_admission_holds_depleted_slots_until_refill() -> Result[(
     Ok(())
 }
 
+@test
+fn law_admission_check_does_not_spend_or_claim_slots() -> Result[(), ()] {
+    for burst in 1u64 ..= 4u64 {
+        let limits = admission.Limits(
+            source_sets: 1u64,
+            per_source_burst: burst,
+            per_source_refill_ns: 10u64,
+            aggregate_burst: burst + 3u64,
+            aggregate_refill_ns: 20u64,
+        )
+        let mut a = result.unwrap(admission.new(limits, 37u64, 41u64, 100u64))
+        let accepted = bound bytes 0 {
+            // Repeated checks across many distinct unseen IPs never spend tokens,
+            // never claim slots in the 4-way set, and never advance last_now_ns.
+            for octet in 10u8 ..= 20u8 {
+                let probe: Ip = V4(127u8, 0u8, 0u8, octet)
+                for step in 0u64 .. (burst * 3u64 + 2u64) {
+                    assert(admission.check(a, probe, 100u64 + step) == Ok(()))
+                }
+            }
+            // Clock was not advanced by check at > 100u64, so t = 100u64 is still valid.
+            let target: Ip = V4(127u8, 0u8, 0u8, 1u8)
+            for _ in 0u64 .. burst {
+                assert(admission.check(a, target, 100u64) == Ok(()))
+                assert(admission.admit(mut a, target, 100u64) == Ok(()))
+            }
+            assert(admission.check(a, target, 100u64) == Error(SourceLimit))
+            // All three remaining slots in the 4-way set are still available for other IPs.
+            for octet in 2u8 ..= 4u8 {
+                let peer: Ip = V4(127u8, 0u8, 0u8, octet)
+                assert(admission.check(a, peer, 100u64) == Ok(()))
+                assert(admission.admit(mut a, peer, 100u64) == Ok(()))
+            }
+        }
+        let _ = result.unwrap(accepted)
+    }
+    Ok(())
+}
+
+@test
+fn law_admission_check_matches_admit_refusals_and_refill() -> Result[(), ()] {
+    let loopback = net.LOCALHOST_V4
+    let mapped: Ip = V6(0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0x7f00u16, 1u16)
+    let peer: Ip = V4(127u8, 0u8, 0u8, 2u8)
+    let extra: Ip = V6(0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+    for burst in 1u64 ..= 4u64 {
+        let limits = admission.Limits(
+            source_sets: 1u64,
+            per_source_burst: burst,
+            per_source_refill_ns: 10u64,
+            aggregate_burst: burst + 1u64,
+            aggregate_refill_ns: 20u64,
+        )
+        let mut a = result.unwrap(admission.new(limits, 37u64, 41u64, 100u64))
+        let accepted = bound bytes 0 {
+            for _ in 0u64 .. burst {
+                assert(admission.admit(mut a, loopback, 100u64) == Ok(()))
+            }
+            // SourceLimit matches admit across IPv4 and IPv4-mapped IPv6.
+            assert(admission.check(a, loopback, 109u64) == Error(SourceLimit))
+            assert(admission.check(a, mapped, 109u64) == Error(SourceLimit))
+            assert(admission.admit(mut a, mapped, 109u64) == Error(SourceLimit))
+            // After per-source refill (10ns), check reflects availability without spending.
+            for _ in 0u64 .. 5u64 {
+                assert(admission.check(a, mapped, 110u64) == Ok(()))
+            }
+            // Exhaust the aggregate budget via another source at t = 109 (check at 110 did not
+            // advance last_now_ns).
+            assert(admission.check(a, peer, 109u64) == Ok(()))
+            assert(admission.admit(mut a, peer, 109u64) == Ok(()))
+            // AggregateLimit matches admit; ClockRegressed matches admit.
+            assert(admission.check(a, extra, 119u64) == Error(AggregateLimit))
+            assert(admission.admit(mut a, extra, 119u64) == Error(AggregateLimit))
+            assert(admission.check(a, extra, 118u64) == Error(ClockRegressed))
+            assert(admission.admit(mut a, extra, 118u64) == Error(ClockRegressed))
+            // After aggregate refill at t = 120, repeated checks succeed without consuming
+            // the single refilled aggregate token; one admit consumes it and check refuses again.
+            for _ in 0u64 .. 5u64 {
+                assert(admission.check(a, mapped, 120u64) == Ok(()))
+            }
+            assert(admission.admit(mut a, mapped, 120u64) == Ok(()))
+            assert(admission.check(a, extra, 120u64) == Error(AggregateLimit))
+            assert(admission.admit(mut a, extra, 120u64) == Error(AggregateLimit))
+        }
+        let _ = result.unwrap(accepted)
+    }
+    // SourceTableFull matches admit before full refill, and flips to Ok without spending once a
+    // depleted slot refills to full burst.
+    for burst in 1u64 ..= 4u64 {
+        let limits = admission.Limits(
+            source_sets: 1u64,
+            per_source_burst: burst,
+            per_source_refill_ns: 10u64,
+            aggregate_burst: 32u64,
+            aggregate_refill_ns: 1u64,
+        )
+        let mut a = result.unwrap(admission.new(limits, 37u64, 41u64, 1u64))
+        let other: Ip = V4(127u8, 0u8, 0u8, 255u8)
+        let accepted = bound bytes 0 {
+            for octet in 1u8 ..= 4u8 {
+                let ip: Ip = V4(127u8, 0u8, 0u8, octet)
+                for _ in 0u64 .. burst {
+                    assert(admission.admit(mut a, ip, 1u64) == Ok(()))
+                }
+            }
+            let before_refill = 1u64 + burst * 10u64 - 1u64
+            assert(admission.check(a, other, before_refill) == Error(SourceTableFull))
+            assert(admission.admit(mut a, other, before_refill) == Error(SourceTableFull))
+            let at_refill = 1u64 + burst * 10u64
+            for _ in 0u64 .. 5u64 {
+                assert(admission.check(a, other, at_refill) == Ok(()))
+            }
+            assert(admission.admit(mut a, other, at_refill) == Ok(()))
+        }
+        let _ = result.unwrap(accepted)
+    }
+    Ok(())
+}
+
 fn remote_pose_at(buf: predict.RemoteInterpBuffer, render_tick: f64) -> predict.RemotePoseSample {
     // All laws using this helper leave the current delay at its initial two ticks.
     option.unwrap(predict.sample_remote_pose(buf, render_tick + 2.0))
@@ -4155,6 +4274,114 @@ fn law_remote_pose_one_bracket() -> Result[(), ()] {
             )
         }
     }
+    Ok(())
+}
+
+/// `rad_to_pitch_q16` is the exact inverse of `pitch_q16_to_rad` across every i16 value and
+/// clamps out-of-range radians cleanly without allocating.
+@test
+fn law_pitch_q16_roundtrip_and_clamping() -> Result[(), ()] {
+    let accepted = bound bytes 0 {
+        for raw in -32768i32 ..= 32767i32 {
+            let p: i16 = int.truncate(raw)
+            let rad = predict.pitch_q16_to_rad(p)
+            assert(predict.rad_to_pitch_q16(rad) == p)
+        }
+        assert(predict.rad_to_pitch_q16(0.0f32) == 0i16)
+        assert(predict.rad_to_pitch_q16(1.5707964f32) == 32767i16)
+        assert(predict.rad_to_pitch_q16(10.0f32) == 32767i16)
+        assert(predict.rad_to_pitch_q16(-1.5707964f32) == -32768i16)
+        assert(predict.rad_to_pitch_q16(-10.0f32) == -32768i16)
+    }
+    let _ = result.unwrap(accepted)
+    Ok(())
+}
+
+/// `remote_sample_at_tick` resolves retained samples by wire tick, and `sample_remote_pose_bounded`
+/// enforces per-side endpoint hold limits without changing unbounded `sample_remote_pose`.
+@test
+fn law_remote_sample_at_tick_and_bounded_pose() -> Result[(), ()] {
+    let accepted = bound bytes 0 {
+        let mut buf = predict.empty_remote_interp_buffer()
+        assert(option.is_none(predict.remote_sample_at_tick(buf, 10u32)))
+        assert(option.is_none(predict.sample_remote_pose_bounded(buf, 12.0, Some(0.0), Some(0.0))))
+        let s10 = remote_state_at_x(1000i32)
+        let s14 = remote_state_at_x(5000i32)
+        predict.push_remote_sample(mut buf, 10u32, s10, true)
+        predict.push_remote_sample(mut buf, 14u32, s14, true)
+        assert(option.unwrap(predict.remote_sample_at_tick(buf, 10u32)).pos_x_mm == 1000i32)
+        assert(option.unwrap(predict.remote_sample_at_tick(buf, 14u32)).pos_x_mm == 5000i32)
+        assert(option.is_none(predict.remote_sample_at_tick(buf, 12u32)))
+        // Negative bounds are refused.
+        assert(option.is_none(predict.sample_remote_pose_bounded(buf, 14.0, Some(-0.01), None)))
+        assert(option.is_none(predict.sample_remote_pose_bounded(buf, 14.0, None, Some(-0.01))))
+        // Strict [oldest, head] window (delay = 2 ticks, so render_t = server_est_tick - 2).
+        assert(option.is_none(predict.sample_remote_pose_bounded(buf, 11.99, Some(0.0), Some(0.0))))
+        assert(option.is_none(predict.sample_remote_pose_bounded(buf, 16.01, Some(0.0), Some(0.0))))
+        for render_t in [10.0f64, 12.0f64, 14.0f64] {
+            let strict = option
+                .unwrap(predict.sample_remote_pose_bounded(
+                buf,
+                render_t + 2.0,
+                Some(0.0),
+                Some(0.0),
+            ))
+            let full = option.unwrap(predict.sample_remote_pose(buf, render_t + 2.0))
+            assert(
+                strict.lower_tick == full.lower_tick
+                    && strict.upper_tick == full.upper_tick
+                    && float.eq(strict.pos_x, full.pos_x)
+                    && float.eq(strict.alpha, full.alpha),
+            )
+        }
+        // Bounded hold: up to 1 tick before oldest (render_t >= 9.0) and 2 ticks past head
+        // (render_t <= 16.0).
+        assert(option.is_none(predict.sample_remote_pose_bounded(buf, 10.99, Some(1.0), Some(2.0))))
+        let held_lo = option
+            .unwrap(predict.sample_remote_pose_bounded(buf, 11.0, Some(1.0), Some(2.0)))
+        assert(held_lo.lower_tick == 10u32 && held_lo.upper_tick == 10u32)
+        let held_hi = option
+            .unwrap(predict.sample_remote_pose_bounded(buf, 18.0, Some(1.0), Some(2.0)))
+        assert(held_hi.lower_tick == 14u32 && held_hi.upper_tick == 14u32)
+        assert(option.is_none(predict.sample_remote_pose_bounded(buf, 18.01, Some(1.0), Some(2.0))))
+        // Asymmetric (Some(0.0), None): refuses before oldest, holds unboundedly after head.
+        assert(option.is_none(predict.sample_remote_pose_bounded(buf, 11.5, Some(0.0), None)))
+        let held_far = option.unwrap(predict.sample_remote_pose_bounded(buf, 52.0, Some(0.0), None))
+        assert(held_far.lower_tick == 14u32 && held_far.upper_tick == 14u32)
+        // Retiring drops the sample from remote_sample_at_tick.
+        predict.retire_remote_samples(mut buf, 10u32)
+        assert(option.is_none(predict.remote_sample_at_tick(buf, 10u32)))
+        assert(option.unwrap(predict.remote_sample_at_tick(buf, 14u32)).pos_x_mm == 5000i32)
+        // Before tick 0: strict max_before refuses raw_render_t = -1.0 even though unclamped 0
+        // would clamp render_t up to 0.0.
+        let mut zero_buf = predict.empty_remote_interp_buffer()
+        predict.push_remote_sample(mut zero_buf, 0u32, remote_state_at_x(2000i32), true)
+        assert(option.is_none(predict.sample_remote_pose_bounded(zero_buf, 1.0, Some(0.0), None)))
+        assert(option.is_some(predict.sample_remote_pose_bounded(zero_buf, 2.0, Some(0.0), None)))
+        // u32 wraparound: lookup and bounded pose work across 0xFFFF_FFFE -> 0x0000_0002.
+        let mut wrap_buf = predict.empty_remote_interp_buffer()
+        predict.push_remote_sample(mut wrap_buf, 0xffff_fffeu32, remote_state_at_x(1000i32), true)
+        predict.push_remote_sample(mut wrap_buf, 2u32, remote_state_at_x(5000i32), true)
+        assert(
+            option.unwrap(predict.remote_sample_at_tick(wrap_buf, 0xffff_fffeu32)).pos_x_mm
+                == 1000i32,
+        )
+        assert(option.unwrap(predict.remote_sample_at_tick(wrap_buf, 2u32)).pos_x_mm == 5000i32)
+        assert(option
+            .is_none(predict.sample_remote_pose_bounded(
+            wrap_buf,
+            4294967295.0,
+            Some(0.0),
+            Some(0.0),
+        )))
+        let mid = option
+            .unwrap(predict.sample_remote_pose_bounded(wrap_buf, 2.0, Some(0.0), Some(0.0)))
+        assert(mid.lower_tick == 0xffff_fffeu32 && mid.upper_tick == 2u32)
+        assert(float.lt(float.abs(mid.pos_x - 3.0f32), 0.00001f32))
+        assert(option
+            .is_none(predict.sample_remote_pose_bounded(wrap_buf, 4.5, Some(0.0), Some(0.0))))
+    }
+    let _ = result.unwrap(accepted)
     Ok(())
 }
 

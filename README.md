@@ -159,7 +159,11 @@ The limiter charges one token from both budgets per admission. It refills
 from the caller's monotonic clock. IPv4 and IPv4-mapped IPv6 share one source
 budget independent of the source port. A full source set refuses new sources
 until an existing entry refills. Each call checks at most four source slots
-and performs no allocation.
+and performs no allocation. For conditional-charge limiters that only spend
+budget on a rejected request or miss, call `admission.check` before doing work
+to get the same refusal as `admission.admit` without spending tokens, claiming
+a source slot, or advancing the limiter clock, then call `admission.admit`
+when charging.
 
 ### Application snapshot trailers
 
@@ -233,7 +237,13 @@ arc for an exact half turn. The packed words hold the lower sample until the
 upper tick. Before or after the retained range, all fields hold one endpoint.
 `lower_tick`, `upper_tick`, and `alpha` identify that bracket or held endpoint.
 `base_tick` and `interp_frac` still identify the delayed render clock for rewind.
-`predict.sample_remote_entity` projects the same result to position and timestamp.
+`predict.sample_remote_pose_bounded(buffer, estimated_server_tick, max_before_ticks, max_after_ticks)`
+limits endpoint holding before the oldest retained sample or past the newest
+retained sample (`Some(0.0)` refuses holding on that side, `None` holds without
+limit). `predict.remote_sample_at_tick(buffer, server_tick)` fetches a retained
+sample by exact wire tick, and `predict.rad_to_pitch_q16` is the inverse of
+`predict.pitch_q16_to_rad`. `predict.sample_remote_entity` projects
+`sample_remote_pose` to position and timestamp.
 
 Each buffer keeps the eight newest distinct server ticks. The first accepted
 sample at a tick wins. A late sample can fill a retained slot while the newest

@@ -124,6 +124,19 @@ pub fn rad_to_yaw_q16(rad: f32) -> u16 noalloc {
     }
 }
 
+pub fn rad_to_pitch_q16(rad: f32) -> i16 noalloc {
+    let r = float.widen(rad)
+    if !float.eq(r, r) {
+        return 0i16
+    }
+    let scaled = float.round((r / (PI_F64 * 0.5)) * 32768.0)
+    let res: Result[i16, FloatError] = float.to_int(float.clamp(scaled, -32768.0, 32767.0))
+    match res {
+        Ok(v) => v,
+        Error(_) => 0i16
+    }
+}
+
 pub fn angle_diff_rad(from_rad: f32, target_rad: f32) -> f32 noalloc {
     let mut d = float.widen(target_rad) - float.widen(from_rad)
     while float.gt(d, PI_F64) {
@@ -740,6 +753,21 @@ pub fn remote_tick_retired(buf: RemoteInterpBuffer, server_tick: u32) -> bool no
     }
 }
 
+/// Returns the retained sample stored for exactly `server_tick`, if present.
+pub fn remote_sample_at_tick(
+    buf: RemoteInterpBuffer,
+    server_tick: u32,
+) -> Option[types.NetEntityState] noalloc {
+    let count: u64 = int.widen(buf.count)
+    for i in 0u64 .. count {
+        let tick: u32 = int.truncate(buf.ticks[i])
+        if tick == server_tick {
+            return Some(buf.states[i])
+        }
+    }
+    None
+}
+
 pub fn step_remote_delay_slew(mut buf: RemoteInterpBuffer) noalloc {
     buf.interp_delay_q8 = priority.slew_delay_q8(buf.interp_delay_q8, buf.target_delay_q8)
 }
@@ -782,22 +810,38 @@ fn lerp_remote_yaw(lo: u16, hi: u16, alpha: f64) -> f32 noalloc {
     float.narrow(yaw / 65536.0 * TWO_PI_F64)
 }
 
-/// Sample all fields from one server-tick bracket. A finite server time can use wrapped u32
-/// ticks or a continuous estimate near the latest sample. Before or after the retained range
-/// the pose holds the nearest endpoint while the reported time still follows the render clock.
-pub fn sample_remote_pose(
+/// Sample all fields from one server-tick bracket when the delayed render clock falls within
+/// `[oldest_tick - max_before_ticks, head_tick + max_after_ticks]`. Pass `Some(0.0)` on either
+/// side to refuse holding past that endpoint, or `None` to hold that side without limit.
+/// Returns `None` if the buffer is empty, a bound is negative or NaN, or the delayed render
+/// clock lies outside the allowed window.
+pub fn sample_remote_pose_bounded(
     buf: RemoteInterpBuffer,
     server_est_tick: f64,
+    max_before_ticks: Option[f64],
+    max_after_ticks: Option[f64],
 ) -> Option[RemotePoseSample] noalloc {
     if buf.count == 0u8 {
         return None
     }
     let count: u64 = int.widen(buf.count)
     let head: f64 = float.from_int(buf.ticks[0u64])
+    let oldest: f64 = float.from_int(buf.ticks[count - 1u64])
     let period: f64 = float.from_int(TICK_PERIOD)
     let epochs = float.floor((head - server_est_tick) / period + 0.5)
     let delay_q8: f64 = float.from_int(buf.interp_delay_q8)
-    let mut render_t = server_est_tick + epochs * period - delay_q8 / 256.0
+    let raw_render_t = server_est_tick + epochs * period - delay_q8 / 256.0
+    if let Some(max_before) = max_before_ticks {
+        if !float.ge(max_before, 0.0) || !float.ge(raw_render_t, oldest - max_before) {
+            return None
+        }
+    }
+    if let Some(max_after) = max_after_ticks {
+        if !float.ge(max_after, 0.0) || !float.le(raw_render_t, head + max_after) {
+            return None
+        }
+    }
+    let mut render_t = raw_render_t
     if buf.ticks[count - 1u64] >= 0i64 {
         render_t = float.max(0.0, render_t)
     }
@@ -856,6 +900,16 @@ pub fn sample_remote_pose(
         base_tick,
         interp_frac,
     ))
+}
+
+/// Sample all fields from one server-tick bracket. A finite server time can use wrapped u32
+/// ticks or a continuous estimate near the latest sample. Before or after the retained range
+/// the pose holds the nearest endpoint while the reported time still follows the render clock.
+pub fn sample_remote_pose(
+    buf: RemoteInterpBuffer,
+    server_est_tick: f64,
+) -> Option[RemotePoseSample] noalloc {
+    sample_remote_pose_bounded(buf, server_est_tick, None, None)
 }
 
 pub fn sample_remote_entity(
