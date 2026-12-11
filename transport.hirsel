@@ -1,3 +1,5 @@
+//! Allocation-free server and client packet builders and receive loops.
+
 // Integrated transport: allocation-free server and client packet builders configured by the
 // caller's NetConfig, using hirsel.ai/bitpack symbols, per-channel budgets, and AEAD sealing
 // via packet.Sealer/Opener. Socket I/O lives in hirsel.ai/netcode_io; this module performs no

@@ -1,3 +1,5 @@
+//! Carrier-agnostic datagram batch contract shared by UDP and WebTransport.
+
 // Datagram batch contract shared by every carrier: native UDP (hirsel.ai/netcode_io), the
 // WebTransport session adapter (hirsel.ai/netcode_wt), the browser pump and the local practice
 // queue. The carrier is chosen statically by the module the caller names; there is no carrier

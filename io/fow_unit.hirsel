@@ -1,3 +1,5 @@
+//! Dedicated worker unit running netcode Fog of War visibility slices over Latest snapshots.
+
 // Fog of War worker unit for hirsel.ai/netcode: runs `netcode.fow.step_fow_slice` in a
 // separate unit (`task.spawn_unit`), reads world state through `Latest[FowWorldSnapshot]`
 // and publishes the visibility matrix through `Latest[VisMatrix]`.

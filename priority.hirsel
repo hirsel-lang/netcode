@@ -1,3 +1,5 @@
+//! Entity priority accumulator, duel-set scheduler, and per-entity interest filtering.
+
 // Mechanism 3 + P3: Priority Accumulator, Caller-Sized Duel Set Scheduler,
 // Schedule-Derived Per-Entity Interpolation Delay with Smooth Class Slewing,
 // and Token-Bucket Downlink Pacer. All sizes & rates come from caller NetConfig.

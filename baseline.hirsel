@@ -1,3 +1,5 @@
+//! 64-tick world snapshot ring and per-viewer acknowledged delta baselines.
+
 // Mechanism 4: Global 64-tick world snapshot ring, per-(viewer, entity) acknowledged
 // baselines, 64-packet sent-manifest ring, burst-loss safe ACK processing, and client-side
 // 4-slot baseline ring with targeted NACK FullState recovery.

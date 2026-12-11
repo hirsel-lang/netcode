@@ -1,7 +1,9 @@
+//! Effect-free realtime multiplayer UDP transport, delta replication, and Fog of War.
+
 // Root module for hirsel.ai/netcode: generic realtime multiplayer UDP transport,
 // priority-accumulated delta replication, duel-set scheduling, and lag-comp policy.
 pub fn version() -> String {
-    "1.5.1"
+    "1.5.2"
 }
 
 /// Builds a server that owns the viewers in `viewers` (`0..max_entities` for one server that

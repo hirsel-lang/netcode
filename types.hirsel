@@ -1,3 +1,5 @@
+//! Shared netcode configuration, wire structures, and per-field bitpack model IDs.
+
 // Shared caller configuration, wire protocol framing structures, and per-field
 // bitpack model IDs for hirsel.ai/netcode.
 // All scale, rate, MTU, downlink, duel-set, rewind, and FoW parameters live in NetConfig.

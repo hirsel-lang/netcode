@@ -1,3 +1,5 @@
+//! Single and batched UDP datagram send/receive with ECN and DSCP markings.
+
 /// Sends one datagram with the caller's ECN and DSCP markings.
 /// Refuses an oversized datagram or full transmit scratch before touching the socket.
 pub fn udp_send_one(

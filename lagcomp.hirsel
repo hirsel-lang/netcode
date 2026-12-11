@@ -1,3 +1,5 @@
+//! Lag-compensation rewind policy and bounded hitbox PoseRing selection.
+
 // Mechanism 6 + P3 Lag-Compensation Rewind Policy:
 // `hirsel.ai/physics` owns the 64-tick hitbox PoseRing and the ray-vs-hitbox rewind query.
 // `hirsel.ai/netcode` owns the policy:

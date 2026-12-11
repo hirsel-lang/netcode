@@ -1,3 +1,5 @@
+//! Token-bucket packet admission control and per-peer rate limiting.
+
 /// Rates use one packet per refill interval, with independent burst caps.
 pub type Limits: send + cross {
     source_sets: u64,

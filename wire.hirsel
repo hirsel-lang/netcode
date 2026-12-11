@@ -1,3 +1,5 @@
+//! Wire framing, SipHash-2-4 stateless cookies, 256-slot replay window, and AEAD packets.
+
 // Wire framing, SipHash-2-4 stateless handshake cookies, 256-slot replay protection,
 // prefix-compressed 32-bit ACK header, per-field symbol codecs via hirsel.ai/bitpack
 // (`write_symbol`/`read_symbol` against static per-field Models), Ch0/Ch1 preallocated

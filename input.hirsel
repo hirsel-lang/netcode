@@ -1,3 +1,5 @@
+//! Client redundant input ring with tap-edge latching and ACK-driven redundancy.
+
 // Mechanism 2: Client redundant input ring with tap-edge latching and ACK-driven adaptive
 // redundancy (4..16 commands), plus server input ring with lookahead DoS guards and
 // strict monotonicity.

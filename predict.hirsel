@@ -1,3 +1,5 @@
+//! Deterministic client-side prediction, 64-tick rollback history, and error smoothing.
+
 // Mechanism 5 + P3: Deterministic client-side prediction, 64-tick rollback history,
 // camera-safe exponential VisualCorrection, 3-role vehicle seat/turret reconciliation
 // with timeline switch blending, and P3 per-entity schedule-derived remote interpolation.
@@ -428,7 +430,7 @@ pub fn predict_tick(mut p: ClientPredictor, cmd: types.InputCmd) -> PredictedSta
 }
 
 pub fn rendered_position(mut p: ClientPredictor, alpha: f32) -> (f32, f32, f32, f32) {
-    let a = float.clamp_f32(alpha, 0.0f32, 1.0f32)
+    let a = float.clamp(alpha, 0.0f32, 1.0f32)
     let base_x = p.prev_tick_state.pos_x + (p.current.pos_x - p.prev_tick_state.pos_x) * a
     let base_y = p.prev_tick_state.pos_y + (p.current.pos_y - p.prev_tick_state.pos_y) * a
     let base_z = p.prev_tick_state.pos_z + (p.current.pos_z - p.prev_tick_state.pos_z) * a
@@ -538,7 +540,7 @@ pub fn reconcile_authoritative(
     p.has_confirmed = true
     p.rollback_count += 1u64
     p.replayed_ticks += replayed
-    let a = float.clamp_f32(render_alpha, 0.0f32, 1.0f32)
+    let a = float.clamp(render_alpha, 0.0f32, 1.0f32)
     let new_x = p.prev_tick_state.pos_x + (p.current.pos_x - p.prev_tick_state.pos_x) * a
     let new_y = p.prev_tick_state.pos_y + (p.current.pos_y - p.prev_tick_state.pos_y) * a
     let new_z = p.prev_tick_state.pos_z + (p.current.pos_z - p.prev_tick_state.pos_z) * a

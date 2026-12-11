@@ -1,3 +1,5 @@
+//! Staggered-schedule enemy visibility (Fog of War) engine over voxel pyramids.
+
 // P1 Fog of War: Staggered-schedule enemy-only symmetric visibility engine over
 // hirsel.ai/voxel (A1 AND/OR pyramids + A3 face-pair air connectivity), using 8x8
 // bit-lane u64 ray bundles, velocity look-ahead box expansion, configurable visibility

@@ -1,3 +1,5 @@
+//! Traffic secret import and AEAD packet key derivation for authenticated netcode sessions.
+
 /// Imports fresh traffic secrets from authenticated session establishment.
 /// The sender needs the sole traffic_import(send) use and the receiver needs
 /// traffic_import(receive). Each holds 32 bytes for TLS 1.3 AES-128-GCM/SHA-256.

@@ -1,3 +1,5 @@
+//! Outlier-clamped EWMA RTT/jitter estimator and adaptive client clock synchronization.
+
 // Mechanism 1: Server input-queue telemetry, outlier-clamped EWMA RTT/jitter estimator,
 // adaptive target input buffer depth, and discrete PI+D clock-slew controller.
 const PING_BUCKETS: u64 = 3
