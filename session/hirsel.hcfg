@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/netcode_session",
-    version: "1.0.2",
+    version: "1.0.3",
     min_hirsel: "0.5.1",
     description: Some("Native packet key import for authenticated Netcode sessions."),
     topics: Some(["netcode", "crypto", "sessions", "multiplayer", "networking"]),
