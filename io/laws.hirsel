@@ -103,7 +103,14 @@ fn law_udp_send_marks_and_refuses_before_sending(
     network: Net,
     clock: Clock,
 ) -> Result[(), ()] waits {
-    let options = UdpOptions(slots: 4, slot_bytes: 1536, recv_bytes: 4096, send_bytes: 4096, busy_poll_us: 0, stamps: None)
+    let options = UdpOptions(
+        slots: 4,
+        slot_bytes: 1536,
+        recv_bytes: 4096,
+        send_bytes: 4096,
+        busy_poll_us: 0,
+        stamps: None,
+    )
     let (take socket, addr) = result.unwrap(host.udp_bind(network, net.localhost(0), options))
     let mut receiver = take socket
     let mut sender = result.unwrap(host.udp_open(network, false, options))
@@ -157,7 +164,14 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(
     network: Net,
     clock: Clock,
 ) -> Result[(), ()] waits {
-    let options = UdpOptions(slots: 16, slot_bytes: 2048, recv_bytes: 65536, send_bytes: 65536, busy_poll_us: 0, stamps: None)
+    let options = UdpOptions(
+        slots: 16,
+        slot_bytes: 2048,
+        recv_bytes: 65536,
+        send_bytes: 65536,
+        busy_poll_us: 0,
+        stamps: None,
+    )
     let (take socket, addr) = result.unwrap(host.udp_bind(network, net.localhost(0), options))
     let mut receiver = take socket
     let (
