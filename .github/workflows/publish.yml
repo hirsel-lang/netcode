@@ -9,6 +9,7 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    environment: release
     steps:
       - name: Require main
         run: |
@@ -19,7 +20,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@main
+      - id: oidc
+        uses: hirsel-lang/.github/.github/actions/oidc-token-command@9671d64074580dfea9bb1a94aaa89357f9c305dc
+        with:
+          environment: release
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@9671d64074580dfea9bb1a94aaa89357f9c305dc
       - name: Configure the preview registry
         run: |
           XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"
@@ -45,6 +50,7 @@ jobs:
       - name: Publish the release
         run: |
           hirsel registry publish \
-            --oidc-subject .github/publish/subject.json \
-            --oidc-token-command ./.github/publish/oidc-token.sh \
-            --source-commit "$GITHUB_SHA"
+            --oidc-subject "${{ steps.oidc.outputs.subject }}" \
+            --oidc-context "${{ steps.oidc.outputs.context }}" \
+            --oidc-token-command "./${{ steps.oidc.outputs.token-command }}" \
+            --source-commit "${{ steps.oidc.outputs.source-commit }}"
