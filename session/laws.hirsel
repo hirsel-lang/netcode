@@ -1,4 +1,4 @@
-fn traffic_secret(material: Bytes, use: String) -> Secret {
+fn traffic_secret(material: Bytes, use: String) -> Secret[Bytes] {
     let copied: Bytes = clone(material)
     result.unwrap(secret.seal(take copied, use))
 }
