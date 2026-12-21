@@ -18,13 +18,8 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@eeeda9776ad1305c35e17d9a0a47b491930e57c1
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
-      allow: '{"io":"Net,Clock,Tasks","session":"Secret"}'
-      add-paths: |-
-        .
-        io
-        session
       paths: |-
         .
         io
@@ -33,4 +28,3 @@ jobs:
         . --fixture package=.
         io
         session
-      arches: '["x86_64","aarch64"]'
