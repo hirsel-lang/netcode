@@ -29,8 +29,8 @@ pkg_v1.Workspace(
                 root: "sha256:b6d1d3d7d874d5b52da18e06d1849a47140833cc071ba9ae295b9b292e9f1eb5",
                 locator: Git(url: "https://github.com/hirsel-lang/bitpack", rev: "1812eec85a94114793b28c941685089e88cd930a", reference: None, dir: None), authority: [])),
             ("voxel", Published(package: "hirsel.ai/voxel", major: 1,
-                root: "sha256:ed119e16e8f1997c5d3c0ccdf22af43ec99945054c4cc603631bfbe05c90109f",
-                locator: Registry("https://pkg.hirsel.ai"), authority: [])),
+                root: "sha256:77d61e9303025a92a448ae4d479efd272d2613970b134fd4d55089cd93ed590a",
+                locator: Git(url: "https://github.com/hirsel-lang/voxel", rev: "ce96b4d28cff31377f378eb421d272990b46574a", reference: None, dir: None), authority: [])),
         ],
         tests: Some(Tests(
             sources: [("laws.hirsel", "laws"), ("datagram_laws.hirsel", "laws")],
