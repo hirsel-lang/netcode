@@ -455,7 +455,7 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
         captures: list.new(),
     )
     let driver = task.spawn(tasks, bytes 8388608, take udp_srv, std.sim.udp.serve)
-    let opts = UdpOptions(slots: 128, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
+    let opts = UdpOptions(slots: 128, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0, busy_poll_us: 0, stamps: None)
     let (
         take srv_sock_r,
         srv_addr,
@@ -788,7 +788,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
         captures: list.new(),
     )
     let driver = task.spawn(tasks, bytes 8388608, take udp_srv, std.sim.udp.serve)
-    let opts = UdpOptions(slots: 128, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
+    let opts = UdpOptions(slots: 128, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0, busy_poll_us: 0, stamps: None)
     let srv_ip = net.LOCALHOST_V4
     let (
         take srv_sock_r,
