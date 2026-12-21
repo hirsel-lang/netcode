@@ -120,7 +120,9 @@ encoding (little-endian u32 length, then bytes); `web/fixture` builds them for
 `wasm32-unknown-unknown`.
 
 `udp_send_batch` sends a batch's items as slices of its bytes with the caller's
-ECN, DSCP and transmit scratch; equal-length runs leave as GSO trains.
+ECN, DSCP and transmit scratch; equal-length runs leave as GSO trains. The host
+refuses a send marked with a DSCP outside `host.net.udp_dscp`, which allows only 0
+by default, with `Denied`.
 `udp_recv_batch` receives straight into the batch from the connected peer and
 counts stranger, oversize and truncated arrivals instead of delivering them.
 

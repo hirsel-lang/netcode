@@ -121,17 +121,19 @@ fn law_udp_send_marks_and_refuses_before_sending(
     let message = string.as_bytes("abc")
     let Error(
         Oversize(max: 2),
-    ) = udp.udp_send_one(mut sender, addr, 2, message, 2, 46, mut tx) else {
+    ) = udp.udp_send_one(mut sender, addr, 2, message, 2, 0, mut tx) else {
         return Error(())
     }
-    let Error(Exhausted) = udp.udp_send_one(mut sender, addr, 3, message, 2, 46, mut absent) else {
+    let Error(Exhausted) = udp.udp_send_one(mut sender, addr, 3, message, 2, 0, mut absent) else {
         return Error(())
     }
-    let Error(Denied) = udp.udp_send_one(mut sender, addr, 3, message, 2, 64, mut tx) else {
-        return Error(())
+    for dscp in [46u8, 64u8] {
+        let Error(Denied) = udp.udp_send_one(mut sender, addr, 3, message, 2, dscp, mut tx) else {
+            return Error(())
+        }
     }
     assert(result.unwrap(host.udp_try_recv(mut receiver, mut received, mut packets)) == 0)
-    assert(result.unwrap(udp.udp_send_one(mut sender, addr, 3, message, 2, 46, mut tx)) == 1)
+    assert(result.unwrap(udp.udp_send_one(mut sender, addr, 3, message, 2, 0, mut tx)) == 1)
     let until = At(clock, host.mono_ns(clock) + 5000000000)
     assert(result.unwrap(host.udp_recv(mut receiver, mut received, mut packets, until)) == 1)
     let UdpPacket(truncated, at, len, ecn, ..) = packets[0]
@@ -150,12 +152,13 @@ fn pattern_frame(seed: u64, len: u64) -> Bytes {
 }
 
 /// UDP batch law over real loopback sockets. A batch of 1,200, 1,200, 1,199 and 0 bytes sent with
-/// ECN 1 and DSCP 46 arrives as exactly those four datagrams, byte-for-byte, in order, each from
+/// ECN 1 and DSCP 0 arrives as exactly those four datagrams, byte-for-byte, in order, each from
 /// the sender, and every datagram of the batch carries ECN 1 on the wire. Interleaved arrivals from a stranger, a 1,201-byte datagram from the
 /// peer and a 1,200-byte datagram that overruns the receive batch's spare bytes are counted
 /// `stale`, `oversize` and `truncated` and never delivered; admitted items carry the caller's
 /// generation and a stamp inside the receive window. A batch larger than the transmit scratch is
-/// refused `Exhausted` with nothing sent.
+/// refused `Exhausted`, and one marked DSCP 46, outside the default `host.net.udp_dscp` set, is
+/// refused `Denied`, both with nothing sent.
 /// Catches: the send path copying or reslicing the wrong range of the batch, dropped DSCP/ECN
 /// marks, a stranger's or truncated datagram admitted as the peer's, an oversize datagram
 /// admitted because it fit the buffer, and a send that issues part of an over-long batch.
@@ -190,9 +193,10 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(
     let mut short_tx: List[UdpTx] = list.with_capacity(3)
     let mut tx: List[UdpTx] = list.with_capacity(4)
     let until = At(clock, host.mono_ns(clock) + 5000000000)
-    let Error(
-        Exhausted,
-    ) = udp.udp_send_batch(mut peer, addr, out, 1, 46, mut short_tx, until) else {
+    let Error(Exhausted) = udp.udp_send_batch(mut peer, addr, out, 1, 0, mut short_tx, until) else {
+        return Error(())
+    }
+    let Error(Denied) = udp.udp_send_batch(mut peer, addr, out, 1, 46, mut tx, until) else {
         return Error(())
     }
     let mut big = netcode.datagram.new_batch(1, 1201)
@@ -202,13 +206,13 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(
     // Order on the wire: stranger 1,200; peer 1,201; peer batch of four.
     let Ok(
         Moved(1),
-    ) = udp.udp_send_batch(mut stranger, addr, big_slice(out), 1, 46, mut tx, until) else {
+    ) = udp.udp_send_batch(mut stranger, addr, big_slice(out), 1, 0, mut tx, until) else {
         return Error(())
     }
-    let Ok(Moved(1)) = udp.udp_send_batch(mut peer, addr, big, 1, 46, mut tx, until) else {
+    let Ok(Moved(1)) = udp.udp_send_batch(mut peer, addr, big, 1, 0, mut tx, until) else {
         return Error(())
     }
-    let Ok(Moved(4)) = udp.udp_send_batch(mut peer, addr, out, 1, 46, mut tx, until) else {
+    let Ok(Moved(4)) = udp.udp_send_batch(mut peer, addr, out, 1, 0, mut tx, until) else {
         return Error(())
     }
     let mut counters = netcode.datagram.zero_counters()
@@ -253,7 +257,7 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(
         }
     }
     // The batch's ECN marks reach the wire on every datagram.
-    let Ok(Moved(4)) = udp.udp_send_batch(mut peer, addr, out, 1, 46, mut tx, until) else {
+    let Ok(Moved(4)) = udp.udp_send_batch(mut peer, addr, out, 1, 0, mut tx, until) else {
         return Error(())
     }
     let mut raw: Bytes = list.with_capacity(8192)
@@ -276,7 +280,7 @@ fn law_udp_batch_moves_whole_datagrams_from_the_peer(
     let mut one: List[UdpPacket] = list.with_capacity(1)
     let Ok(
         Moved(1),
-    ) = udp.udp_send_batch(mut peer, addr, big_slice(out), 1, 46, mut tx, until) else {
+    ) = udp.udp_send_batch(mut peer, addr, big_slice(out), 1, 0, mut tx, until) else {
         return Error(())
     }
     let Ok(
