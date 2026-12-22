@@ -21,12 +21,12 @@ jobs:
         with:
           persist-credentials: false
       - id: oidc
-        uses: hirsel-lang/.github/.github/actions/oidc-token-command@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
+        uses: hirsel-lang/.github/.github/actions/oidc-token-command@342140b1f261c301d08844c69221f35faa3af0b7
         with:
           environment: release
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@342140b1f261c301d08844c69221f35faa3af0b7
       - id: store
-        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@7d85b066bb2c0748cc04f6eebf549bb0210d7cbd
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@342140b1f261c301d08844c69221f35faa3af0b7
       - name: Configure the preview registry
         run: |
           XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"
