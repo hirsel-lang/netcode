@@ -53,6 +53,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/math3d@1", "std@1"],
         )),
+        ("local/netcode_bench@0", LockRow(
+            kind: Member(
+                version: "0.0.0",
+                dir: "bench",
+            ),
+            edges: ["hirsel.ai/netcode@1", "std@1"],
+        )),
         ("std@1", LockRow(
             kind: Toolchain,
             edges: [],

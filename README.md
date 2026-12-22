@@ -151,11 +151,17 @@ knows the token can derive both traffic keys, decrypt packets and forge them.
 A token calculated from a nonce, a cookie or a ticket sent in cleartext is
 public. The helper is for fixtures or public Initial traffic.
 
+### Bench
+
+`bench/run.sh` times one server tick for 128 viewers of 128 moving entities at 60 Hz in release
+mode: opening and applying every input, then building and sealing every snapshot. It checks
+every state each client holds against the world of that tick and the age bound.
+
 ### Long stalls and tick wraparound
 
 Server and client ticks are `u32` and wrap. Baselines, removals, inputs, prediction
 and priority ages compare ticks within half the range, so a session continues across
-the wrap. `lagcomp` and `clock.subtick_fire_time` still clamp for the few ticks around it.
+the wrap. `lagcomp` and `input.subtick_fire_time` still clamp for the few ticks around it.
 
 An input bundle that arrives after its newest tick was consumed sets
 `ServerInputRing.late_ticks` to how far behind it was. `contiguous_depth` then reports

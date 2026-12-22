@@ -1,0 +1,270 @@
+// Times one server tick for 128 viewers of 128 moving entities at 60 Hz: opening and applying
+// every client's input, then building and sealing every viewer's snapshot. Both run on one
+// thread over a link without loss. Fails if a client ever holds a state the server did not
+// have on that tick, misses an entity, or sees one older than the configured age bound.
+const PLAYERS: u64 = 128
+
+const WARM_TICKS: u32 = 60
+
+const TICKS: u32 = 360
+
+const TICK_NS: u64 = 16666667
+
+type Keys: send {
+    c_seal: packet.Sealer,
+    c_open: packet.Opener,
+    s_seal: packet.Sealer,
+    s_open: packet.Opener,
+}
+
+fn config() -> netcode.types.NetConfig {
+    netcode.types.NetConfig(
+        max_entities: PLAYERS,
+        tick_hz: 60u32,
+        max_datagram_bytes: 1200u64,
+        downlink_bps: 512000u64,
+        burst_cap_bytes: 2400u64,
+        ch0_budget_bytes: 192u64,
+        ch1_budget_bytes: 256u64,
+        duel_set_max: 16u64,
+        max_rewind_ms: 180u64,
+        fow_hz: 30u32,
+        fow_persist_ms: 200u64,
+        max_age_ticks: 30u32,
+        ch1_queue_capacity: 8u64,
+        control_ring_capacity: 16u64,
+    )
+}
+
+/// Entity `e` walks along x at 3 m/s from its place on a 12 m grid and turns as it goes.
+fn state_at(e: u64, tick: u32) -> netcode.types.NetEntityState {
+    let id: i32 = int.narrow(e)
+    let t: i32 = int.narrow(tick)
+    let mut st = netcode.types.empty_entity_state()
+    st.pos_x_mm = (id % 12) * 12000 + t * 50
+    st.pos_z_mm = (id / 12) * 12000
+    st.vel_x_cms = 300i16
+    st
+        .yaw_pitch = netcode.types.pack_yaw_pitch(
+        int.truncate((tick * 97u32 + int.truncate(e) * 512u32) & 65535u32),
+        0i16,
+    )
+    st
+}
+
+fn kinematics_at(tick: u32) -> List[netcode.priority.EntityKinematics] {
+    let mut ks: List[netcode.priority.EntityKinematics] = list.with_capacity(PLAYERS)
+    for e in 0u64 .. PLAYERS {
+        let st = state_at(e, tick)
+        let mut k = netcode.priority.empty_kinematics()
+        k.active = true
+        k.team = int.truncate(e & 1u64)
+        let x: f32 = float.from_int(st.pos_x_mm)
+        let z: f32 = float.from_int(st.pos_z_mm)
+        k.pos_x = x * 0.001f32
+        k.pos_z = z * 0.001f32
+        k.vel_x = 3.0f32
+        k.look_x = 1.0f32
+        list.push(mut ks, k)
+    }
+    take ks
+}
+
+fn no_predict(cmd: netcode.types.InputCmd) {}
+
+fn no_reconcile(own: netcode.types.OwnPlayerState, inputs: netcode.input.ClientInputRing) {}
+
+fn write_line(out: Stdout, s: String) waits {
+    let _ = result.unwrap(stdout.write(out, s))
+}
+
+fn report(out: Stdout, label: String, mut times: List[u64]) waits {
+    list.sort_ordered(mut times)
+    let n = list.len(times)
+    let median = times[n / 2] / 1000
+    let p99 = times[n * 99 / 100] / 1000
+    write_line(out, "\(label): ticks=\(n) median=\(median)us p99=\(p99)us\n")
+}
+
+pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let cfg = config()
+    let mut srv = result
+        .unwrap(netcode.transport.new_net_server(
+        cfg,
+        netcode.types.ViewerSlice(start: 0u64, end: PLAYERS),
+        11u64,
+        12u64,
+    ))
+    let addr = Addr(ip: net.LOCALHOST_V4, port: 40000u16)
+    let mut clients: List[netcode.transport.NetClient] = list.with_capacity(PLAYERS)
+    let mut keys: List[Keys] = list.with_capacity(PLAYERS)
+    for p in 0u64 .. PLAYERS {
+        let id: u16 = int.narrow(p)
+        netcode.transport.activate_peer(mut srv, id, id, addr)
+        list.push(mut clients, netcode.transport.new_net_client(cfg, id, id))
+        let token = "bench-player-\(p)"
+        let (
+            take c_seal,
+            take c_open,
+            take s_seal,
+            take s_open,
+        ) = result.unwrap(netcode.wire.make_token_crypto_pair(string.as_bytes(token)))
+        list.push(
+            mut keys,
+            Keys(
+                c_seal: take c_seal,
+                c_open: take c_open,
+                s_seal: take s_seal,
+                s_open: take s_open,
+            ),
+        )
+    }
+    let no_vis: List[u64] = list.new()
+    let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+    let mut input_ns: List[u64] = list.with_capacity(int.widen(TICKS))
+    let mut snapshot_ns: List[u64] = list.with_capacity(int.widen(TICKS))
+    let mut wire_bytes: u64 = 0
+    let mut entities: u64 = 0
+    for tick in 1u32 ..= TICKS {
+        let tick64: u64 = int.widen(tick)
+        let now_ns = tick64 * TICK_NS
+        let timed = tick > WARM_TICKS
+        srv.server_tick = tick
+        let ks = kinematics_at(tick)
+        netcode.baseline.begin_world_tick(mut srv.world_ring, tick)
+        for e in 0u64 .. PLAYERS {
+            netcode.baseline.set_world_entity(
+                mut srv.world_ring,
+                tick,
+                int.narrow(e),
+                state_at(e, tick),
+            )
+        }
+        let mut spent: u64 = 0
+        for p in 0u64 .. PLAYERS {
+            let id: u16 = int.narrow(p)
+            let next = netcode.types.empty_input_cmd(int.wrapping_add(clients[p].client_tick, 1u32))
+            let (
+                seq,
+                _,
+            ) = result
+                .unwrap(netcode.transport.client_step_and_build_input(
+                mut clients[p],
+                now_ns,
+                next,
+                2u8,
+                0u8,
+                no_predict,
+            ))
+            let _ = result
+                .unwrap(netcode.transport.client_seal_input(
+                mut clients[p],
+                mut keys[p].c_seal,
+                seq,
+            ))
+            let t0 = host.mono_ns(clock)
+            let (
+                hdr,
+                _,
+            ) = result
+                .unwrap(netcode.wire.open_packet(
+                keys[p].s_open,
+                mut srv.peers[p].replay,
+                cfg.max_datagram_bytes,
+                clients[p].scratch.sealed,
+                b"",
+                mut plain,
+            ))
+            let _ = netcode.transport.server_handle_input_payload(
+                mut srv,
+                id,
+                hdr,
+                addr,
+                now_ns,
+                plain,
+            )
+            spent += host.mono_ns(clock) - t0
+        }
+        if timed {
+            list.push(mut input_ns, spent)
+        }
+        spent = 0
+        for p in 0u64 .. PLAYERS {
+            let id: u16 = int.narrow(p)
+            let t0 = host.mono_ns(clock)
+            let (
+                seq,
+                _,
+                _,
+            ) = result
+                .unwrap(netcode.transport.server_build_snapshot_plain(
+                mut srv,
+                id,
+                now_ns,
+                netcode.types.empty_own_player_state(),
+                ks,
+                no_vis,
+                false,
+                PLAYERS,
+            ))
+            let (
+                _,
+                sent,
+            ) = result
+                .unwrap(netcode.transport.server_seal_snapshot(
+                mut srv,
+                mut keys[p].s_seal,
+                id,
+                seq,
+            ))
+            spent += host.mono_ns(clock) - t0
+            assert(netcode.transport.server_note_snapshot_sent(mut srv, sent, now_ns))
+            let (
+                hdr,
+                _,
+            ) = result
+                .unwrap(netcode.wire.open_packet(
+                keys[p].c_open,
+                mut clients[p].replay,
+                cfg.max_datagram_bytes,
+                srv.scratch.sealed,
+                b"",
+                mut plain,
+            ))
+            let (
+                snap,
+                _,
+            ) = result
+                .unwrap(netcode.transport.client_handle_snapshot_payload(
+                mut clients[p],
+                hdr.pkt_seq,
+                now_ns,
+                plain,
+                no_reconcile,
+            ))
+            if timed {
+                wire_bytes += list.len(srv.scratch.sealed)
+                entities += int.widen(snap.entity_count)
+                for e in 0u64 .. PLAYERS {
+                    if e == p {
+                        continue
+                    }
+                    assert(clients[p].baselines.entities[e].in_scope)
+                    let at = clients[p].baselines.entities[e].latest_tick
+                    assert(at + cfg.max_age_ticks >= tick)
+                    assert(clients[p].baselines.entities[e].latest_state == state_at(e, at))
+                }
+            }
+        }
+        if timed {
+            list.push(mut snapshot_ns, spent)
+        }
+    }
+    report(out, "input open+apply, 128 clients", mut input_ns)
+    report(out, "snapshot build+seal, 128 viewers", mut snapshot_ns)
+    let sent: u64 = int.widen(TICKS - WARM_TICKS) * PLAYERS
+    let mean_bytes = wire_bytes / sent
+    let mean_entities = entities / sent
+    write_line(out, "per snapshot: bytes=\(mean_bytes) entities=\(mean_entities)\n")
+    Ok(())
+}
