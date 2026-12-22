@@ -371,7 +371,9 @@ fn emit_state_records(
             Some(st) => st,
             None => continue
         }
-        let (is_full, base_tag, base_st) = baseline.select_baseline(srv.baselines, client_id, eid)
+        let (unacked, base_tag, base_st) = baseline.select_baseline(srv.baselines, client_id, eid)
+        let is_full = unacked
+            || baseline.baseline_expired(srv.baselines, client_id, eid, srv.server_tick)
         let mode: u8 = if is_full {
             types.DELTA_FULL_STATE
         } else if cand.is_duel {
@@ -853,7 +855,6 @@ pub fn client_handle_snapshot_payload(
     if ch0_count > cli.config.control_ring_capacity - cli.control_len {
         return Error(CapacityRefused)
     }
-    wire.record_received_seq(mut cli.ack_tracker, pkt_seq, now_ns)
     for _ in 0u64 .. ch0_count {
         let ev = wire.read_control_event(mut r)?
         let slot = (cli.control_head + cli.control_len) % cli.config.control_ring_capacity
@@ -905,6 +906,8 @@ pub fn client_handle_snapshot_payload(
             cli.nack_triggers += 1u64
         }
     }
+    // Acknowledge only a payload that decoded whole: the server takes its states as baselines.
+    wire.record_received_seq(mut cli.ack_tracker, pkt_seq, now_ns)
     input.note_server_ack_input(mut cli.input_ring, own.ack_input_tick)
     reconcile(own, cli.input_ring)
     let ack_counter = wire.expand_seq_u32(cli.next_send_seq - 1u64, ack_hdr.ack)
@@ -936,7 +939,8 @@ pub fn client_handle_snapshot_payload(
         },
         Slew => {}
     }
-    if snap_hdr.server_tick > cli.last_server_tick {
+    if cli.last_server_tick == 0u32
+        || types.tick_after(snap_hdr.server_tick, cli.last_server_tick) {
         cli.last_server_tick = snap_hdr.server_tick
     }
     Ok((snap_hdr, action))

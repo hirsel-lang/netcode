@@ -57,7 +57,9 @@ pub fn push_client_cmd(mut ring: ClientInputRing, cmd: types.InputCmd) -> types.
 }
 
 pub fn note_server_ack_input(mut ring: ClientInputRing, ack_input_tick: u32) noalloc {
-    if !ring.has_acked || ack_input_tick > ring.last_acked_tick {
+    // Ages count back from the newest command, so the order holds across the u32 wrap.
+    let age = int.wrapping_sub(ring.latest_tick, ack_input_tick)
+    if !ring.has_acked || age < int.wrapping_sub(ring.latest_tick, ring.last_acked_tick) {
         ring.last_acked_tick = ack_input_tick
         ring.has_acked = true
     }
@@ -91,21 +93,16 @@ pub fn build_input_bundle(
     }
     let end_tick = ring.latest_tick
     bundle.end_tick = end_tick
-    let unacked: u64 = if ring.has_acked && end_tick >= ring.last_acked_tick {
-        let diff: u64 = int.widen(end_tick - ring.last_acked_tick)
+    let unacked: u64 = if ring.has_acked {
+        let diff: u64 = int.widen(int.wrapping_sub(end_tick, ring.last_acked_tick))
         diff + 2u64
     } else {
-        let end64: u64 = int.widen(end_tick)
-        end64 + 1u64
+        types.MAX_INPUT_CMD_COUNT
     }
     let want: u64 = order.clamp(unacked, types.MIN_INPUT_CMD_COUNT, types.MAX_INPUT_CMD_COUNT)
     let mut count: u64 = 0
     for i in 0u64 .. want {
-        let i32_off: u32 = int.truncate(i)
-        if i32_off > end_tick {
-            break
-        }
-        let t: u32 = end_tick - i32_off
+        let t: u32 = int.wrapping_sub(end_tick, int.truncate(i))
         let t64: u64 = int.widen(t)
         let idx: u64 = t64 & types.RING_MASK
         if ring.present[idx] && ring.cmds[idx].tick == t {
@@ -131,6 +128,8 @@ pub type ServerInputRing: send + cross {
     last_cmd: types.InputCmd,
     highest_received_tick: u32,
     has_received: bool,
+    // How many ticks behind the server the newest command of the last bundle was on arrival.
+    late_ticks: u32,
     total_consumed: u64,
     total_starved: u64,
     total_rejected: u64
@@ -148,6 +147,7 @@ pub fn new_server_input_ring() -> ServerInputRing noalloc {
         last_cmd: types.empty_input_cmd(0),
         highest_received_tick: 0,
         has_received: false,
+        late_ticks: 0,
         total_consumed: 0,
         total_starved: 0,
         total_rejected: 0,
@@ -168,24 +168,21 @@ pub fn ingest_bundle(
     let end_tick = bundle.end_tick
     let past_u32: u32 = int.truncate(types.MAX_INPUT_PAST_TICKS)
     let look_u32: u32 = int.truncate(types.MAX_INPUT_LOOKAHEAD_TICKS)
-    let min_allowed: u32 = if server_tick > past_u32 {
-        server_tick - past_u32
+    // Before the first accepted bundle the client has not synchronized its tick yet.
+    ring.late_ticks = if ring.has_received && types.tick_after(server_tick, end_tick) {
+        int.wrapping_sub(server_tick, end_tick)
     } else {
         0u32
     }
-    let max_allowed: u32 = int.saturating_add(server_tick, look_u32)
-    if end_tick < min_allowed || end_tick > max_allowed {
+    if int.wrapping_sub(end_tick, server_tick) > look_u32
+        && int.wrapping_sub(server_tick, end_tick) > past_u32 {
         ring.total_rejected += 1u64
         return Error(LookaheadRejected)
     }
     let mut inserted: u64 = 0
     for i in 0u64 .. count {
-        let off: u32 = int.truncate(i)
-        if off > end_tick {
-            break
-        }
-        let t = end_tick - off
-        if ring.has_consumed && t <= ring.last_consumed_tick {
+        let t = int.wrapping_sub(end_tick, int.truncate(i))
+        if ring.has_consumed && !types.tick_after(t, ring.last_consumed_tick) {
             continue
         }
         let t64: u64 = int.widen(t)
@@ -202,7 +199,7 @@ pub fn ingest_bundle(
         ring.bundle_end_ticks[idx] = end_tick
         ring.interp_offsets[idx] = bundle.interp_tick_offset
         ring.interp_fracs[idx] = bundle.interp_frac
-        if !ring.has_received || t > ring.highest_received_tick {
+        if !ring.has_received || types.tick_after(t, ring.highest_received_tick) {
             ring.highest_received_tick = t
             ring.has_received = true
         }
@@ -221,11 +218,15 @@ pub type ConsumedInput: key + send + cross {
     queue_depth_ticks: i32
 }
 
+/// Buffered commands past `server_tick` without a gap. When `server_tick` itself is missing the
+/// depth is negative: how many ticks late the last bundle arrived (at most 128), or -1 when it
+/// was on time. The size lets a client that fell far behind snap instead of slewing.
 pub fn contiguous_depth(ring: ServerInputRing, server_tick: u32) -> i32 noalloc {
     let s64: u64 = int.widen(server_tick)
     let idx0: u64 = s64 & types.RING_MASK
     if !(ring.present[idx0] && ring.cmds[idx0].tick == server_tick) {
-        return -1i32
+        let late: i32 = int.truncate(order.clamp(ring.late_ticks, 1u32, 128u32))
+        return -late
     }
     let mut depth: i32 = 0
     for step in 1u64 .. 32u64 {

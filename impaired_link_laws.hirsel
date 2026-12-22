@@ -1,0 +1,684 @@
+// Laws for a session over an impaired link, malformed traffic and a flood of unauthenticated
+// datagrams. Each checks the public API against a model that shares no code with it.
+type Flight: send {
+    due_ms: u64,
+    data: Bytes
+}
+
+/// One direction of a simulated link: Gilbert-Elliott burst loss, duplication and jitter that
+/// reorders while `hostile`, a steady delay otherwise.
+type LinkPath: send {
+    flights: List[Flight],
+    pcg: std.rand.Pcg,
+    bursting: bool,
+    lost: u64
+}
+
+fn link_path(seed: u64) -> LinkPath {
+    LinkPath(flights: list.new(), pcg: std.rand.new(seed, 7u64), bursting: false, lost: 0u64)
+}
+
+fn link_send(mut path: LinkPath, now_ms: u64, data: Bytes, hostile: bool) {
+    if !hostile {
+        let due_ms = now_ms + 35u64 + std.rand.below(mut path.pcg, 5u64)
+        list.push(mut path.flights, Flight(due_ms, data: clone(data)))
+        return
+    }
+    let turn = std.rand.below(mut path.pcg, 1000u64)
+    path.bursting = if path.bursting {
+        turn >= 250u64
+    } else {
+        turn < 45u64
+    }
+    let loss = if path.bursting {
+        850u64
+    } else {
+        20u64
+    }
+    if std.rand.below(mut path.pcg, 1000u64) < loss {
+        path.lost += 1u64
+        return
+    }
+    let copies = if std.rand.below(mut path.pcg, 20u64) == 0u64 {
+        2u64
+    } else {
+        1u64
+    }
+    for _ in 0u64 .. copies {
+        let due_ms = now_ms + 35u64 + std.rand.below(mut path.pcg, 80u64)
+        list.push(mut path.flights, Flight(due_ms, data: clone(data)))
+    }
+}
+
+fn link_take_due(mut path: LinkPath, now_ms: u64) -> Option[Bytes] {
+    for i in 0u64 .. list.len(path.flights) {
+        if path.flights[i].due_ms <= now_ms {
+            let Flight(data: take data, ..) = list.remove(mut path.flights, i)
+            return Some(take data)
+        }
+    }
+    None
+}
+
+const LINK_ENTITIES: u64 = 16
+
+/// Entity 5 is absent for the last 60 of every 240 ticks.
+fn link_present(e: u64, age: u32) -> bool {
+    e != 5u64 || age % 240u32 < 180u32
+}
+
+/// The state of entity `e` at `age` ticks after the session's first tick. Every field moves,
+/// and every third entity jumps 500 m each 64 ticks, past the range of a position delta.
+fn link_state(e: u64, age: u32) -> types.NetEntityState {
+    let id: i32 = int.truncate(e)
+    let t: i32 = int.truncate(age)
+    let mut st = types.empty_entity_state()
+    st.pos_x_mm = id * 9000i32 + t * 37i32
+    if e % 3u64 == 0u64 {
+        st.pos_x_mm += ((t >> 6i32) & 3i32) * 500000i32
+    }
+    st.pos_y_mm = t * 3i32 - id
+    st.pos_z_mm = id * 700i32 - t * 11i32
+    st.vel_x_cms = int.truncate(t & 1023i32)
+    st.yaw_pitch = int.truncate(age * 97u32)
+    st.anim_stance_health = int.truncate(age >> 3u32)
+    st.event_seq_type = int.truncate(age >> 5u32)
+    st
+}
+
+/// The command the player gives on `tick`.
+fn link_cmd(tick: u32) -> types.InputCmd {
+    let mix = int.wrapping_mul(tick, 2654435761u32)
+    let mut cmd = types.empty_input_cmd(tick)
+    cmd.yaw_q16 = int.truncate(mix >> 16u32)
+    cmd.move_x = if (mix & 256u32) != 0u32 {
+        1i8
+    } else {
+        -1i8
+    }
+    cmd.buttons = int.truncate(mix & 4095u32)
+    cmd.weapon_slot = int.truncate((mix >> 12u32) & 3u32)
+    cmd
+}
+
+fn link_run(base: u32, drift_ppm: i64, seed: u64) {
+    let cfg = removal_config()
+    let mut srv = full_server(cfg, 51u64, 52u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let (
+        take c_seal_r,
+        take c_open,
+        take s_seal_r,
+        take s_open,
+    ) = result.unwrap(wire.make_token_crypto_pair(b"impaired-link"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let mut down = link_path(seed)
+    let mut up = link_path(seed + 1u64)
+    let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+    let no_vis: List[u64] = list.new()
+    let ms_scaled: i64 = 1000000i64 + drift_ppm
+    let cli_ms_ns: u64 = int.truncate(ms_scaled)
+    let mut cli_ns = 777000000u64
+    let mut srv_acc = 0u64
+    let mut cli_acc = 0u64
+    let mut age = 0u32
+    let mut duplicates = 0u64
+    let mut answered = 0u64
+    let mut settled_snaps = 0u32
+    let mut settled_checks = 0u64
+    let mut settled_deltas = 0u64
+    for ms in 1u64 ..= 22000u64 {
+        // The link is hostile for 6 s, then the downlink stalls for 2.5 s, the uplink for
+        // 4.5 s, and the client stops for 2 s. The last 4 s are checked once settled.
+        let hostile = ms < 6000u64
+        let down_stalled = ms >= 7000u64 && ms < 9500u64
+        let up_stalled = ms >= 10500u64 && ms < 15000u64
+        let frozen = ms >= 16000u64 && ms < 18000u64
+        let settled = ms >= 20000u64
+        let srv_ns = ms * 1000000u64
+        if ms == 20000u64 {
+            settled_snaps = cli.clock_ctrl.hard_snap_count
+        }
+
+        srv_acc += 1000000u64
+        if srv_acc >= 16666667u64 {
+            srv_acc -= 16666667u64
+            age += 1u32
+            let tick = int.wrapping_add(base, age)
+            srv.server_tick = tick
+            let mut ks = make_bot_kinematics(cfg.max_entities, LINK_ENTITIES, age)
+            baseline.begin_world_tick(mut srv.world_ring, tick)
+            for e in 0u64 .. LINK_ENTITIES {
+                ks[e].active = link_present(e, age)
+                if ks[e].active {
+                    baseline.set_world_entity(
+                        mut srv.world_ring,
+                        tick,
+                        int.truncate(e),
+                        link_state(e, age),
+                    )
+                }
+            }
+            let used = input.consume_server_tick(mut srv.peers[0].input_ring, tick)
+            clock.record_queue_depth(mut srv.peers[0].queue_mon, used.queue_depth_ticks)
+            if used.starved {
+                assert(!settled)
+            } else {
+                assert(used.cmd == link_cmd(tick))
+                answered += 1u64
+            }
+            let mut own = types.empty_own_player_state()
+            own.ack_input_tick = tick
+            let (
+                seq,
+                _,
+                _,
+            ) = result
+                .unwrap(transport.server_build_snapshot_plain(
+                mut srv,
+                0u16,
+                srv_ns,
+                own,
+                ks,
+                no_vis,
+                false,
+                LINK_ENTITIES,
+            ))
+            let (
+                _,
+                sent,
+            ) = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq))
+            assert(transport.server_note_snapshot_sent(mut srv, sent, srv_ns))
+            if !down_stalled {
+                link_send(mut down, ms, srv.scratch.sealed, hostile)
+            }
+        }
+
+        while let Some(take sealed) = link_take_due(mut up, ms) {
+            match wire.open_packet(
+                s_open,
+                mut srv.peers[0].replay,
+                cfg.max_datagram_bytes,
+                sealed,
+                b"",
+                mut plain,
+            ) {
+                Ok((hdr, _)) => {
+                    let _ = transport.server_handle_input_payload(
+                        mut srv,
+                        0u16,
+                        hdr,
+                        removal_addr(),
+                        srv_ns,
+                        plain,
+                    )
+                },
+                Error(e) => {
+                    assert(e == ReplayRejected)
+                    duplicates += 1u64
+                }
+            }
+        }
+
+        cli_ns += cli_ms_ns
+        if frozen {
+            continue
+        }
+        while let Some(take sealed) = link_take_due(mut down, ms) {
+            let opened = wire.open_packet(
+                c_open,
+                mut cli.replay,
+                cfg.max_datagram_bytes,
+                sealed,
+                b"",
+                mut plain,
+            )
+            let hdr = match opened {
+                Ok((h, _)) => h,
+                Error(e) => {
+                    assert(e == ReplayRejected)
+                    duplicates += 1u64
+                    continue
+                }
+            }
+            if settled {
+                for rec in decode_records(plain, hdr.pkt_seq, cli.baselines) {
+                    if rec.delta_mode == types.DELTA_FULL_STATE {
+                        // Only an entity that just came back has no baseline to send against.
+                        assert(rec.entity_id == 5u16 && age % 240u32 < 30u32)
+                    } else {
+                        settled_deltas += 1u64
+                    }
+                }
+            }
+            let (
+                snap,
+                _,
+            ) = result
+                .unwrap(transport.client_handle_snapshot_payload(
+                mut cli,
+                hdr.pkt_seq,
+                cli_ns,
+                plain,
+                no_reconcile,
+            ))
+            let snap_age = int.wrapping_sub(snap.server_tick, base)
+            for e in 0u64 .. LINK_ENTITIES {
+                let slot = cli.baselines.entities[e]
+                for i in 0u64 .. 32u64 {
+                    if slot.valid[i] {
+                        let at = int.wrapping_sub(slot.ticks[i], base)
+                        assert(link_present(e, at) && slot.states[i] == link_state(e, at))
+                    }
+                }
+                let samples: u64 = int.widen(cli.remotes[e].count)
+                for i in 0u64 .. samples {
+                    let sample_tick: u32 = int.truncate(cli.remotes[e].ticks[i])
+                    let at = int.wrapping_sub(sample_tick, base)
+                    assert(link_present(e, at) && cli.remotes[e].states[i] == link_state(e, at))
+                }
+                if settled && e != 0u64 {
+                    assert(slot.in_scope == link_present(e, snap_age))
+                    assert(!slot.in_scope || slot.latest_tick == snap.server_tick)
+                }
+            }
+        }
+        cli_acc += clock.scale_dt_ns(cli.clock_ctrl, cli_ms_ns)
+        if cli_acc >= 16666667u64 {
+            cli_acc -= 16666667u64
+            let next = link_cmd(int.wrapping_add(cli.client_tick, 1u32))
+            let (
+                seq,
+                _,
+            ) = result
+                .unwrap(transport.client_step_and_build_input(
+                mut cli,
+                cli_ns,
+                next,
+                2u8,
+                0u8,
+                no_predict,
+            ))
+            let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, seq))
+            if !up_stalled {
+                link_send(mut up, ms, cli.scratch.sealed, hostile)
+            }
+        }
+        if settled {
+            let lead = int.wrapping_sub(cli.client_tick, srv.server_tick)
+            assert(lead >= 1u32 && lead <= 12u32)
+            assert(cli.clock_ctrl.hard_snap_count == settled_snaps)
+            settled_checks += 1u64
+        }
+    }
+    assert(down.lost > 0u64 && up.lost > 0u64 && duplicates > 0u64)
+    assert(answered > 600u64 && settled_checks > 0u64 && settled_deltas > 0u64)
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
+}
+
+/// Session law: through burst loss, duplication, reordering, clock drift, a stalled downlink, a
+/// stalled uplink and a stopped client, every state the client holds is the server's state for
+/// that tick and every consumed command is the player's command for that tick. Afterwards the
+/// client is back in step within 2 s: no starved tick, no further snap, deltas instead of full
+/// states, and exactly the present entities. One run crosses the u32 tick wrap.
+/// Catches: tick order taken by plain comparison, which after the wrap refuses every newer
+/// baseline and input; a stopped client that slews back at 2% instead of snapping.
+@test
+fn law_impaired_session_matches_model() -> Result[(), ()] {
+    link_run(1000u32, 300i64, 9001u64)
+    Ok(())
+}
+
+@test
+fn law_impaired_session_across_tick_wrap() -> Result[(), ()] {
+    link_run(0xFFFF_FF00u32, -300i64, 9101u64)
+    Ok(())
+}
+
+/// Baseline tag law: a delta names its baseline by the low 8 bits of the tick. The server's
+/// last acknowledged tick is 9, and the client later holds tick 265, which has the same tag.
+/// Catches: a server that still sends deltas against tick 9, which the client applies to 265.
+@test
+fn law_stale_baseline_tag_is_never_reused() -> Result[(), ()] {
+    let cfg = removal_config()
+    let mut srv = full_server(cfg, 53u64, 54u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let (
+        take c_seal_r,
+        take c_open,
+        take s_seal_r,
+        take s_open,
+    ) = result.unwrap(wire.make_token_crypto_pair(b"baseline-tag"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let no_vis: List[u64] = list.new()
+    let e: u64 = int.widen(RM_E)
+    for tick in 1u32 ..= 266u32 {
+        let now_ns = removal_now(tick)
+        removal_input(mut cli, mut c_seal, mut srv, s_open, now_ns, tick <= 10u32)
+        let ks = removal_world(mut srv, tick, true, 0i32)
+        let (
+            sealed,
+            _,
+        ) = removal_snapshot(mut srv, mut s_seal, now_ns, ks, no_vis, false, cli.baselines)
+        if tick <= 10u32 || tick == 130u32 || tick >= 265u32 {
+            removal_deliver(mut cli, c_open, sealed, now_ns)
+            let slot = cli.baselines.entities[e]
+            assert(slot.latest_tick == tick && slot.latest_state == removal_state(tick, 0i32))
+        }
+    }
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
+    Ok(())
+}
+
+fn put(mut w: bitpack.Writer, value: u64, max: u64) {
+    result.unwrap(wire.write_sym(mut w, value, bitpack.model(1u32, max)))
+}
+
+/// A snapshot payload up to and including the Ch 1 flag.
+fn snapshot_prefix(records: u8, has_fragment: bool) -> bitpack.Writer {
+    let mut w = bitpack.writer()
+    let ack = types.AckHeader(ack: 0u32, ack_bits: 0u32, ack_hold_32us: 0u16)
+    result.unwrap(wire.write_ack_header(mut w, 9u32, ack))
+    result
+        .unwrap(wire.write_snapshot_header(
+        mut w,
+        types.SnapshotHeader(
+            server_tick: 9u32,
+            input_queue_q4: 0i8,
+            input_starved_bits: 0u8,
+            duel_count: 0u8,
+            entity_count: records,
+        ),
+    ))
+    result.unwrap(wire.write_own_player_state(mut w, types.empty_own_player_state()))
+    put(mut w, 0u64, 15u64)
+    put(
+        mut w,
+        if has_fragment {
+            1u64
+        } else {
+            0u64
+        },
+        1u64,
+    )
+    take w
+}
+
+fn refuse_snapshot(mut cli: transport.NetClient, plain: Bytes, want: types.WireError) {
+    let got = transport.client_handle_snapshot_payload(mut cli, 9u32, 1u64, plain, no_reconcile)
+    match got {
+        Ok(_) => assert(false),
+        Error(e) => assert(e == want)
+    }
+    assert(!cli.ack_tracker.has_recv && cli.last_server_tick == 0u32 && cli.ch1_completed == 0u64)
+}
+
+/// Refusal law: every truncation and every single-bit change of a sealed packet is refused
+/// without spending its sequence number, and an authenticated payload that ends early or
+/// carries an out-of-range field is refused without being acknowledged.
+/// Catches: a refused snapshot acknowledged anyway, so the server sends deltas against states
+/// the client never stored; a length or index check missing on one of the decode paths.
+@test
+fn law_malformed_packets_are_refused_and_not_acknowledged() -> Result[(), ()] {
+    let mut cfg = removal_config()
+    // Ten entities take 4-bit ids, so ids 10 to 15 are encodable but out of range.
+    cfg.max_entities = 10u64
+    let mut srv = full_server(cfg, 55u64, 56u64)
+    transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let (
+        take c_seal_r,
+        take c_open,
+        take s_seal_r,
+        take s_open,
+    ) = result.unwrap(wire.make_token_crypto_pair(b"malformed"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+
+    let (
+        cseq,
+        _,
+    ) = result
+        .unwrap(transport.client_step_and_build_input(
+        mut cli,
+        5u64,
+        link_cmd(1u32),
+        2u8,
+        0u8,
+        no_predict,
+    ))
+    let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, cseq))
+    let sealed = clone(cli.scratch.sealed)
+    for n in 0u64 .. list.len(sealed) {
+        let cut = list.slice(sealed, 0u64, n)
+        assert(
+            !is_ok(wire.open_packet(
+                s_open,
+                mut srv.peers[0].replay,
+                cfg.max_datagram_bytes,
+                cut,
+                b"",
+                mut plain,
+            )),
+        )
+        let mut flipped = clone(sealed)
+        let shift: u8 = int.truncate(n & 7u64)
+        flipped[n] = flipped[n] ^ (1u8 << shift)
+        assert(
+            !is_ok(wire.open_packet(
+                s_open,
+                mut srv.peers[0].replay,
+                cfg.max_datagram_bytes,
+                flipped,
+                b"",
+                mut plain,
+            )),
+        )
+    }
+    let (
+        hdr,
+        _,
+    ) = result
+        .unwrap(wire.open_packet(
+        s_open,
+        mut srv.peers[0].replay,
+        cfg.max_datagram_bytes,
+        sealed,
+        b"",
+        mut plain,
+    ))
+
+    for n in 0u64 .. list.len(plain) {
+        let cut = list.slice(plain, 0u64, n)
+        let got = transport.server_handle_input_payload(
+            mut srv,
+            0u16,
+            hdr,
+            removal_addr(),
+            5u64,
+            cut,
+        )
+        assert(got == Error(Truncated))
+    }
+    let mut w = bitpack.writer()
+    let ack = types.AckHeader(ack: 0u32, ack_bits: 0u32, ack_hold_32us: 0u16)
+    result.unwrap(wire.write_ack_header(mut w, hdr.pkt_seq, ack))
+    put(mut w, 1u64, 0xFFFF_FFFFu64)
+    put(mut w, 0u64, 255u64)
+    put(mut w, 0u64, 255u64)
+    put(mut w, 0u64, 15u64)
+    put(mut w, 17u64, 31u64)
+    let many_nacks = bitpack.finish(take w)
+    let got = transport.server_handle_input_payload(
+        mut srv,
+        0u16,
+        hdr,
+        removal_addr(),
+        5u64,
+        many_nacks,
+    )
+    assert(got == Error(InvalidValue))
+    assert(!srv.peers[0].ack_tracker.has_recv && !srv.peers[0].input_ring.has_received)
+    assert(is_ok(transport.server_handle_input_payload(
+        mut srv,
+        0u16,
+        hdr,
+        removal_addr(),
+        5u64,
+        plain,
+    )))
+    assert(srv.peers[0].ack_tracker.has_recv && srv.peers[0].input_ring.has_received)
+
+    let mut id_past_end = snapshot_prefix(1u8, false)
+    put(mut id_past_end, 10u64, 15u64)
+    put(mut id_past_end, 2u64, 3u64)
+    refuse_snapshot(mut cli, bitpack.finish(take id_past_end), InvalidValue)
+    for (index, count, len) in [(1u64, 1u64, 1u64), (0u64, 0u64, 1u64), (0u64, 1u64, 241u64)] {
+        let mut fragment = snapshot_prefix(0u8, true)
+        put(mut fragment, 3u64, 65535u64)
+        put(mut fragment, index, 255u64)
+        put(mut fragment, count, 255u64)
+        put(mut fragment, len, 255u64)
+        for _ in 0u64 .. len {
+            put(mut fragment, 7u64, 255u64)
+        }
+        refuse_snapshot(mut cli, bitpack.finish(take fragment), InvalidValue)
+    }
+
+    srv.server_tick = 1u32
+    baseline.begin_world_tick(mut srv.world_ring, 1u32)
+    for e in 0u64 .. 10u64 {
+        baseline.set_world_entity(mut srv.world_ring, 1u32, int.truncate(e), link_state(e, 1u32))
+    }
+    let no_vis: List[u64] = list.new()
+    let (
+        sseq,
+        _,
+        written,
+    ) = result
+        .unwrap(transport.server_build_snapshot_plain(
+        mut srv,
+        0u16,
+        5u64,
+        types.empty_own_player_state(),
+        make_bot_kinematics(10u64, 10u64, 1u32),
+        no_vis,
+        false,
+        10u64,
+    ))
+    assert(written > 0u64)
+    for n in 0u64 .. list.len(srv.scratch.plain) {
+        refuse_snapshot(mut cli, list.slice(srv.scratch.plain, 0u64, n), Truncated)
+    }
+    let whole = transport.client_handle_snapshot_payload(
+        mut cli,
+        sseq,
+        9u64,
+        srv.scratch.plain,
+        no_reconcile,
+    )
+    assert(is_ok(whole) && cli.ack_tracker.has_recv)
+
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
+    Ok(())
+}
+
+/// SipHash-2-4 of the bytes 00 to 17 (hex) under the key 00 to 0f, computed with OpenSSL's
+/// SIPHASH MAC (8-byte output).
+/// Catches: a wrong round, rotation or length byte, which cookies checked only against
+/// themselves cannot show.
+@test
+fn law_siphash_matches_openssl() -> Result[(), ()] {
+    let got = wire.siphash24_3words(
+        0x0706_0504_0302_0100u64,
+        0x0f0e_0d0c_0b0a_0908u64,
+        0x0706_0504_0302_0100u64,
+        0x0f0e_0d0c_0b0a_0908u64,
+        0x1716_1514_1312_1110u64,
+    )
+    holds(got == 0xb8ad_50c6_f649_af94u64)
+}
+
+/// Whether a flow may send at `now` by its theoretical arrival time (the generic cell rate
+/// algorithm, ITU-T I.371): at most `burst` cells ahead of one cell per `interval`.
+fn conforms(arrival: u64, burst: u64, interval: u64, now: u64) -> bool {
+    arrival <= now + (burst - 1u64) * interval
+}
+
+/// Flood law: under more traffic than either limit allows, from twice as many sources as one
+/// set holds, every answer equals the one the cell rate algorithm gives. A new source is
+/// refused for room exactly while four others are still refilling.
+/// Catches: refill that drifts from the configured rate over a long flood; a flooding source
+/// that regains its burst by being evicted; refused traffic that spends tokens.
+@test
+fn law_admission_flood_matches_cell_rate_model() -> Result[(), ()] {
+    let limits = admission.Limits(
+        source_sets: 1u64,
+        per_source_burst: 4u64,
+        per_source_refill_ns: 1000u64,
+        aggregate_burst: 12u64,
+        aggregate_refill_ns: 260u64,
+    )
+    let mut a = result.unwrap(admission.new(limits, 61u64, 67u64, 0u64))
+    let mut pcg = std.rand.new(6107u64, 3u64)
+    let mut arrivals: Inline[u64, 8] = [0u64; 8]
+    let mut total_arrival = 0u64
+    let mut seen: Inline[u64, 4] = [0u64; 4]
+    let mut now = 0u64
+    for _ in 0u64 .. 20000u64 {
+        // A flood with pauses long enough for some sources to refill.
+        now += if std.rand.below(mut pcg, 40u64) == 0u64 {
+            std.rand.below(mut pcg, 6000u64)
+        } else {
+            std.rand.below(mut pcg, 150u64)
+        }
+        // Two sources send most of the traffic.
+        let s = if std.rand.below(mut pcg, 2u64) == 0u64 {
+            std.rand.below(mut pcg, 2u64)
+        } else {
+            std.rand.below(mut pcg, 8u64)
+        }
+        let mut refilling = 0u64
+        for o in 0u64 .. 8u64 {
+            if o != s && arrivals[o] > now {
+                refilling += 1u64
+            }
+        }
+        let host_byte: u8 = int.truncate(s + 1u64)
+        let ip: Ip = V4(203u8, 0u8, 113u8, host_byte)
+        let got = admission.admit(mut a, ip, now)
+        if !conforms(total_arrival, 12u64, 260u64, now) {
+            assert(got == Error(AggregateLimit))
+            seen[0] += 1u64
+        } else if !conforms(arrivals[s], 4u64, 1000u64, now) {
+            assert(got == Error(SourceLimit))
+            seen[1] += 1u64
+        } else if arrivals[s] <= now && refilling >= 4u64 {
+            assert(got == Error(SourceTableFull))
+            seen[2] += 1u64
+        } else {
+            assert(got == Ok(()))
+            arrivals[s] = order.max(arrivals[s], now) + 1000u64
+            total_arrival = order.max(total_arrival, now) + 260u64
+            seen[3] += 1u64
+        }
+    }
+    for i in 0u64 .. 4u64 {
+        assert(seen[i] > 100u64)
+    }
+    Ok(())
+}

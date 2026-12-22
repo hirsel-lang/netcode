@@ -54,8 +54,11 @@ same per-viewer snapshots as one full-range server.
   interpolation delay with smooth class slewing, and a token-bucket pacer.
 - **Per-Entity Baselines (`baseline`)**: shared 64-tick world ring,
   per-(viewer, entity) acknowledged baselines, 64-packet sent manifests with
-  eviction guards, and client 4-slot baseline rings with targeted NACK
-  `FullState` recovery (no whole-world keyframe storms). Netcode owns removal:
+  eviction guards, and client 32-slot baseline rings with targeted NACK
+  `FullState` recovery (no whole-world keyframe storms). An entity
+  sent every tick decodes from deltas while its acknowledgements return within
+  32 ticks. A baseline older than 192 ticks is dropped and the entity is sent as
+  a full state, because a delta names its baseline by the low 8 bits of the tick. Netcode owns removal:
   when an entity the client may still hold is despawned or leaves the viewer's
   scope, the snapshot writer sends `DELTA_REMOVE` for it after the aged tier and
   ahead of the other records, and keeps resending it until the client
@@ -147,6 +150,19 @@ If import fails, obtain a fresh set of secrets before retrying.
 knows the token can derive both traffic keys, decrypt packets and forge them.
 A token calculated from a nonce, a cookie or a ticket sent in cleartext is
 public. The helper is for fixtures or public Initial traffic.
+
+### Long stalls and tick wraparound
+
+Server and client ticks are `u32` and wrap. Baselines, removals, inputs, prediction
+and priority ages compare ticks within half the range, so a session continues across
+the wrap. `lagcomp` and `clock.subtick_fire_time` still clamp for the few ticks around it.
+
+An input bundle that arrives after its newest tick was consumed sets
+`ServerInputRing.late_ticks` to how far behind it was. `contiguous_depth` then reports
+that distance as a negative depth, so a client that was stopped snaps back into step
+instead of slewing at 2%.
+
+A snapshot payload that is refused is not acknowledged.
 
 ### Unauthenticated datagram admission
 

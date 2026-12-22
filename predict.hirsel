@@ -489,7 +489,7 @@ pub fn reconcile_authoritative(
     let auth_tick = own.ack_input_tick
     let auth_state = state_from_own_player(own)
     let client_tick = p.current.tick
-    if auth_tick > client_tick || (client_tick - auth_tick) > 63u32 {
+    if int.wrapping_sub(client_tick, auth_tick) > 63u32 {
         p.current = auth_state
         p.prev_tick_state = auth_state
         let a64: u64 = int.widen(auth_tick)
@@ -521,10 +521,10 @@ pub fn reconcile_authoritative(
     p.history[auth_idx] = sim
     p.valid[auth_idx] = true
     let mut replayed: u64 = 0
-    if client_tick > auth_tick {
-        let steps: u64 = int.widen(client_tick - auth_tick)
+    if client_tick != auth_tick {
+        let steps: u64 = int.widen(int.wrapping_sub(client_tick, auth_tick))
         for s in 1u64 ..= steps {
-            let t: u32 = auth_tick + int.truncate(s)
+            let t: u32 = int.wrapping_add(auth_tick, int.truncate(s))
             let cmd = match input.get_client_cmd(inputs, t) {
                 Some(c) => c,
                 None => types.empty_input_cmd(t)
@@ -538,16 +538,13 @@ pub fn reconcile_authoritative(
         }
     }
     p.current = sim
-    if client_tick > 0u32 {
-        let pm1_64: u64 = int.widen(client_tick - 1u32)
-        let prev_idx: u64 = pm1_64 & types.RING_MASK
-        if p.valid[prev_idx] && p.history[prev_idx].tick == client_tick - 1u32 {
-            p.prev_tick_state = p.history[prev_idx]
-        } else {
-            p.prev_tick_state = sim
-        }
+    let prev_tick = int.wrapping_sub(client_tick, 1u32)
+    let pm1_64: u64 = int.widen(prev_tick)
+    let prev_idx: u64 = pm1_64 & types.RING_MASK
+    p.prev_tick_state = if p.valid[prev_idx] && p.history[prev_idx].tick == prev_tick {
+        p.history[prev_idx]
     } else {
-        p.prev_tick_state = sim
+        sim
     }
     p.confirmed_tick = auth_tick
     p.has_confirmed = true

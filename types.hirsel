@@ -199,6 +199,12 @@ pub type NetConfig: key + send + cross {
     control_ring_capacity: u64
 }
 
+/// Whether tick `a` comes after tick `b`, for ticks less than half the u32 range apart.
+pkg fn tick_after(a: u32, b: u32) -> bool noalloc {
+    let ahead = int.wrapping_sub(a, b)
+    ahead != 0u32 && ahead < 0x8000_0000u32
+}
+
 /// Half-open range `start..end` of viewer ids whose per-viewer state one server instance
 /// owns. A single server for every viewer uses `0..max_entities`.
 pub type ViewerSlice: key + send + cross {

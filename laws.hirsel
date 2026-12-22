@@ -5168,12 +5168,12 @@ fn resync_state(tick: u32) -> types.NetEntityState {
     st
 }
 
-/// Removal law 5 (NACK resync keeps the lifetime): the inputs of ticks 11..17 are lost, so
-/// the server keeps deltas against snapshot 9 while the client's 4-slot ring moves past it.
-/// From tick 14 the client cannot decode the deltas and NACKs the entity; input 18 delivers
-/// the NACK, and snapshot 18 resyncs it with a full state carrying the life generation of the
+/// Removal law 5 (NACK resync keeps the lifetime): the inputs of ticks 11..45 are lost, so
+/// the server keeps deltas against snapshot 9 while the client's 32-slot ring moves past it.
+/// From tick 42 the client cannot decode the deltas and NACKs the entity; input 46 delivers
+/// the NACK, and snapshot 46 resyncs it with a full state carrying the life generation of the
 /// first one (tick 1), since the entity never left scope. The client keeps its samples up to
-/// tick 13 and interpolates across the resync: from tick 18 on, every pose sampled half a tick
+/// tick 41 and interpolates across the resync: from tick 46 on, every pose sampled half a tick
 /// after the tick lies on the entity's line at the render time `t + 0.5 - delay`, bracketed
 /// by two distinct ticks.
 /// Catches: a client that starts a new lifetime on every full state, so a NACK resync (or a
@@ -5194,10 +5194,10 @@ fn law_nack_resync_keeps_interpolating() -> Result[(), ()] {
     let mut s_seal = take s_seal_r
     let no_vis: List[u64] = list.new()
     let e: u64 = int.widen(RM_E)
-    let resync = 18u32
+    let resync = 46u32
     let mut first_life: Option[u8] = None
     let mut ok = true
-    for tick in 1u32 ..= 30u32 {
+    for tick in 1u32 ..= 58u32 {
         let now_ns = removal_now(tick)
         removal_input(mut cli, mut c_seal, mut srv, s_open, now_ns, tick < 11u32 || tick >= resync)
         let ks = removal_world(mut srv, tick, true, 0i32)
@@ -5227,9 +5227,9 @@ fn law_nack_resync_keeps_interpolating() -> Result[(), ()] {
         }
         let nacks_before = cli.nack_triggers
         removal_deliver(mut cli, c_open, sealed, now_ns)
-        // Ticks 14..17 are the deltas against the evicted snapshot 9, and only those.
+        // Ticks 42..45 are the deltas against the evicted snapshot 9, and only those.
         let nacked = cli.nack_triggers > nacks_before
-        let nack_ok = nacked == (tick >= 14u32 && tick < resync)
+        let nack_ok = nacked == (tick >= 42u32 && tick < resync)
         let pose_ok = if tick < resync {
             true
         } else {

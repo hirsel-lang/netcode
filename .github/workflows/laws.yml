@@ -28,3 +28,57 @@ jobs:
         . --fixture package=. --grant Tasks --grant Clock
         io --grant Tasks --grant Clock --grant 'Net=UdpBind 127.0.0.1/32 0-65535;UdpSend 127.0.0.1/32 0-65535'
         session
+      required: |-
+        hirsel.ai/netcode@1/laws/law_admission_check_does_not_spend_or_claim_slots
+        hirsel.ai/netcode@1/laws/law_admission_check_matches_admit_refusals_and_refill
+        hirsel.ai/netcode@1/laws/law_admission_flood_matches_cell_rate_model
+        hirsel.ai/netcode@1/laws/law_buffered_input_retains_bundle_end_tick
+        hirsel.ai/netcode@1/laws/law_burst_loss_delta_convergence
+        hirsel.ai/netcode@1/laws/law_ch1_fifo_order_and_refusal
+        hirsel.ai/netcode@1/laws/law_clock_pid_stability_under_drift_and_jitter
+        hirsel.ai/netcode@1/laws/law_codec_byte_exact_roundtrip
+        hirsel.ai/netcode@1/laws/law_control_events_drained_once_in_order
+        hirsel.ai/netcode@1/laws/law_datagram_full_size_edges
+        hirsel.ai/netcode@1/laws/law_datagram_packed_records
+        hirsel.ai/netcode@1/laws/law_datagram_queue_matches_list_model
+        hirsel.ai/netcode@1/laws/law_despawn_removes_entity_on_client
+        hirsel.ai/netcode@1/laws/law_external_predictor_runs_once_per_tick
+        hirsel.ai/netcode@1/laws/law_fow_step_zero_alloc
+        hirsel.ai/netcode@1/laws/law_ggpo_delayed_checkpoint
+        hirsel.ai/netcode@1/laws/law_hard_age_bound_under_max_boost
+        hirsel.ai/netcode@1/laws/law_impaired_session_across_tick_wrap
+        hirsel.ai/netcode@1/laws/law_impaired_session_matches_model
+        hirsel.ai/netcode@1/laws/law_lag_comp_rewind_policy_and_prediction
+        hirsel.ai/netcode@1/laws/law_lost_removal_is_resent_and_never_resurrects
+        hirsel.ai/netcode@1/laws/law_lost_removal_then_return_starts_a_new_life
+        hirsel.ai/netcode@1/laws/law_malformed_packets_are_refused_and_not_acknowledged
+        hirsel.ai/netcode@1/laws/law_mtu_and_bandwidth_ceiling
+        hirsel.ai/netcode@1/laws/law_nack_resync_keeps_interpolating
+        hirsel.ai/netcode@1/laws/law_p1_fow_accuracy_and_gating
+        hirsel.ai/netcode@1/laws/law_pitch_q16_roundtrip_and_clamping
+        hirsel.ai/netcode@1/laws/law_remote_pose_one_bracket
+        hirsel.ai/netcode@1/laws/law_remote_pose_wire_removal
+        hirsel.ai/netcode@1/laws/law_remote_pose_wrap
+        hirsel.ai/netcode@1/laws/law_remote_retention_uses_server_ticks
+        hirsel.ai/netcode@1/laws/law_remote_sample_at_tick_and_bounded_pose
+        hirsel.ai/netcode@1/laws/law_scope_exit_removes_and_reentry_is_full
+        hirsel.ai/netcode@1/laws/law_server_rtt_uses_confirmed_peer_sends
+        hirsel.ai/netcode@1/laws/law_single_pass_snapshot_matches_reference_greedy
+        hirsel.ai/netcode@1/laws/law_siphash_matches_openssl
+        hirsel.ai/netcode@1/laws/law_snapshot_rank_tiers_preserve_exact_prefix
+        hirsel.ai/netcode@1/laws/law_snapshot_trailer_mandatory_prefix_error_preserves_send_state
+        hirsel.ai/netcode@1/laws/law_snapshot_trailer_wire_and_token_accounting
+        hirsel.ai/netcode@1/laws/law_stale_baseline_tag_is_never_reused
+        hirsel.ai/netcode@1/laws/law_unauthenticated_admission_bounds_sources_and_aggregate
+        hirsel.ai/netcode@1/laws/law_unauthenticated_admission_holds_depleted_slots_until_refill
+        hirsel.ai/netcode@1/laws/law_version_matches_manifest
+        hirsel.ai/netcode@1/laws/law_viewer_slices_match_full_range
+        hirsel.ai/netcode@1/laws/law_yojimbo_authenticated_block
+        hirsel.ai/netcode@1/laws/law_yojimbo_authenticated_wrap
+        hirsel.ai/netcode@1/laws/law_zero_alloc_hot_loop
+        hirsel.ai/netcode@1/laws/law_zero_starvation_and_p3_duel_set
+        hirsel.ai/netcode_io@1/laws/law_fow_unit_matches_inline_engine
+        hirsel.ai/netcode_io@1/laws/law_udp_batch_moves_whole_datagrams_from_the_peer
+        hirsel.ai/netcode_io@1/laws/law_udp_send_marks_and_refuses_before_sending
+        hirsel.ai/netcode_session@1/laws/law_imported_packet_keys_match_independent_tls13_vectors
+        hirsel.ai/netcode_session@1/laws/law_imported_packet_keys_refuse_policy_length_and_reissue

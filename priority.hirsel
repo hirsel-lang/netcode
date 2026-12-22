@@ -600,8 +600,8 @@ pub fn schedule_viewer_tick(
         if entering && slot.last_sent_valid == 0u8 {
             slot.last_sent_tick = server_tick
         }
-        let since: u32 = if server_tick >= slot.last_sent_tick {
-            server_tick - slot.last_sent_tick
+        let since: u32 = if types.tick_after(server_tick, slot.last_sent_tick) {
+            int.wrapping_sub(server_tick, slot.last_sent_tick)
         } else {
             0u32
         }
@@ -697,8 +697,8 @@ pub fn mark_entity_sent(mut sched: PriorityScheduler, viewer: u16, entity: u16, 
         Some(s) => s,
         None => empty_viewer_entity_slot()
     }
-    if slot.last_sent_valid != 0u8 && server_tick > slot.last_sent_tick {
-        let diff64: u64 = int.widen(server_tick - slot.last_sent_tick)
+    if slot.last_sent_valid != 0u8 && types.tick_after(server_tick, slot.last_sent_tick) {
+        let diff64: u64 = int.widen(int.wrapping_sub(server_tick, slot.last_sent_tick))
         let gap_ticks: u64 = order.min(diff64, 24u64)
         let gap_q8: u64 = gap_ticks * 256u64
         let old_q8: u64 = int.widen(slot.cadence_q8)
