@@ -1,10 +1,5 @@
 //! Staggered-schedule enemy visibility (Fog of War) engine over voxel pyramids.
 
-// Staggered-schedule enemy-only symmetric visibility engine over
-// hirsel.ai/voxel (A1 AND/OR pyramids + A3 face-pair air connectivity), using 8x8
-// bit-lane u64 ray bundles, velocity look-ahead box expansion, configurable visibility
-// persistence, and a flat N x N visibility bit matrix that gates replication. This module
-// performs no effects; the worker unit lives in hirsel.ai/netcode_io.
 /// Caller-supplied Fog of War geometry and schedule configuration.
 pub type FowConfig: shareable + send + cross {
     max_entities: u64,
@@ -97,7 +92,7 @@ fn nonneg_i32_to_u64(x: i32) -> u64 noalloc {
 }
 
 /// Flat `shareable + send + cross` snapshot of a `voxel.World`'s L0/L1/L2 OR+AND pyramids and
-/// A3 15-bit face-pair air connectivity. Zero pointer chasing, zero-copy across units via `Shared`,
+/// 15-bit face-pair air connectivity. Zero pointer chasing, zero-copy across units via `Shared`,
 /// and directly publishable through `Latest`.
 pub type FlatVoxelWorld: shareable + send + cross {
     min_cx: i32,
@@ -113,7 +108,7 @@ pub type FlatVoxelWorld: shareable + send + cross {
     // Per-chunk L1 OR/AND pyramids (chunk_count * 8 u64 words).
     occ_l1: List[u64],
     and_l1: List[u64],
-    // Per-chunk L2 OR/AND octants, A3 15-bit air connectivity, 6-bit solid sides, homogeneous tag.
+    // Per-chunk L2 OR/AND octants, 15-bit air connectivity, 6-bit solid sides, homogeneous tag.
     occ_l2: List[u8],
     and_l2: List[u8],
     air_vis: List[u16],
@@ -122,7 +117,7 @@ pub type FlatVoxelWorld: shareable + send + cross {
 }
 
 /// Flatten a `voxel.World` into a cache-hot, `shareable + cross` `FlatVoxelWorld` preserving
-/// L0 occupancy, A1 L1/L2 OR+AND pyramids, and A3 15-bit face-pair air connectivity.
+/// L0 occupancy, L1/L2 OR+AND pyramids, and 15-bit face-pair air connectivity.
 pub fn flatten_voxel_world(w: voxel.World) -> FlatVoxelWorld {
     let n = voxel.world_chunk_count(w)
     if n == 0u64 {
@@ -264,7 +259,7 @@ pub fn flat_is_solid(fw: FlatVoxelWorld, wx: i32, wy: i32, wz: i32) -> bool noal
     ((col_occ >> lz) & 1u32) != 0u32
 }
 
-/// Check A1 brick AND bit (true iff every voxel in the 4^3 brick is solid).
+/// Check the brick AND bit (true iff every voxel in the 4^3 brick is solid).
 fn flat_brick_all_solid(fw: FlatVoxelWorld, bx_w: i32, by_w: i32, bz_w: i32) -> bool noalloc {
     let slot = flat_chunk_slot(fw, bx_w >> 3i32, by_w >> 3i32, bz_w >> 3i32)
     if slot < 0i32 {
@@ -292,7 +287,7 @@ fn flat_brick_any_solid(fw: FlatVoxelWorld, bx_w: i32, by_w: i32, bz_w: i32) -> 
     ((word >> ((by << 3u64) | bx)) & 1u64) != 0u64
 }
 
-/// Sound A3 air-connectivity prefilter over `FlatVoxelWorld` using each chunk's 15-bit `air_vis`
+/// Sound air-connectivity prefilter over `FlatVoxelWorld` using each chunk's 15-bit `air_vis`
 /// and 6-bit `solid_sides`. Uses O(1) sealed-chunk rejection and a zero-alloc straight-line
 /// chunk probe before falling back to the full bounded BFS.
 pub fn flat_has_air_path(
@@ -561,7 +556,7 @@ fn lerp_i32(lo: i32, hi: i32, idx: u64, steps_m1: u64) -> i32 noalloc {
 }
 
 /// Single-DDA 8x8 bit-lane ray bundle (`u64` of 64 live parallel rays)
-/// over voxel L1 OR/AND pyramids (A1), prefiltered by A3 face-pair air connectivity.
+/// over voxel L1 OR/AND pyramids, prefiltered by face-pair air connectivity.
 pub fn test_pair_bitlane_bundle(
     fw: FlatVoxelWorld,
     a: FowEntity,
@@ -932,8 +927,8 @@ pub fn entity_future_head_air_safe(
 }
 
 /// Visibility test (16-ray fallback + velocity look-ahead): 16 independent rays
-/// across all 4 XZ corners of A's box x all 4 XZ corners of B's box over A1 L1 OR+AND
-/// pyramids + A3 air prefilter, plus an air-safe velocity look-ahead probe when occluded.
+/// across all 4 XZ corners of A's box x all 4 XZ corners of B's box over L1 OR+AND
+/// pyramids + air prefilter, plus an air-safe velocity look-ahead probe when occluded.
 /// Canonicalizes (a, b) for exact symmetry.
 pub fn test_pair_16_rays_boxes(
     fw: FlatVoxelWorld,
@@ -973,7 +968,6 @@ pub fn test_pair_16_rays_boxes(
     } else {
         (box_a, box_b, fut_a, fut_b)
     }
-    // 4 XZ corners of A x 4 XZ corners of B = 16 independent rays.
     let ay_top = bsa.max_y
     let by_top = bsb.max_y
     let sx: Inline[i32, 4] = [bsa.min_x, bsa.max_x, bsa.min_x, bsa.max_x]
@@ -1145,7 +1139,7 @@ fn empty_voxel_box() -> VoxelBox noalloc {
 
 /// Run one staggered visibility slice (enemy-only, symmetric, with `cfg.persist_ms` hysteresis).
 /// Precomputes air-safe velocity-expanded boxes once per entity (O(N)) and runs the 16-ray
-/// A1+A3 test on this slice's enemy pairs. Box scratch lives on `eng`, so a call allocates
+/// test on this slice's enemy pairs. Box scratch lives on `eng`, so a call allocates
 /// nothing.
 pub fn step_fow_slice(
     mut eng: FowEngine,

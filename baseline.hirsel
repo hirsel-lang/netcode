@@ -1,10 +1,5 @@
 //! 64-tick world snapshot ring and per-viewer acknowledged delta baselines.
 
-// Global 64-tick world snapshot ring, per-(viewer, entity) acknowledged
-// baselines, 64-packet sent-manifest ring, burst-loss safe ACK processing, and client-side
-// 32-slot baseline ring with targeted NACK FullState recovery.
-// All capacities derive from caller NetConfig.max_entities, max_entities_per_packet, and the
-// server's viewer slice.
 /// One sent packet manifest header (entity IDs live in flat `ServerBaselines.manifest_ids`).
 pub type SentManifestMeta: key + send + cross {
     seq: u32,

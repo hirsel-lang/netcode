@@ -118,7 +118,7 @@ fn build_policy(
 
 /// Compute per-target rewind policy for `(shooter_id, target_id)` using the exact
 /// schedule-derived interpolation delay that `shooter_id`'s viewer used for `target_id`.
-pub fn p3_target_rewind_policy(
+pub fn scheduled_rewind_policy(
     sched: priority.PriorityScheduler,
     cfg: types.NetConfig,
     server_tick: u32,

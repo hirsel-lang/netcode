@@ -1,8 +1,5 @@
 //! Entity priority accumulator, duel-set scheduler, and per-entity interest filtering.
 
-// Priority Accumulator, Caller-Sized Duel Set Scheduler,
-// Schedule-Derived Per-Entity Interpolation Delay with Smooth Class Slewing,
-// and Token-Bucket Downlink Pacer. All sizes & rates come from caller NetConfig.
 const BASE_FLOOR: u32 = 16
 
 const MAX_DELTA_PRIO: u32 = 1000000

@@ -6,7 +6,7 @@ pkg_v1.Package(
     sources: [("fixture.hirsel", "fixture")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("netcode", Path(package: "hirsel.ai/netcode", major: 1, path: "../..", authority: [])),
+        ("netcode", Path(package: "hirsel.ai/netcode", major: 2, path: "../..", authority: [])),
     ],
     compute_state: Some("fixture.Fixture"),
     compute_exports: Some(["fixture.init", "fixture.inbound", "fixture.tick", "fixture.report"]),

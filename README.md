@@ -100,8 +100,8 @@ same per-viewer snapshots as one full-range server.
   events do not fit is refused whole with `CapacityRefused`, to be retried
   after a drain.
 - **Fog of War (`fow`)**: staggered-schedule symmetric enemy-only visibility
-  engine over a `FlatVoxelWorld` (`hirsel.ai/voxel` A1 OR/AND pyramids and A3
-  15-bit face-pair air connectivity), using 16 independent A1+A3 rays per pair
+  engine over a `FlatVoxelWorld` (`hirsel.ai/voxel` OR/AND pyramids and
+  15-bit face-pair air connectivity), using 16 independent rays per pair
   with air-safe velocity look-ahead and configurable visibility persistence,
   producing the `VisMatrix` that gates replication. `step_fow_slice` reuses
   scratch held on the engine and allocates nothing per call; the worker unit
@@ -249,7 +249,7 @@ viewer and target. A caller with a scheduler can get the delay from
 `priority.viewer_target_interp_delay_ticks`. Use the policy's `base_tick`,
 `subtick_alpha`, and `max_rewind_ticks` for the pose query. The policy limits
 rewind by both the configured cap and half RTT plus interpolation delay and
-40 ms of jitter slack. Callers using `lagcomp.p3_target_rewind_policy` still
+40 ms of jitter slack. Callers using `lagcomp.scheduled_rewind_policy` still
 derive rewind from the viewer's send schedule and the fire subtick.
 
 ### Remote poses

@@ -7,6 +7,6 @@ pkg_v1.Package(
     sources: [("netcode_bench.hirsel", "main")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("netcode", Path(package: "hirsel.ai/netcode", major: 1, path: "..", authority: [])),
+        ("netcode", Path(package: "hirsel.ai/netcode", major: 2, path: "..", authority: [])),
     ],
 )

@@ -1,8 +1,5 @@
 //! Deterministic client-side prediction, 64-tick rollback history, and error smoothing.
 
-// Deterministic client-side prediction, 64-tick rollback history,
-// camera-safe exponential VisualCorrection, 3-role vehicle seat/turret reconciliation
-// with timeline switch blending, and per-entity schedule-derived remote interpolation.
 const TELEPORT_SNAP_M: f32 = 4.0f32
 
 const ERROR_SNAP_ZERO_M: f32 = 0.0005f32

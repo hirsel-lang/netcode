@@ -1,8 +1,5 @@
 //! Client redundant input ring with tap-edge latching and ACK-driven redundancy.
 
-// Client redundant input ring with tap-edge latching and ACK-driven adaptive
-// redundancy (4..16 commands), plus server input ring with lookahead DoS guards and
-// strict monotonicity.
 /// Client-side 64-tick input command ring.
 pub type ClientInputRing: send + cross {
     cmds: Inline[types.InputCmd, 64],

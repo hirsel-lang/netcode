@@ -153,7 +153,7 @@ fn entity_state_from_kin(k: priority.EntityKinematics, tick: u32) -> types.NetEn
     )
 }
 
-/// Law 1: Codec byte-exact roundtrip via bitpack.write_symbol/read_symbol, AEAD seal/open,
+/// Codec byte-exact roundtrip via bitpack.write_symbol/read_symbol, AEAD seal/open,
 /// 256-slot replay window, SipHash stateless cookie, and truncated-slice refusal without panic.
 /// Catches: bit-alignment/sign-extension bugs, delta-mode decode mismatch, replay window
 /// wrap/pollution on tamper, or truncated-buffer panics.
@@ -437,7 +437,7 @@ fn law_codec_byte_exact_roundtrip() -> Result[(), ()] {
     holds(true)
 }
 
-/// Law 2: Hard <= 1,200 B datagram ceiling and 72,000 B/s + 2,400 B burst rolling 1-second
+/// Hard <= 1,200 B datagram ceiling and 72,000 B/s + 2,400 B burst rolling 1-second
 /// downlink cap across 254 entities under full Ch0/Ch1 + snapshot load over std.sim.udp.
 /// Catches: MTU overflow (Oversize/fragmentation) or token-bucket downlink overruns.
 @test
@@ -593,7 +593,7 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
 ///   error against server recorded poses is strictly under one hitbox radius (0.35 m).
 /// Catches: priority starvation, duel-set eviction bugs, or per-entity delay/rewind mismatch.
 @test
-fn law_zero_starvation_and_p3_duel_set() -> Result[(), ()] {
+fn law_zero_starvation_and_duel_set_rewind() -> Result[(), ()] {
     let cfg = test_config_254()
     let mut srv = full_server(cfg, 3u64, 4u64)
     let cli_addr = Addr(ip: net.LOCALHOST_V4, port: 50000u16)
@@ -610,7 +610,7 @@ fn law_zero_starvation_and_p3_duel_set() -> Result[(), ()] {
     list.fill(mut last_duel_tick, cfg.max_entities, 0u32)
     let mut pcg = std.rand.new(422503u64, 7u64)
     let mut ge_bad = false
-    let mut max_p3_rewind_err_m: f32 = 0.0f32
+    let mut max_rewind_err_m: f32 = 0.0f32
     for tick in 1u32 ..= 300u32 {
         srv.server_tick = tick
         let t64: u64 = int.widen(tick)
@@ -714,7 +714,7 @@ fn law_zero_starvation_and_p3_duel_set() -> Result[(), ()] {
                     if let Some(
                         (cx, cy, cz, _, _),
                     ) = predict.sample_remote_entity(cli.remotes[eid], srv_est) {
-                        let pol = lagcomp.p3_target_rewind_policy(
+                        let pol = lagcomp.scheduled_rewind_policy(
                             srv.scheduler,
                             cfg,
                             tick,
@@ -747,8 +747,8 @@ fn law_zero_starvation_and_p3_duel_set() -> Result[(), ()] {
                             let dy = cy - sy
                             let dz = cz - sz
                             let err = float.sqrt(dx * dx + dy * dy + dz * dz)
-                            if float.gt(err, max_p3_rewind_err_m) {
-                                max_p3_rewind_err_m = err
+                            if float.gt(err, max_rewind_err_m) {
+                                max_rewind_err_m = err
                             }
                         }
                     }
@@ -772,10 +772,10 @@ fn law_zero_starvation_and_p3_duel_set() -> Result[(), ()] {
     } else {
         99u32
     }
-    holds(global_max_age <= 30u32 && p99_gap <= 2u32 && float.lt(max_p3_rewind_err_m, 0.35f32))
+    holds(global_max_age <= 30u32 && p99_gap <= 2u32 && float.lt(max_rewind_err_m, 0.35f32))
 }
 
-/// Law 4: Burst-loss delta convergence under 15% Gilbert-Elliott loss + 80 ms jitter +
+/// Burst-loss delta convergence under 15% Gilbert-Elliott loss + 80 ms jitter +
 /// 10% reorder + 500 ms link Cut (30 consecutive lost packets) over std.sim.udp.
 /// Catches: keyframe storm MTU breaches, corrupted baselines after ring eviction, or dropped
 /// client inputs during <=12-packet bursts.
@@ -1070,9 +1070,27 @@ fn drive_clocks_task(take a: ClockDriveArgs) waits {
     std.sim.world.drive(take c, t)
 }
 
-/// Law 5: Clock-offset PI+D stability under +500 ppm clock drift, asymmetric 15 ms down /
-/// 55 ms up delay, jitter, and a 250 ms OS hitch using std.sim.world.clocks.
-/// Catches: un-clamped slew rates, hard jumps during steady drift/jitter, or runaway queue depth.
+type ClockInput {
+    due_ms: u64,
+    client_tick: u32,
+    sent_ns: u64
+}
+
+type ClockSnapshot {
+    due_ms: u64,
+    server_tick: u32,
+    q4: i8,
+    starved: u8,
+    acked_ns: u64,
+    hold_32us: u16
+}
+
+/// A client ticks from its own clock, 500 ppm fast. Its inputs take 55-65 ms to the server and
+/// snapshots take 15-25 ms back. At 6 s the client and its clock stop for 250 ms, and at 8 s its
+/// clock steps 40 ms forward. The server's input queue stays within 0-3 ticks outside the start,
+/// 1 s after the hitch and the 5 s that slewing 2.4 ticks off at 0.8% takes.
+/// Catches: a start that keeps the half-RTT error of an asymmetric link, a snap or runaway queue
+/// in steady drift, and a stopped client that slews 15 ticks back instead of snapping.
 @test
 fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()] waits {
     let (take world_r, srv_clock) = std.sim.world.new(422505u64, 0u64, 0u64)
@@ -1091,89 +1109,105 @@ fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()
     let mut qmon = clock.new_server_queue_monitor()
     let mut pcg = std.rand.new(422505u64, 11u64)
     let dt_ns: u64 = 16666667u64
-    let mut hard_snaps_steady: u32 = 0u32
-    let mut min_speed: f64 = 1.0
-    let mut max_speed: f64 = 1.0
-    let mut client_lead_ticks: f64 = 0.0
-    let mut depth_sum: f64 = 0.0
-    let mut depth_n: u64 = 0u64
-    for tick in 1u32 ..= 400u32 {
-        let t64: u64 = int.widen(tick)
-        let srv_target_ns: u64 = t64 * dt_ns
-        host.sleep_until(srv_clock, srv_target_ns)
+    let mut up: deque.Deque[ClockInput] = deque.new()
+    let mut down: deque.Deque[ClockSnapshot] = deque.new()
+    let mut up_due = 0u64
+    let mut down_due = 0u64
+    let mut server_tick = 0u32
+    let mut newest = 0u32
+    let mut acked_ns = 0u64
+    let mut client_tick = 0u32
+    let mut client_acc = 0u64
+    let mut client_last = 0u64
+    let mut snaps_after_hitch = 0u32
+    for ms in 1u64 ..= 14000u64 {
+        host.sleep_until(srv_clock, ms * 1000000u64)
+        while let Some(input) = deque.front(up) {
+            if input.due_ms > ms {
+                break
+            }
+            newest = order.max(newest, input.client_tick)
+            acked_ns = input.sent_ns
+            clock.note_client_packet_arrival(mut qmon, ms * 1000000u64)
+            let _ = deque.pop_front(mut up)
+        }
+        let next_tick: u64 = int.widen(server_tick + 1u32)
+        if ms * 1000000u64 >= next_tick * dt_ns {
+            server_tick += 1u32
+            let depth: i32 = int.truncate(int.wrapping_sub(newest, server_tick))
+            clock.record_queue_depth(mut qmon, depth)
+            let (q4, starved, _) = clock.queue_telemetry(qmon)
+            down_due = order.max(down_due, ms + 15u64 + std.rand.below(mut pcg, 10u64))
+            deque.push_back(
+                mut down,
+                ClockSnapshot(
+                    due_ms: down_due,
+                    server_tick,
+                    q4,
+                    starved,
+                    acked_ns,
+                    hold_32us: clock.compute_ack_hold_32us(qmon, ms * 1000000u64),
+                ),
+            )
+            let steady = server_tick >= 60u32 && server_tick < 360u32
+            let recovered = server_tick >= 435u32 && server_tick < 480u32
+            let absorbed = server_tick >= 780u32
+            if steady || recovered || absorbed {
+                assert(depth >= 0i32 && depth <= 3i32)
+            }
+            if steady {
+                assert(ctrl.synced && ctrl.hard_snap_count == 1u32)
+            }
+            if server_tick == 435u32 {
+                snaps_after_hitch = ctrl.hard_snap_count
+                assert(snaps_after_hitch > 1u32)
+            }
+            if server_tick > 435u32 {
+                assert(ctrl.hard_snap_count == snaps_after_hitch && depth >= 0i32 && depth <= 6i32)
+            }
+            assert(float.ge(ctrl.relative_speed, 0.98) && float.le(ctrl.relative_speed, 1.02))
+        }
+        if ms > 6000u64 && ms <= 6250u64 {
+            continue
+        }
         let cli_now = host.mono_ns(cli_clock)
-        let jitter_draw_ns: u64 = std.rand.below(mut pcg, 20000000u64)
-        let rtt_ns: u64 = 70000000u64 + jitter_draw_ns
-        let hold_32us: u16 = 64u16
-        let hold_u64: u64 = int.widen(hold_32us)
-        let hold_ns: u64 = hold_u64 * 32000u64
-        let send_ns: u64 = if cli_now > rtt_ns + hold_ns {
-            cli_now - rtt_ns - hold_ns
-        } else {
-            0u64
+        while let Some(snap) = deque.front(down) {
+            if snap.due_ms > ms {
+                break
+            }
+            match clock.on_snapshot(
+                mut ctrl,
+                cli_now,
+                snap.acked_ns,
+                snap.acked_ns > 0u64,
+                snap.hold_32us,
+                snap.server_tick,
+                snap.q4,
+                snap.starved,
+            ) {
+                InitialSnap(target) => {
+                    client_tick = target
+                },
+                HitchSnap(target) => {
+                    client_tick = target
+                },
+                Slew => {}
+            }
+            let _ = deque.pop_front(mut down)
         }
-        if ctrl.synced {
-            let drift_ratio = 1.0005 * ctrl.relative_speed
-            client_lead_ticks = client_lead_ticks + (drift_ratio - 1.0)
-        }
-        let j_f: f64 = float.from_int(jitter_draw_ns)
-        let dt_f: f64 = float.from_int(dt_ns)
-        let obs_depth_f = client_lead_ticks - (j_f / dt_f) * 0.25
-        let r_obs: Result[i32, FloatError] = float.to_int(float.round(obs_depth_f))
-        let obs_depth_i32: i32 = match r_obs {
-            Ok(v) => v,
-            Error(_) => 0i32
-        }
-        clock.record_queue_depth(mut qmon, obs_depth_i32)
-        let (avg_q4, starved_bits, _) = clock.queue_telemetry(qmon)
-        let was_synced = ctrl.synced
-        let act = clock.on_snapshot(
-            mut ctrl,
-            cli_now,
-            send_ns,
-            send_ns > 0u64,
-            hold_32us,
-            tick,
-            avg_q4,
-            starved_bits,
-        )
-        match act {
-            InitialSnap(_) => {
-                client_lead_ticks = ctrl.target_depth_ticks
-            },
-            HitchSnap(_) => {
-                if was_synced && tick < 350u32 {
-                    hard_snaps_steady += 1u32
-                }
-                client_lead_ticks = ctrl.target_depth_ticks
-            },
-            Slew => {}
-        }
-        if float.lt(ctrl.relative_speed, min_speed) {
-            min_speed = ctrl.relative_speed
-        }
-        if float.gt(ctrl.relative_speed, max_speed) {
-            max_speed = ctrl.relative_speed
-        }
-        if tick >= 150u32 && tick <= 340u32 {
-            let q4_f: f64 = float.from_int(avg_q4)
-            depth_sum = depth_sum + (q4_f / 4.0)
-            depth_n += 1u64
+        client_acc += clock.scale_dt_ns(ctrl, cli_now - client_last)
+        client_last = cli_now
+        while client_acc >= dt_ns {
+            client_acc -= dt_ns
+            client_tick += 1u32
+            up_due = order.max(up_due, ms + 55u64 + std.rand.below(mut pcg, 10u64))
+            deque.push_back(mut up, ClockInput(due_ms: up_due, client_tick, sent_ns: cli_now))
         }
     }
     let _ = take world
     result.unwrap(task.join(take clk_driver))
-    let dn_f: f64 = float.from_int(depth_n)
-    let avg_depth = depth_sum / dn_f
-    let d_star = ctrl.target_depth_ticks
-    holds(
-        ctrl.synced
-            && hard_snaps_steady == 0u32
-            && float.ge(min_speed, 0.98)
-            && float.le(max_speed, 1.02)
-            && float.ge(avg_depth, d_star - 0.75)
-            && float.le(avg_depth, d_star + 1.0),
-    )
+    assert(server_tick >= 780u32)
+    Ok(())
 }
 
 /// A buffered command keeps the view timestamp of the bundle that first supplied it.
@@ -1202,7 +1236,7 @@ fn law_buffered_input_retains_bundle_end_tick() -> Result[(), ()] {
     holds(true)
 }
 
-/// Law 6: Deterministic client prediction + rollback + 3-role vehicle seat reconciliation AND
+/// Deterministic client prediction + rollback + 3-role vehicle seat reconciliation AND
 /// lag-compensation rewind policy with caller max_rewind_ms ceiling (180 ms -> 11 ticks @ 60 Hz,
 /// 22 ticks @ 120 Hz).
 /// Catches: rollback mismatch on deterministic sim, broken vehicle gunner isolation, or
@@ -1278,7 +1312,7 @@ fn law_lag_comp_rewind_policy_and_prediction() -> Result[(), ()] {
     // Underflow near tick 0 clamped to 0.0: max(0, 4 - 10) = 0.0
     assert(float.lt(float.abs(lagcomp.rewind_tick_for_target(4u32, 8.0, 10u32) - 0.0), 0.000001))
     let s_tick: u32 = 200u32
-    let pol_30 = lagcomp.p3_target_rewind_policy(
+    let pol_30 = lagcomp.scheduled_rewind_policy(
         sched,
         cfg,
         s_tick,
@@ -1293,7 +1327,7 @@ fn law_lag_comp_rewind_policy_and_prediction() -> Result[(), ()] {
             && float.ge(pol_30.rewind_tick, 196.5)
             && float.le(pol_30.rewind_tick, 198.0),
     )
-    let pol_150 = lagcomp.p3_target_rewind_policy(
+    let pol_150 = lagcomp.scheduled_rewind_policy(
         sched,
         cfg,
         s_tick,
@@ -1308,7 +1342,7 @@ fn law_lag_comp_rewind_policy_and_prediction() -> Result[(), ()] {
             && float.ge(pol_150.rewind_tick, 193.0)
             && float.le(pol_150.rewind_tick, 194.5),
     )
-    let pol_350 = lagcomp.p3_target_rewind_policy(
+    let pol_350 = lagcomp.scheduled_rewind_policy(
         sched,
         cfg,
         s_tick,
@@ -1445,7 +1479,7 @@ fn law_lag_comp_rewind_policy_and_prediction() -> Result[(), ()] {
     holds(true)
 }
 
-/// Law 7: Zero-allocation hot tick loop verified under `bound bytes 0`.
+/// Zero-allocation hot tick loop verified under `bound bytes 0`.
 /// Catches: any hidden per-packet or per-tick heap allocation in the replication hot path.
 @test
 fn law_zero_alloc_hot_loop() -> Result[(), ()] {
@@ -1594,7 +1628,7 @@ fn law_zero_alloc_hot_loop() -> Result[(), ()] {
 }
 
 /// Build a multi-chunk city voxel world with solid buildings, doorways, windows, pillars,
-/// and a sealed room (to exercise both A1 AND-pyramid early stop and A3 air-connectivity culling).
+/// and a sealed room (to exercise both AND-pyramid early stop and air-connectivity culling).
 fn make_city_voxel_world() -> voxel.World {
     let mut w = voxel.world_new()
     let mut air_scratch = voxel.air_flood_scratch_new()
@@ -1609,7 +1643,7 @@ fn make_city_voxel_world() -> voxel.World {
                 }
             }
             if cx == 1i32 && cz == 1i32 {
-                // Sealed bunker chunk: completely walled on all 6 faces (tests A3 air culling).
+                // Sealed bunker chunk: completely walled on all 6 faces (tests air culling).
                 for x in 0u64 .. 32u64 {
                     for y in 0u64 .. 32u64 {
                         let _ = voxel.chunk_set_voxel_mixed(mut c, x, y, 0u64, 2u8)
@@ -1620,8 +1654,8 @@ fn make_city_voxel_world() -> voxel.World {
                     }
                 }
             } else if ((cx + cz) & 1i32) == 0i32 {
-                // City building block with solid walls (4-voxel thick pillars for A1 AND-mip hits)
-                // and doorways + windows (tests A1 no-false-occlusion near edges).
+                // City building block with solid walls (4-voxel thick pillars for AND-mip hits)
+                // and doorways + windows (tests no-false-occlusion near edges).
                 for y in 1u64 .. 16u64 {
                     for x in 8u64 .. 24u64 {
                         // North and South walls with doorways at x = 14..18, y = 1..5 and windows at y = 8..11.
@@ -1640,7 +1674,7 @@ fn make_city_voxel_world() -> voxel.World {
                         }
                     }
                 }
-                // Solid 4x4x8 concrete core pillar (guaranteed A1 AND-pyramid bricks!).
+                // Solid 4x4x8 concrete core pillar (guaranteed AND-pyramid bricks).
                 for x in 12u64 .. 16u64 {
                     for y in 0u64 .. 12u64 {
                         for z in 12u64 .. 16u64 {
@@ -1665,10 +1699,10 @@ fn make_city_voxel_world() -> voxel.World {
 ///    occluded enemies (e.g. inside sealed bunker / behind thick walls) must actually be hidden.
 /// - Checks that one staggered 30 Hz sweep at 120 Hz (4 slices) tests each of the 16,129
 ///    enemy pairs exactly once (4,033 + 3 x 4,032 per slice). CPU cost is benchmarked separately.
-/// Catches: A1 over-occlusion (hidden in plain sight), broken A3 air prefilter, asymmetry
+/// Catches: over-occlusion (hidden in plain sight), broken air prefilter, asymmetry
 /// (A sees B != B sees A), broken 200 ms persistence, or a slice split that skips or repeats pairs.
 @test
-fn law_p1_fow_accuracy_and_gating() -> Result[(), ()] {
+fn law_fow_accuracy_and_gating() -> Result[(), ()] {
     let cfg = test_config_254()
     let fcfg = fow.FowConfig(
         max_entities: cfg.max_entities,
@@ -1744,7 +1778,7 @@ fn law_p1_fow_accuracy_and_gating() -> Result[(), ()] {
         }
         list.push(mut entities, e)
     }
-    // Compare the 16-ray A1+A3 visibility test against the
+    // Compare the 16-ray visibility test against the
     // independent 1,024-ray L0 oracle across 2,500 enemy pairs (100 bots spanning streets,
     // doorways, windows, pillars, and the sealed bunker).
     let mut oracle_pairs: u64 = 0u64
@@ -1770,10 +1804,9 @@ fn law_p1_fow_accuracy_and_gating() -> Result[(), ()] {
             }
         }
     }
-    // Verify sealed bunker enemy 1 is hidden from street viewer 0, and open-street enemy 3 is visible.
+    // Enemy 1 is in the sealed bunker, enemy 3 in the open street.
     assert(!fow.test_pair_16_rays(flat, entities[0], entities[1], fcfg))
     assert(fow.test_pair_16_rays(flat, entities[0], entities[3], fcfg))
-    // Wrongly-hidden pair-ticks must stay strictly below 0.01% (measured 0 / 2,500 = 0.000%).
     assert(
         oracle_pairs == 2500u64
             && hidden_total > 500u64
@@ -1824,7 +1857,6 @@ fn law_p1_fow_accuracy_and_gating() -> Result[(), ()] {
     let published_mat: fow.VisMatrix = clone(sweep_eng.matrix)
     assert(!fow.vis_get(published_mat, 0u16, 1u16)) // sealed bunker enemy gated OFF
     assert(fow.vis_get(published_mat, 0u16, 3u16)) // open street enemy gated ON
-    // Verify published visibility matrix gates replication in `priority.schedule_viewer_tick`!
     let mut sched = result.unwrap(priority.new_priority_scheduler(cfg, all_viewers(cfg)))
     let mut ks: List[priority.EntityKinematics] = list.with_capacity(cfg.max_entities)
     for i in 0u64 .. cfg.max_entities {
