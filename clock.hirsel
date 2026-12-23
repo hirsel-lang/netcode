@@ -4,11 +4,15 @@ const PING_BUCKETS: u64 = 3
 
 const PING_BUCKET_SPAN_NS: u64 = 100000000
 
-const HANDSHAKE_PINGS: u32 = 3
+const HANDSHAKE_ARRIVALS: u64 = 5
 
-const HARD_SNAP_ERROR_TICKS: f64 = 16.0
+const ARRIVALS: u64 = 7
 
-const HARD_SNAP_CONSEC: u32 = 3
+const LATE_MARGIN_TICKS: f64 = 0.5
+
+const JUMP_MARGIN_TICKS: f64 = 1.5
+
+const QUEUE_SAMPLES: u32 = 16
 
 const DEADBAND_NEG: f64 = -0.35
 
@@ -211,10 +215,17 @@ pub fn one_way_jitter_ns(est: RttEstimator) -> f64 noalloc {
     est.rtt_dev_ns * 0.5
 }
 
-/// Action returned by the clock-slew controller upon receiving a server snapshot.
+/// Action returned by the clock-slew controller upon receiving a server snapshot. A snap carries
+/// the tick the client is on from now; its next input is the tick after it.
 pub type ClockAction: key + send + cross = Slew | InitialSnap(u32) | HitchSnap(u32)
 
-/// Client-side discrete PI+D clock-slew controller + adaptive input buffer depth.
+/// An input tick and the client's local time when it was sent.
+pub type SentInput: key + send + cross {
+    tick: u32,
+    sent_ns: u64
+}
+
+/// Client-side clock controller: jumps forward when inputs arrive late, slews otherwise.
 pub type ClockController: send + cross {
     tick_dt_ns: u64,
     rtt: RttEstimator,
@@ -225,9 +236,17 @@ pub type ClockController: send + cross {
     has_prev_error: bool,
     consec_err: u32,
     consec_sign: i8,
-    consec_hitch: u32,
     target_depth_ticks: f64,
-    hard_snap_count: u32
+    hard_snap_count: u32,
+    // Server arrival minus local send time of the newest acknowledged inputs, in ticks from the
+    // first one's server tick and send time.
+    arrivals: Inline[f64, 7],
+    arrival_count: u64,
+    origin_tick: u32,
+    origin_ns: u64,
+    newest_acked_ns: u64,
+    // The tick of the last jump while the server's queue telemetry still covers ticks before it.
+    settling_from: Option[u32]
 }
 
 pub fn new_clock_controller(tick_hz: u32) -> ClockController noalloc {
@@ -247,9 +266,14 @@ pub fn new_clock_controller(tick_hz: u32) -> ClockController noalloc {
         has_prev_error: false,
         consec_err: 0,
         consec_sign: 0,
-        consec_hitch: 0,
         target_depth_ticks: 1.5,
         hard_snap_count: 0,
+        arrivals: [0.0f64; 7],
+        arrival_count: 0,
+        origin_tick: 0,
+        origin_ns: 0,
+        newest_acked_ns: 0,
+        settling_from: None,
     )
 }
 
@@ -265,66 +289,120 @@ pub fn compute_target_depth(jitter_ns: f64, tick_dt_ns: u64, input_starved_bits:
     float.clamp(raw, 1.0, 6.0)
 }
 
-fn round_lead_u32(lead_f: f64) -> u32 {
-    let r: Result[u32, FloatError] = float.to_int(float.max(1.0, lead_f))
-    match r {
-        Ok(v) => v,
-        Error(_) => 2u32
-    }
+/// Signed distance in ticks from `from` to `to`, across the u32 wrap.
+fn tick_delta(to: u32, from: u32) -> f64 noalloc {
+    let ahead: i64 = int.widen(int.wrapping_sub(to, from))
+    float.from_int(
+        if ahead >= 2147483648i64 {
+            ahead - 4294967296i64
+        } else {
+            ahead
+        },
+    )
 }
 
-/// Process a snapshot's timing feedback and update relative_speed or emit a legal snap.
+fn note_arrival(mut ctrl: ClockController, acked_ns: u64, hold_32us: u16, server_tick: u32) {
+    if hold_32us == 65535u16 || (ctrl.arrival_count > 0u64 && acked_ns <= ctrl.newest_acked_ns) {
+        return
+    }
+    if ctrl.arrival_count == 0u64 {
+        ctrl.origin_tick = server_tick
+        ctrl.origin_ns = acked_ns
+    }
+    let dt_f: f64 = float.from_int(ctrl.tick_dt_ns)
+    let hold_f: f64 = float.from_int(hold_32us)
+    let sent_f: f64 = float.from_int(acked_ns - ctrl.origin_ns)
+    let arrival = tick_delta(server_tick, ctrl.origin_tick) - (hold_f * 32000.0 + sent_f) / dt_f
+    ctrl.arrivals[ctrl.arrival_count % ARRIVALS] = arrival
+    ctrl.arrival_count += 1u64
+    ctrl.newest_acked_ns = acked_ns
+}
+
+/// How many ticks before its turn an input `latest` reaches the server: with the median transit of
+/// the last acknowledged inputs, and with the slowest.
+fn arrival_margins(ctrl: ClockController, latest: SentInput) -> (f64, f64) {
+    let n = order.min(ctrl.arrival_count, ARRIVALS)
+    let mut sorted = ctrl.arrivals
+    for i in 1u64 .. n {
+        let mut k = i
+        while k > 0u64 && float.lt(sorted[k], sorted[k - 1u64]) {
+            let swap = sorted[k]
+            sorted[k] = sorted[k - 1u64]
+            sorted[k - 1u64] = swap
+            k -= 1u64
+        }
+    }
+    let since: f64 = if latest.sent_ns >= ctrl.origin_ns {
+        float.from_int(latest.sent_ns - ctrl.origin_ns)
+    } else {
+        let before: f64 = float.from_int(ctrl.origin_ns - latest.sent_ns)
+        -before
+    }
+    let dt_f: f64 = float.from_int(ctrl.tick_dt_ns)
+    let lead = tick_delta(latest.tick, ctrl.origin_tick) - since / dt_f
+    (lead - sorted[n / 2u64], lead - sorted[n - 1u64])
+}
+
+/// The tick that puts the slowest recent input `JUMP_MARGIN_TICKS` ahead of its turn.
+fn jump(mut ctrl: ClockController, latest: SentInput, slow_margin: f64) -> u32 {
+    let ahead = float.ceil(JUMP_MARGIN_TICKS - slow_margin)
+    let forward: Result[u32, FloatError] = float.to_int(float.max(0.0, ahead))
+    let back: Result[u32, FloatError] = float.to_int(float.max(0.0, -ahead))
+    let up = int.wrapping_add(latest.tick, result.unwrap_or(forward, 0u32))
+    let target = int.wrapping_sub(up, result.unwrap_or(back, 0u32))
+    ctrl.relative_speed = 1.0
+    ctrl.integral = 0.0
+    ctrl.consec_err = 0u32
+    ctrl.has_prev_error = false
+    ctrl.settling_from = Some(target)
+    ctrl.hard_snap_count += 1u32
+    target
+}
+
+/// Process a snapshot's timing feedback and update relative_speed or emit a snap.
+///
+/// `acked` is the newest input the server has acknowledged, `ack_hold_32us` how long the server
+/// held it before this snapshot, and `latest` the client's current tick with the send time of its
+/// last input. `server_tick` is the tick whose input the server consumed just before it built
+/// the snapshot. After the initial snap, a snap only ever moves the client forward.
 pub fn on_snapshot(
     mut ctrl: ClockController,
     now_ns: u64,
-    acked_send_ns: u64,
-    has_ack_send: bool,
+    acked: Option[SentInput],
     ack_hold_32us: u16,
+    latest: SentInput,
     server_tick: u32,
     input_queue_q4: i8,
     input_starved_bits: u8,
 ) -> ClockAction {
-    if has_ack_send {
-        let _ = update_rtt(mut ctrl.rtt, now_ns, acked_send_ns, ack_hold_32us)
+    if let Some(sent) = acked {
+        let _ = update_rtt(mut ctrl.rtt, now_ns, sent.sent_ns, ack_hold_32us)
+        note_arrival(mut ctrl, sent.sent_ns, ack_hold_32us, server_tick)
     }
     let jitter_ns = one_way_jitter_ns(ctrl.rtt)
     let d_star = compute_target_depth(jitter_ns, ctrl.tick_dt_ns, input_starved_bits)
     ctrl.target_depth_ticks = d_star
-    if !ctrl.synced {
-        if ctrl.rtt.samples >= HANDSHAKE_PINGS {
-            ctrl.synced = true
-            let dt_f: f64 = float.from_int(ctrl.tick_dt_ns)
-            let half_rtt_ticks = (ctrl.rtt.srtt_ns * 0.5) / dt_f
-            let lead_ticks = round_lead_u32(float.round(half_rtt_ticks + d_star))
-            ctrl.relative_speed = 1.0
-            ctrl.integral = 0.0
-            ctrl.consec_err = 0u32
-            ctrl.consec_hitch = 0u32
-            ctrl.has_prev_error = false
-            ctrl.hard_snap_count += 1u32
-            return InitialSnap(int.wrapping_add(server_tick, lead_ticks))
-        }
+    if ctrl.arrival_count < HANDSHAKE_ARRIVALS {
         return Slew
+    }
+    let (margin, slow_margin) = arrival_margins(ctrl, latest)
+    if !ctrl.synced {
+        ctrl.synced = true
+        return InitialSnap(jump(mut ctrl, latest, slow_margin))
+    }
+    // A late input is lost and an early one only waits, so lateness that most of the last inputs
+    // share is jumped over at once, while one delayed packet or an early clock is left to the slew.
+    if float.lt(margin, LATE_MARGIN_TICKS) {
+        return HitchSnap(jump(mut ctrl, latest, slow_margin))
+    }
+    if let Some(from) = ctrl.settling_from {
+        if !types.tick_after(server_tick, int.wrapping_add(from, QUEUE_SAMPLES)) {
+            return Slew
+        }
+        ctrl.settling_from = None
     }
     let obs_f: f64 = float.from_int(input_queue_q4)
     let e_k: f64 = (obs_f / 4.0) - d_star
-    if float.gt(float.abs(e_k), HARD_SNAP_ERROR_TICKS) {
-        ctrl.consec_hitch += 1u32
-        if ctrl.consec_hitch >= HARD_SNAP_CONSEC {
-            let dt_f: f64 = float.from_int(ctrl.tick_dt_ns)
-            let half_rtt_ticks = (ctrl.rtt.srtt_ns * 0.5) / dt_f
-            let lead_ticks = round_lead_u32(float.round(half_rtt_ticks + d_star))
-            ctrl.relative_speed = 1.0
-            ctrl.integral = 0.0
-            ctrl.consec_err = 0u32
-            ctrl.consec_hitch = 0u32
-            ctrl.has_prev_error = false
-            ctrl.hard_snap_count += 1u32
-            return HitchSnap(int.wrapping_add(server_tick, lead_ticks))
-        }
-    } else {
-        ctrl.consec_hitch = 0u32
-    }
     if float.ge(e_k, DEADBAND_NEG) && float.le(e_k, DEADBAND_POS) && input_starved_bits < 2u8 {
         ctrl.consec_err = 0u32
         ctrl.consec_sign = 0i8

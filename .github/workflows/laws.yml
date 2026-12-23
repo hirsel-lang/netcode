@@ -51,6 +51,7 @@ jobs:
         hirsel.ai/netcode@2/laws/law_hard_age_bound_under_max_boost
         hirsel.ai/netcode@2/laws/law_impaired_session_across_tick_wrap
         hirsel.ai/netcode@2/laws/law_impaired_session_matches_model
+        hirsel.ai/netcode@2/laws/law_inputs_are_in_time_soon_after_a_hitch
         hirsel.ai/netcode@2/laws/law_lag_comp_rewind_policy_and_prediction
         hirsel.ai/netcode@2/laws/law_lost_removal_is_resent_and_never_resurrects
         hirsel.ai/netcode@2/laws/law_lost_removal_then_return_starts_a_new_life

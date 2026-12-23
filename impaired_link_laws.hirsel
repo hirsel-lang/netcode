@@ -131,15 +131,16 @@ fn link_run(base: u32, drift_ppm: i64, seed: u64) {
     let mut settled_deltas = 0u64
     for ms in 1u64 ..= 22000u64 {
         // The link is hostile for 6 s, then the downlink stalls for 2.5 s, the uplink for
-        // 4.5 s, and the client stops for 2 s. The last 4 s are checked once settled.
+        // 4.5 s, and the client stops for 2 s and again for 200 ms. Everything from 500 ms after
+        // that is checked.
         let hostile = ms < 6000u64
         let down_stalled = ms >= 7000u64 && ms < 9500u64
         let up_stalled = ms >= 10500u64 && ms < 15000u64
-        let frozen = ms >= 16000u64 && ms < 18000u64
-        let settled = ms >= 20000u64
+        let frozen = ms >= 16000u64 && ms < 18000u64 || ms >= 19000u64 && ms < 19200u64
+        let settled = ms >= 19700u64
         let srv_ns = ms * 1000000u64
-        if ms == 20000u64 {
-            settled_snaps = cli.clock_ctrl.hard_snap_count
+        if ms == 19000u64 {
+            settled_snaps = cli.clock_ctrl.hard_snap_count + 1u32
         }
 
         srv_acc += 1000000u64
@@ -324,10 +325,10 @@ fn link_run(base: u32, drift_ppm: i64, seed: u64) {
 /// Session law: through burst loss, duplication, reordering, clock drift, a stalled downlink, a
 /// stalled uplink and a stopped client, every state the client holds is the server's state for
 /// that tick and every consumed command is the player's command for that tick. Afterwards the
-/// client is back in step within 2 s: no starved tick, no further snap, deltas instead of full
+/// client is back in step within 500 ms of a 200 ms hitch: one snap, no starved tick, deltas instead of full
 /// states, and exactly the present entities. One run crosses the u32 tick wrap.
 /// Catches: tick order taken by plain comparison, which after the wrap refuses every newer
-/// baseline and input; a stopped client that slews back at 2% instead of snapping.
+/// baseline and input; a client 12 ticks late that slews back at 2% for seconds.
 @test
 fn law_impaired_session_matches_model() -> Result[(), ()] {
     link_run(1000u32, 300i64, 9001u64)

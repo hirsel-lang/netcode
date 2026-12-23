@@ -433,8 +433,8 @@ pub fn new_seq_ack_tracker() -> SequenceAckTracker noalloc {
 }
 
 pub fn record_received_seq(mut tr: SequenceAckTracker, seq: u32, now_ns: u64) noalloc {
-    tr.last_recv_ns = now_ns
     if !tr.has_recv {
+        tr.last_recv_ns = now_ns
         tr.highest_recv = seq
         tr.has_recv = true
         tr.recv_bits = 1u32
@@ -448,6 +448,7 @@ pub fn record_received_seq(mut tr: SequenceAckTracker, seq: u32, now_ns: u64) no
             tr.recv_bits = (tr.recv_bits << shift) | 1u32
         }
         tr.highest_recv = seq
+        tr.last_recv_ns = now_ns
     } else {
         let diff = int.wrapping_sub(tr.highest_recv, seq)
         if diff < 32u32 {

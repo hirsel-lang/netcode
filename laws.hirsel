@@ -1081,7 +1081,7 @@ type ClockSnapshot {
     server_tick: u32,
     q4: i8,
     starved: u8,
-    acked_ns: u64,
+    acked: Option[clock.SentInput],
     hold_32us: u16
 }
 
@@ -1115,7 +1115,8 @@ fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()
     let mut down_due = 0u64
     let mut server_tick = 0u32
     let mut newest = 0u32
-    let mut acked_ns = 0u64
+    let mut acked: Option[clock.SentInput] = None
+    let mut sent_ns = 0u64
     let mut client_tick = 0u32
     let mut client_acc = 0u64
     let mut client_last = 0u64
@@ -1127,7 +1128,7 @@ fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()
                 break
             }
             newest = order.max(newest, input.client_tick)
-            acked_ns = input.sent_ns
+            acked = Some(clock.SentInput(tick: input.client_tick, sent_ns: input.sent_ns))
             clock.note_client_packet_arrival(mut qmon, ms * 1000000u64)
             let _ = deque.pop_front(mut up)
         }
@@ -1145,7 +1146,7 @@ fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()
                     server_tick,
                     q4,
                     starved,
-                    acked_ns,
+                    acked,
                     hold_32us: clock.compute_ack_hold_32us(qmon, ms * 1000000u64),
                 ),
             )
@@ -1178,9 +1179,9 @@ fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()
             match clock.on_snapshot(
                 mut ctrl,
                 cli_now,
-                snap.acked_ns,
-                snap.acked_ns > 0u64,
+                snap.acked,
                 snap.hold_32us,
+                clock.SentInput(tick: client_tick, sent_ns),
                 snap.server_tick,
                 snap.q4,
                 snap.starved,
@@ -1201,12 +1202,278 @@ fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()
             client_acc -= dt_ns
             client_tick += 1u32
             up_due = order.max(up_due, ms + 55u64 + std.rand.below(mut pcg, 10u64))
-            deque.push_back(mut up, ClockInput(due_ms: up_due, client_tick, sent_ns: cli_now))
+            sent_ns = cli_now
+            deque.push_back(mut up, ClockInput(due_ms: up_due, client_tick, sent_ns))
         }
     }
     let _ = take world
     result.unwrap(task.join(take clk_driver))
     assert(server_tick >= 780u32)
+    Ok(())
+}
+
+/// What a client that stands still for a while does with the lost time.
+type HitchKind: key = Dropped | ClockStopped | CaughtUp
+
+/// Fixed delay and extra random delay of each direction, and the loss and the share of packets
+/// held up for another 50 ms in both.
+type HitchLink {
+    up_ms: u64,
+    down_ms: u64,
+    jitter_ms: u64,
+    loss_percent: u64,
+    spike_percent: u64
+}
+
+fn link_transit_ms(mut pcg: std.rand.Pcg, fixed_ms: u64, link: HitchLink) -> u64 {
+    let held = if std.rand.below(mut pcg, 100u64) < link.spike_percent {
+        50u64
+    } else {
+        0u64
+    }
+    fixed_ms + held + std.rand.below(mut pcg, link.jitter_ms + 1u64)
+}
+
+type HitchBundle {
+    due_ms: u64,
+    sent: clock.SentInput,
+    bundle: types.InputBundle
+}
+
+type HitchRun {
+    late: u32,
+    before: u32,
+    jumps: u32,
+    in_time_ms: u64,
+    deepest: i32
+}
+
+const HITCH_AT_MS: u64 = 3000
+
+/// One client and the server's real input queue around a hitch of `hitch_ms` at 3 s. `late` counts
+/// the packets after the hitch whose newest input came after its tick, `in_time_ms` is how long
+/// after the hitch the first input arrives from which at most 1 in 20 of the next 500 ms is late,
+/// and `deepest` is the largest queue depth from 1 s after the hitch.
+fn hitch_run(hz: u32, hitch_ms: u64, kind: HitchKind, link: HitchLink, seed: u64) -> HitchRun {
+    let mut pcg = std.rand.new(seed, 17u64)
+    let mut ctrl = clock.new_clock_controller(hz)
+    let mut qmon = clock.new_server_queue_monitor()
+    let mut inputs = input.new_client_input_ring()
+    let mut queue = input.new_server_input_ring()
+    let dt_ns = ctrl.tick_dt_ns
+    let mut up: List[HitchBundle] = list.new()
+    let mut down: List[ClockSnapshot] = list.new()
+    let mut arrivals: List[(u64, bool)] = list.new()
+    let mut acked: Option[clock.SentInput] = None
+    let mut acked_at = 0u64
+    let mut server_tick = 0u32
+    let mut client_tick = 0u32
+    let mut sent_ns = 0u64
+    let mut client_acc = std.rand.below(mut pcg, dt_ns)
+    let mut client_ns = 1000000000u64
+    let mut client_last = client_ns
+    let cli_ms_ns = 1000300u64 - 600u64 * (seed & 1u64)
+    let hitch_end = HITCH_AT_MS + hitch_ms
+    let mut out = HitchRun(
+        late: 0u32,
+        before: 0u32,
+        jumps: 0u32,
+        in_time_ms: 9999u64,
+        deepest: 0i32,
+    )
+    for ms in 1u64 ..= hitch_end + 3000u64 {
+        let now_ns = ms * 1000000u64
+        let mut i = 0u64
+        while i < list.len(up) {
+            if up[i].due_ms > ms {
+                i += 1u64
+                continue
+            }
+            let HitchBundle(sent, bundle, ..) = list.remove(mut up, i)
+            let _ = input.ingest_bundle(mut queue, server_tick, bundle)
+            let newer = match acked {
+                Some(a) => sent.sent_ns >= a.sent_ns,
+                None => true
+            }
+            if newer {
+                acked = Some(sent)
+                acked_at = now_ns
+            }
+            if ms > hitch_end {
+                let late = sent.tick <= server_tick
+                list.push(mut arrivals, (ms, late))
+                if late {
+                    out.late += 1u32
+                }
+            }
+        }
+        let next_tick: u64 = int.widen(server_tick + 1u32)
+        if now_ns >= next_tick * dt_ns {
+            server_tick += 1u32
+            let used = input.consume_server_tick(mut queue, server_tick)
+            clock.record_queue_depth(mut qmon, used.queue_depth_ticks)
+            if ms > hitch_end + 1000u64 {
+                out.deepest = order.max(out.deepest, used.queue_depth_ticks)
+            }
+            let (q4, starved, _) = clock.queue_telemetry(qmon)
+            if std.rand.below(mut pcg, 100u64) >= link.loss_percent {
+                list.push(
+                    mut down,
+                    ClockSnapshot(
+                        due_ms: ms + link_transit_ms(mut pcg, link.down_ms, link),
+                        server_tick,
+                        q4,
+                        starved,
+                        acked,
+                        hold_32us: int
+                            .truncate(order.min((now_ns - acked_at) / 32000u64, 65535u64)),
+                    ),
+                )
+            }
+        }
+        let stopped = ms > HITCH_AT_MS && ms <= hitch_end
+        if !stopped || kind != ClockStopped {
+            client_ns += cli_ms_ns
+        }
+        if stopped {
+            continue
+        }
+        i = 0u64
+        while i < list.len(down) {
+            if down[i].due_ms > ms {
+                i += 1u64
+                continue
+            }
+            let snap = list.remove(mut down, i)
+            match clock.on_snapshot(
+                mut ctrl,
+                client_ns,
+                snap.acked,
+                snap.hold_32us,
+                clock.SentInput(tick: client_tick, sent_ns),
+                snap.server_tick,
+                snap.q4,
+                snap.starved,
+            ) {
+                InitialSnap(target) => {
+                    client_tick = target
+                },
+                HitchSnap(target) => {
+                    assert(target > client_tick)
+                    client_tick = target
+                },
+                Slew => {}
+            }
+        }
+        if ms == HITCH_AT_MS {
+            out.before = ctrl.hard_snap_count
+        }
+        let passed = clock.scale_dt_ns(ctrl, client_ns - client_last)
+        client_last = client_ns
+        client_acc += if kind == Dropped {
+            order.min(passed, dt_ns)
+        } else {
+            passed
+        }
+        while client_acc >= dt_ns {
+            client_acc -= dt_ns
+            client_tick += 1u32
+            sent_ns = client_ns
+            let _ = input.push_client_cmd(mut inputs, types.empty_input_cmd(client_tick))
+            if std.rand.below(mut pcg, 100u64) >= link.loss_percent {
+                list.push(
+                    mut up,
+                    HitchBundle(
+                        due_ms: ms + link_transit_ms(mut pcg, link.up_ms, link),
+                        sent: clock.SentInput(tick: client_tick, sent_ns),
+                        bundle: input.build_input_bundle(inputs, 0u8, 0u8, 0u8, [0u16; 16]),
+                    ),
+                )
+            }
+        }
+    }
+    out.jumps = ctrl.hard_snap_count - out.before
+    let n = list.len(arrivals)
+    for i in 0u64 .. n {
+        let (from_ms, late_here) = arrivals[i]
+        let mut late = 0u64
+        let mut seen = 0u64
+        let mut j = i
+        while j < n && arrivals[j].0 < from_ms + 500u64 {
+            seen += 1u64
+            if arrivals[j].1 {
+                late += 1u64
+            }
+            j += 1u64
+        }
+        if !late_here && late * 20u64 <= seen {
+            out.in_time_ms = from_ms - hitch_end
+            break
+        }
+    }
+    out
+}
+
+/// Hitch law: at 30, 60 and 128 ticks per second, over uneven delays, jitter, loss, delay spikes
+/// and 300 ppm drift either way, a client that stands still for 50 ms to 1 s has its inputs in time
+/// again within 500 ms in 9 of 10 runs. It takes at most two snaps, all forward, and never ends up
+/// further ahead than a delay spike. Without a hitch, or when the client steps the lost time itself,
+/// it never snaps.
+/// Catches: a client a few ticks late that only slews; a second snap for lateness the first already
+/// corrected; one delayed packet taken for a hitch.
+@test
+fn law_inputs_are_in_time_soon_after_a_hitch() -> Result[(), ()] {
+    let links = [
+        HitchLink(
+            up_ms: 10u64,
+            down_ms: 10u64,
+            jitter_ms: 2u64,
+            loss_percent: 0u64,
+            spike_percent: 0u64,
+        ),
+        HitchLink(
+            up_ms: 60u64,
+            down_ms: 20u64,
+            jitter_ms: 10u64,
+            loss_percent: 1u64,
+            spike_percent: 2u64,
+        ),
+        HitchLink(
+            up_ms: 20u64,
+            down_ms: 60u64,
+            jitter_ms: 20u64,
+            loss_percent: 2u64,
+            spike_percent: 0u64,
+        ),
+        HitchLink(
+            up_ms: 40u64,
+            down_ms: 30u64,
+            jitter_ms: 30u64,
+            loss_percent: 5u64,
+            spike_percent: 0u64,
+        ),
+    ]
+    for kind in [Dropped, ClockStopped, CaughtUp] {
+        for hz in [30u32, 60u32, 128u32] {
+            let spike_ticks: i32 = int.truncate(hz / 20u32 + 1u32)
+            for hitch_ms in [0u64, 50u64, 100u64, 150u64, 200u64, 250u64, 500u64, 1000u64] {
+                let mut slow = 0u32
+                for l in 0u64 .. 4u64 {
+                    for seed in 0u64 .. 10u64 {
+                        let run = hitch_run(hz, hitch_ms, kind, links[l], 100u64 * l + seed)
+                        assert(run.jumps <= 2u32 && run.deepest <= 4i32 + spike_ticks)
+                        if hitch_ms == 0u64 || kind == CaughtUp {
+                            assert(run.jumps == 0u32)
+                        }
+                        if run.in_time_ms > 500u64 {
+                            slow += 1u32
+                        }
+                    }
+                }
+                assert(slow <= 4u32)
+            }
+        }
+    }
     Ok(())
 }
 

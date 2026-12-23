@@ -41,8 +41,8 @@ same per-viewer snapshots as one full-range server.
   `bitpack.read_symbol` coding with dedicated static `bitpack.Model` IDs.
 - **Clock & Input Buffer (`clock`)**: server-side input-queue depth telemetry,
   outlier-clamped EWMA RTT/jitter + 3-bucket min-RTT tracking, adaptive target
-  input buffer depth, and a discrete PI+D clock-slew controller with asymmetric
-  deadband, hysteresis, and legal hard-snap guards.
+  input buffer depth, a forward jump when inputs would arrive late, and a discrete
+  PI+D clock-slew controller with asymmetric deadband and hysteresis otherwise.
 - **Redundant Inputs (`input`)**: ACK-driven adaptive redundant input bundles
   (4–16 ticks), tap-edge button latching, fixed-tick movement with sub-tick
   fire timestamps, and server lookahead/past-window DoS bounds.
@@ -166,8 +166,28 @@ the wrap. `lagcomp` and `input.subtick_fire_time` still clamp for the few ticks 
 
 An input bundle that arrives after its newest tick was consumed sets
 `ServerInputRing.late_ticks` to how far behind it was. `contiguous_depth` then reports
-that distance as a negative depth, so a client that was stopped snaps back into step
-instead of slewing at 2%.
+that distance as a negative depth.
+
+### After a client hitch
+
+A late input is lost and an early one only waits, so the client clock treats them
+differently. It dates the last seven acknowledged inputs by their arrival at the server.
+When most of them say that the client's inputs now arrive less than half a tick before their
+turn, `client_handle_snapshot_payload` returns `HitchSnap(tick)` and the client goes on from
+that later tick, with the slowest of the seven 1.5 ticks early. It skips the ticks between and never
+goes back or repeats one. Smaller errors, a clock that runs early and single delayed
+packets only change the clock speed, by at most 2%.
+
+- If the caller drops the lost time, the snapshot after the next input corrects it, and inputs
+  are in time about one uplink delay later.
+- If the client's clock stopped too, the correction waits for four new inputs to be
+  acknowledged: a round trip and four ticks, then one uplink delay.
+- If the caller steps all the lost ticks at once, nothing is corrected. Step them all before
+  handling the next snapshot, or drop them: ticks still owed at that point are jumped over, and
+  stepping them later puts the client early.
+
+Callers that use `clock.on_snapshot` directly pass the acknowledged input and the client's
+current tick as `clock.SentInput` values.
 
 A snapshot payload that is refused is not acknowledged.
 

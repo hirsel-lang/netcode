@@ -217,7 +217,7 @@ pub type ConsumedInput: key + send + cross {
 
 /// Buffered commands past `server_tick` without a gap. When `server_tick` itself is missing the
 /// depth is negative: how many ticks late the last bundle arrived (at most 128), or -1 when it
-/// was on time. The size lets a client that fell far behind snap instead of slewing.
+/// was on time.
 pub fn contiguous_depth(ring: ServerInputRing, server_tick: u32) -> i32 noalloc {
     let s64: u64 = int.widen(server_tick)
     let idx0: u64 = s64 & types.RING_MASK

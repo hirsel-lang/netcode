@@ -699,6 +699,8 @@ pub type NetClient: send {
     next_send_seq: u64,
     sent_times_ns: Inline[u64, 64],
     sent_seqs: Inline[u64, 64],
+    sent_ticks: Inline[u32, 64],
+    last_sent_ns: u64,
     replay: wire.ReplayProtector,
     ack_tracker: wire.SequenceAckTracker,
     clock_ctrl: clock.ClockController,
@@ -728,6 +730,8 @@ pub fn new_net_client(cfg: types.NetConfig, client_id: u16, conn_id: u16) -> Net
         next_send_seq: 1u64,
         sent_times_ns: [0u64; 64],
         sent_seqs: [0u64; 64],
+        sent_ticks: [0u32; 64],
+        last_sent_ns: 0u64,
         replay: wire.new_replay_protector(),
         ack_tracker: wire.new_seq_ack_tracker(),
         clock_ctrl: clock.new_clock_controller(cfg.tick_hz),
@@ -786,6 +790,8 @@ pub fn client_step_and_build_input(
     let slot = counter & types.RING_MASK
     cli.sent_seqs[slot] = counter
     cli.sent_times_ns[slot] = now_ns
+    cli.sent_ticks[slot] = cli.client_tick
+    cli.last_sent_ns = now_ns
     let ack_hdr = wire.build_ack_header(cli.ack_tracker, now_ns)
     let (ncount, nids) = baseline.collect_nacks(cli.baselines)
     let bundle = input.build_input_bundle(
@@ -911,17 +917,17 @@ pub fn client_handle_snapshot_payload(
     let has_send_t = (ack_hdr.ack_bits & 1u32) != 0u32
         && ack_counter != 0u64
         && cli.sent_seqs[ack_slot] == ack_counter
-    let send_ns = if has_send_t {
-        cli.sent_times_ns[ack_slot]
+    let acked = if has_send_t {
+        Some(clock.SentInput(tick: cli.sent_ticks[ack_slot], sent_ns: cli.sent_times_ns[ack_slot]))
     } else {
-        0u64
+        None
     }
     let action = clock.on_snapshot(
         mut cli.clock_ctrl,
         now_ns,
-        send_ns,
-        has_send_t,
+        acked,
         ack_hdr.ack_hold_32us,
+        clock.SentInput(tick: cli.client_tick, sent_ns: cli.last_sent_ns),
         snap_hdr.server_tick,
         snap_hdr.input_queue_q4,
         snap_hdr.input_starved_bits,
