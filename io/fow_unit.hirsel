@@ -69,7 +69,7 @@ pub type FowUnitHandle {
     vis_latest: Latest[netcode.fow.VisMatrix]
 }
 
-/// Spawn the P1 Fog of War worker in a separate unit (`task.spawn_unit`), wired to read
+/// Spawn the Fog of War worker in a separate unit (`task.spawn_unit`), wired to read
 /// the world through `Latest[FowWorldSnapshot]` and publish results to `Latest[netcode.fow.VisMatrix]`.
 pub fn spawn_fow_unit(
     tasks: Tasks,

@@ -1,6 +1,6 @@
 //! Staggered-schedule enemy visibility (Fog of War) engine over voxel pyramids.
 
-// P1 Fog of War: Staggered-schedule enemy-only symmetric visibility engine over
+// Staggered-schedule enemy-only symmetric visibility engine over
 // hirsel.ai/voxel (A1 AND/OR pyramids + A3 face-pair air connectivity), using 8x8
 // bit-lane u64 ray bundles, velocity look-ahead box expansion, configurable visibility
 // persistence, and a flat N x N visibility bit matrix that gates replication. This module
@@ -560,7 +560,7 @@ fn lerp_i32(lo: i32, hi: i32, idx: u64, steps_m1: u64) -> i32 noalloc {
     lo + off
 }
 
-/// P1 Core Algorithm: Single-DDA 8x8 bit-lane ray bundle (`u64` of 64 live parallel rays)
+/// Single-DDA 8x8 bit-lane ray bundle (`u64` of 64 live parallel rays)
 /// over voxel L1 OR/AND pyramids (A1), prefiltered by A3 face-pair air connectivity.
 pub fn test_pair_bitlane_bundle(
     fw: FlatVoxelWorld,
@@ -931,7 +931,7 @@ pub fn entity_future_head_air_safe(
     (cx, cy, cz)
 }
 
-/// P1 Adopted Visibility Test (16-ray fallback + velocity look-ahead): 16 independent rays
+/// Visibility test (16-ray fallback + velocity look-ahead): 16 independent rays
 /// across all 4 XZ corners of A's box x all 4 XZ corners of B's box over A1 L1 OR+AND
 /// pyramids + A3 air prefilter, plus an air-safe velocity look-ahead probe when occluded.
 /// Canonicalizes (a, b) for exact symmetry.
@@ -1011,7 +1011,7 @@ pub fn test_pair_16_rays(fw: FlatVoxelWorld, a: FowEntity, b: FowEntity, cfg: Fo
     test_pair_16_rays_boxes(fw, ba, bb, fa, fb, cfg.max_air_chunk_radius)
 }
 
-/// Independent 1,024-ray L0 brute-force oracle for P1 verification.
+/// Independent 1,024-ray L0 brute-force oracle.
 pub fn oracle_pair_visible_1024_l0(
     fw: FlatVoxelWorld,
     a: FowEntity,

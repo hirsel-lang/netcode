@@ -1,6 +1,6 @@
 //! Entity priority accumulator, duel-set scheduler, and per-entity interest filtering.
 
-// Mechanism 3 + P3: Priority Accumulator, Caller-Sized Duel Set Scheduler,
+// Priority Accumulator, Caller-Sized Duel Set Scheduler,
 // Schedule-Derived Per-Entity Interpolation Delay with Smooth Class Slewing,
 // and Token-Bucket Downlink Pacer. All sizes & rates come from caller NetConfig.
 const BASE_FLOOR: u32 = 16
@@ -303,7 +303,7 @@ pub fn viewer_to_entity_geom(v: EntityKinematics, e: EntityKinematics) -> (f32, 
     (dist, cos_theta, speed)
 }
 
-/// Compute P3 duel-set rank score for an enemy entity (distance + aim cone + mutual visibility).
+/// Compute duel-set rank score for an enemy entity (distance + aim cone + mutual visibility).
 pub fn duel_rank_score(dist_m: f32, cos_theta: f32, mutual_vis: bool, fired: bool) -> u32 noalloc {
     let w_dist = distance_weight_q8(dist_m)
     let m_fov = fov_mult_q8(cos_theta, dist_m)
@@ -472,7 +472,7 @@ pub fn schedule_viewer_tick(
     for e in n .. sched.max_entities {
         leave_scope(mut sched, local * sched.max_entities + e)
     }
-    // Step 1: Identify top-`duel_set_max` enemies (distance, aim cone, mutual visibility).
+    // Top-`duel_set_max` enemies (distance, aim cone, mutual visibility).
     let dmax = sched.duel_set_max
     let mut duel_len: u64 = 0
     if dmax > 0u64 {
@@ -535,7 +535,7 @@ pub fn schedule_viewer_tick(
         sched.scratch_duel_marks[e64] = 1u8
     }
     sched.duel_counts[local] = int.truncate(duel_len)
-    // Step 2: Advance accumulators & slew per-entity interpolation delays; entities at the age
+    // Entities at the age
     // bound go to the aged tier instead of the duel or accumulator tiers.
     let mut accum_len: u64 = 0
     let mut aged_len: u64 = 0
@@ -646,7 +646,7 @@ pub fn schedule_viewer_tick(
             accum_len += 1u64
         }
     }
-    // Step 3: Populate scratch_selected: aged tier (oldest first), then the duel set, then the
+    // Aged tier (oldest first), then the duel set, then the
     // top accumulator entities.
     let mut sel_len: u64 = 0
     let take_aged = order.min(sched.max_per_pkt, aged_len)
@@ -710,7 +710,7 @@ pub fn mark_entity_sent(mut sched: PriorityScheduler, viewer: u16, entity: u16, 
     let _ = columns.set(mut sched.slots, pi, slot)
 }
 
-/// Query the exact P3 schedule-derived interpolation delay (in ticks, f64) that `viewer` uses
+/// Query the exact schedule-derived interpolation delay (in ticks, f64) that `viewer` uses
 /// for `target`, so lag compensation rewinds each target by the exact delay.
 pub fn viewer_target_interp_delay_ticks(sched: PriorityScheduler, viewer: u16, target: u16) -> f64 {
     let pi = match sched_pair(sched, viewer, target) {

@@ -118,9 +118,8 @@ fn read_sym_i32(
     }
 }
 
-// ============================================================================
-// SipHash-2-4 Stateless Anti-Spoof Handshake Cookie (4-bucket ~4.2 s TTL)
-// ============================================================================
+// SipHash-2-4 stateless anti-spoof handshake cookie (4 buckets, about 4.2 s to live).
+
 fn sip_round(a0: u64, a1: u64, a2: u64, a3: u64) -> (u64, u64, u64, u64) noalloc {
     let mut v0 = int.wrapping_add(a0, a1)
     let mut v1 = int.rotate_left(a1, 13u32) ^ v0
@@ -243,9 +242,6 @@ pub fn decode_challenge_response(src: Bytes) -> Result[(u64, u64), types.WireErr
     Ok((list.word_le(src, 1), list.word_le(src, 9)))
 }
 
-// ============================================================================
-// Overflow-Safe 256-Slot Replay Protection
-// ============================================================================
 const REPLAY_EMPTY: u64 = 18446744073709551615u64
 
 pub type ReplayProtector: send + cross {
@@ -309,9 +305,6 @@ pub fn expand_seq_u32(expected: u64, wire_seq: u32) -> u64 noalloc {
     }
 }
 
-// ============================================================================
-// Outer 7-byte AAD Header + AEAD Sealing via packet.Sealer / packet.Opener
-// ============================================================================
 pub fn write_outer_header(
     mut out: Bytes,
     hdr: types.PacketOuterHeader,
@@ -432,9 +425,6 @@ pub fn make_token_crypto_pair(
     Ok((take c_sealer, take c_opener, take s_sealer, take s_opener))
 }
 
-// ============================================================================
-// Prefix-Compressed 32-bit ACK Header + Sequence Tracker
-// ============================================================================
 pub type SequenceAckTracker: send + cross {
     highest_recv: u32,
     has_recv: bool,
@@ -568,9 +558,6 @@ pub fn read_ack_header(
     Ok(types.AckHeader(ack: ack_seq, ack_bits, ack_hold_32us: hold))
 }
 
-// ============================================================================
-// Mechanism 2 Codec: Redundant InputBundle (with targeted NACK entity IDs)
-// ============================================================================
 pub fn write_input_bundle(
     mut w: bitpack.Writer,
     max_entities: u64,
@@ -791,9 +778,6 @@ pub fn read_input_bundle(
     Ok(b)
 }
 
-// ============================================================================
-// Mechanism 3 & 4 Codecs: OwnPlayerState, NetEntityState Delta, Ch0/Ch1
-// ============================================================================
 pub fn write_own_player_state(
     mut w: bitpack.Writer,
     own: types.OwnPlayerState,

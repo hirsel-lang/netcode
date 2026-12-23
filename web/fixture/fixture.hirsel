@@ -1,6 +1,6 @@
 // Browser half of the netcode WebTransport qualification: a compute module holding the Wasm side
-// of the datagram binding. The JS pump (../datagram_pump.mjs) moves WebTransport datagrams into
-// `inbound` and writes what `tick` returns. Datagram layout in both directions: u32 sequence
+// of the datagram binding. A JS pump moves WebTransport datagrams into `inbound` and writes what
+// `tick` returns; drive.mjs stands in for it. Datagram layout in both directions: u32 sequence
 // (little endian), one direction byte, then pattern byte j = (sequence * 31 + j * 7) & 255.
 const PAYLOAD: u64 = 1200
 

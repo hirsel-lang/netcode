@@ -1,14 +1,13 @@
 //! Lag-compensation rewind policy and bounded hitbox PoseRing selection.
 
-// Mechanism 6 + P3 Lag-Compensation Rewind Policy:
 // `hirsel.ai/physics` owns the 64-tick hitbox PoseRing and the ray-vs-hitbox rewind query.
 // `hirsel.ai/netcode` owns the policy:
-//   1. Exact per-target rewind tick derived from the viewer's P3 send schedule (duel set vs
-//      accumulator class, including smooth class-change slewing) with zero extra wire bits.
-//   2. Caller-configured maximum rewind cap (`max_rewind_ms`) converted to `max_rewind_ticks`,
-//      plus server-measured RTT plausibility (`srtt/2 + interp_delay + jitter_slack`), passed
-//      directly to `hirsel.ai/physics`.
-//   3. Hybrid ballistic catch-up duration capped by `max_rewind_ms`.
+// - Exact per-target rewind tick derived from the viewer's send schedule (duel set vs
+//   accumulator class, including smooth class-change slewing) with zero extra wire bits.
+// - Caller-configured maximum rewind cap (`max_rewind_ms`) converted to `max_rewind_ticks`,
+//   plus server-measured RTT plausibility (`srtt/2 + interp_delay + jitter_slack`), passed
+//   directly to `hirsel.ai/physics`.
+// - Hybrid ballistic catch-up duration capped by `max_rewind_ms`.
 pub const JITTER_SLACK_NS: u64 = 40000000
 
 /// Rewind parameters computed by netcode policy and passed to `hirsel.ai/physics` queries.
@@ -117,7 +116,7 @@ fn build_policy(
     )
 }
 
-/// Compute P3 per-target rewind policy for `(shooter_id, target_id)` using the exact
+/// Compute per-target rewind policy for `(shooter_id, target_id)` using the exact
 /// schedule-derived interpolation delay that `shooter_id`'s viewer used for `target_id`.
 pub fn p3_target_rewind_policy(
     sched: priority.PriorityScheduler,

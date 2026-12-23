@@ -586,10 +586,10 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
     )
 }
 
-/// Law 3 + P3 Duel-Set Law:
+/// Duel-set law:
 /// With 254 bots under the 72 KB/s cap and 15% Gilbert-Elliott burst loss:
 /// - Global anti-starvation invariant: max send age across all 253 entities <= 30 ticks.
-/// - P3 duel set (16 enemies): 99th-percentile scheduled update gap <= 2 ticks, and P3 rewind
+/// - Duel set (16 enemies): 99th-percentile scheduled update gap <= 2 ticks, and rewind
 ///   error against server recorded poses is strictly under one hitbox radius (0.35 m).
 /// Catches: priority starvation, duel-set eviction bugs, or per-entity delay/rewind mismatch.
 @test
@@ -1255,27 +1255,27 @@ fn law_lag_comp_rewind_policy_and_prediction() -> Result[(), ()] {
     assert(lagcomp.max_rewind_ticks_for_config(180u64, 60u32) == 10u32)
     assert(lagcomp.max_rewind_ticks_for_config(180u64, 120u32) == 21u32)
     // Hand-computed oracle checks on pure `rewind_tick_for_target(tick, target_interp_delay, cap)`:
-    // 1) Duel-set target (delay 2.0 ticks < cap 10): 200 - 2.0 = 198.0
+    // Duel-set target (delay 2.0 ticks < cap 10): 200 - 2.0 = 198.0
     assert(float.lt(
         float.abs(lagcomp.rewind_tick_for_target(200u32, 2.0, 10u32) - 198.0),
         0.000001,
     ))
-    // 2) Accumulator target (delay 6.25 ticks < cap 21 @ 120 Hz): 500 - 6.25 = 493.75
+    // Accumulator target (delay 6.25 ticks < cap 21 @ 120 Hz): 500 - 6.25 = 493.75
     assert(float.lt(
         float.abs(lagcomp.rewind_tick_for_target(500u32, 6.25, 21u32) - 493.75),
         0.000001,
     ))
-    // 3) Over-cap target (delay 18.5 ticks > cap 10): clamped to 200 - 10 = 190.0
+    // Over-cap target (delay 18.5 ticks > cap 10): clamped to 200 - 10 = 190.0
     assert(float.lt(
         float.abs(lagcomp.rewind_tick_for_target(200u32, 18.5, 10u32) - 190.0),
         0.000001,
     ))
-    // 4) Negative delay clamped to 0 (no future rewind): 200.0
+    // Negative delay clamped to 0 (no future rewind): 200.0
     assert(float.lt(
         float.abs(lagcomp.rewind_tick_for_target(200u32, -3.0, 10u32) - 200.0),
         0.000001,
     ))
-    // 5) Underflow near tick 0 clamped to 0.0: max(0, 4 - 10) = 0.0
+    // Underflow near tick 0 clamped to 0.0: max(0, 4 - 10) = 0.0
     assert(float.lt(float.abs(lagcomp.rewind_tick_for_target(4u32, 8.0, 10u32) - 0.0), 0.000001))
     let s_tick: u32 = 200u32
     let pol_30 = lagcomp.p3_target_rewind_policy(
@@ -1657,13 +1657,13 @@ fn make_city_voxel_world() -> voxel.World {
     take w
 }
 
-/// P1 Fog of War Law:
-/// 1. A full staggered sweep produces a 254 x 254 `VisMatrix` that gates
+/// Fog of War law:
+/// - A full staggered sweep produces a 254 x 254 `VisMatrix` that gates
 ///    `priority.schedule_viewer_tick` (the separate-unit worker is covered in netcode_io).
-/// 2. Checks the 8x8 bit-lane ray bundle against the independent 1,024-ray L0 oracle on a
+/// - Checks the 8x8 bit-lane ray bundle against the independent 1,024-ray L0 oracle on a
 ///    multi-building city map: wrongly-hidden pair-ticks must stay strictly below 0.01%, and
 ///    occluded enemies (e.g. inside sealed bunker / behind thick walls) must actually be hidden.
-/// 3. Checks that one staggered 30 Hz sweep at 120 Hz (4 slices) tests each of the 16,129
+/// - Checks that one staggered 30 Hz sweep at 120 Hz (4 slices) tests each of the 16,129
 ///    enemy pairs exactly once (4,033 + 3 x 4,032 per slice). CPU cost is benchmarked separately.
 /// Catches: A1 over-occlusion (hidden in plain sight), broken A3 air prefilter, asymmetry
 /// (A sees B != B sees A), broken 200 ms persistence, or a slice split that skips or repeats pairs.
@@ -1744,9 +1744,9 @@ fn law_p1_fow_accuracy_and_gating() -> Result[(), ()] {
         }
         list.push(mut entities, e)
     }
-    // 1. Oracle accuracy check: compare the adopted 16-ray A1+A3 visibility test against the
-    //    independent 1,024-ray L0 oracle across 2,500 enemy pairs (100 bots spanning streets,
-    //    doorways, windows, pillars, and the sealed bunker).
+    // Compare the 16-ray A1+A3 visibility test against the
+    // independent 1,024-ray L0 oracle across 2,500 enemy pairs (100 bots spanning streets,
+    // doorways, windows, pillars, and the sealed bunker).
     let mut oracle_pairs: u64 = 0u64
     let mut wrongly_hidden_16: u64 = 0u64
     let mut hidden_total: u64 = 0u64
@@ -1779,8 +1779,8 @@ fn law_p1_fow_accuracy_and_gating() -> Result[(), ()] {
             && hidden_total > 500u64
             && wrongly_hidden_16 * 10000u64 < oracle_pairs,
     )
-    // 2. Persistence check (200 ms): enemy visible at t=0, moves into sealed bunker at t=100 ms
-    //    (still visible due to 200 ms persistence!), then hidden once t > 200 ms.
+    // Persistence of 200 ms: enemy visible at t=0, moves into sealed bunker at t=100 ms
+    // (still visible due to 200 ms persistence!), then hidden once t > 200 ms.
     let mut eng = fow
         .new_fow_engine(fow.FowConfig(
         max_entities: 4u64,
@@ -1807,9 +1807,9 @@ fn law_p1_fow_accuracy_and_gating() -> Result[(), ()] {
     // At t=1250 ms (> 1000 + 200 ms -> persistence expired -> occluded!).
     let _ = fow.step_fow_slice(mut eng, flat, pair_ents, 1250u64)
     assert(!fow.vis_get(eng.matrix, 0u16, 1u16))
-    // 3. Staggered 30 Hz slices for 254 bots: server_hz 120 / fow_hz 30 gives 4 slices, and the
-    //    127 x 127 = 16,129 enemy pairs split by pair index mod 4 into 4,033 + 3 x 4,032, so one
-    //    full sweep of an engine stepped in place tests every enemy pair exactly once.
+    // Staggered 30 Hz slices for 254 bots: server_hz 120 / fow_hz 30 gives 4 slices, and the
+    // 127 x 127 = 16,129 enemy pairs split by pair index mod 4 into 4,033 + 3 x 4,032, so one
+    // full sweep of an engine stepped in place tests every enemy pair exactly once.
     let mut sweep_eng = fow.new_fow_engine(fcfg)
     let mut tested: List[u64] = list.with_capacity(4u64)
     for _ in 0u64 .. 4u64 {
@@ -1863,11 +1863,10 @@ fn law_p1_fow_accuracy_and_gating() -> Result[(), ()] {
     Ok(())
 }
 
-// ============================================================================
 // Reference greedy for the single-pass snapshot law. It shares no code with
 // `transport.emit_snapshot`: it measures the prefix and every candidate in its own writer,
 // keeps each candidate whose bits still fit (never stopping early), then emits once.
-// ============================================================================
+
 fn ref_write_prefix(
     mut w: bitpack.Writer,
     r: transport.NetServer,

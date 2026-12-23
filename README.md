@@ -17,7 +17,8 @@ The workspace contains:
   needs `Net`, `Clock` for receive timestamps, and `Tasks` for the worker.
 - `hirsel.ai/netcode_session` (`session/`) imports directional traffic secrets
   for native sessions. Its binding needs `Secret`.
-- `web/fixture/` exercises the datagram contract in a freestanding Wasm module.
+- `web/fixture/` exercises the datagram contract in a freestanding Wasm module,
+  driven from JavaScript by `drive.mjs`.
 
 ## Architecture
 

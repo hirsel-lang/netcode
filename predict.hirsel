@@ -1,8 +1,8 @@
 //! Deterministic client-side prediction, 64-tick rollback history, and error smoothing.
 
-// Mechanism 5 + P3: Deterministic client-side prediction, 64-tick rollback history,
+// Deterministic client-side prediction, 64-tick rollback history,
 // camera-safe exponential VisualCorrection, 3-role vehicle seat/turret reconciliation
-// with timeline switch blending, and P3 per-entity schedule-derived remote interpolation.
+// with timeline switch blending, and per-entity schedule-derived remote interpolation.
 const TELEPORT_SNAP_M: f32 = 4.0f32
 
 const ERROR_SNAP_ZERO_M: f32 = 0.0005f32
@@ -579,7 +579,7 @@ pub fn reconcile_authoritative(
     true
 }
 
-/// P3 per-entity remote interpolation buffer with schedule-derived delay and smooth class slewing.
+/// Per-entity remote interpolation buffer with schedule-derived delay and smooth class slewing.
 pub type RemoteInterpBuffer: send + cross {
     // Distinct expanded ticks, newest first. Only the first count slots contain samples.
     ticks: Inline[i64, 8],

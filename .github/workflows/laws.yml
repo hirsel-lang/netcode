@@ -84,3 +84,24 @@ jobs:
         hirsel.ai/netcode_io@1/laws/law_udp_send_marks_and_refuses_before_sending
         hirsel.ai/netcode_session@1/laws/law_imported_packet_keys_match_independent_tls13_vectors
         hirsel.ai/netcode_session@1/laws/law_imported_packet_keys_refuse_policy_length_and_reissue
+
+  wasm32:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
+        with:
+          seed: bootstrap-f6e2ac89
+          sha256: 2f310795e2eb3fce91500b24ed748910ea4832680ce69d81d5a9fe9891bf8eb1
+      - id: store
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@cb2721d8d03a49262cef300103c831ff777bc34f
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build the browser fixture for wasm32-unknown-unknown
+        run: hirsel sdk ts web/fixture --frozen --package-store "${{ steps.store.outputs.path }}" --target wasm32-unknown-unknown --output "$RUNNER_TEMP/fixture"
+      - name: Drive the datagram contract
+        run: node web/fixture/drive.mjs "$RUNNER_TEMP/fixture"
