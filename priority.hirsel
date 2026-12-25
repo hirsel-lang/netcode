@@ -383,24 +383,46 @@ fn rank_better(a: RankedEntity, b: RankedEntity) -> bool noalloc {
     a.score > b.score || (a.score == b.score && a.entity_id < b.entity_id)
 }
 
-fn sort_ranked(mut candidates: List[RankedEntity], len: u64) {
-    list.heap_sort_by_index(
-        mut candidates,
-        0u64,
-        len,
-        fn(items: List[RankedEntity], i: u64, j: u64) -> Order {
-            let a = items[i]
-            let b = items[j]
-            if a.score == b.score {
-                order.compare(a.entity_id, b.entity_id)
-            } else {
-                order.compare(b.score, a.score)
-            }
-        },
-        fn(mut items: List[RankedEntity], i: u64, j: u64) {
-            list.swap(mut items, i, j)
-        },
-    )
+fn sift_ranked(mut items: List[RankedEntity], root: u64, len: u64, value: RankedEntity) noalloc {
+    let mut pos = root
+    while pos < len / 2u64 {
+        let mut child = pos * 2u64 + 1u64
+        if child + 1u64 < len && rank_better(items[child + 1u64], items[child]) {
+            child += 1u64
+        }
+        if !rank_better(items[child], value) {
+            break
+        }
+        items[pos] = items[child]
+        pos = child
+    }
+    items[pos] = value
+}
+
+/// Heapify the live scratch entries best-first and emit only the requested prefix.
+fn select_ranked(
+    mut items: List[RankedEntity],
+    len: u64,
+    count: u64,
+    mut selected: List[RankedEntity],
+    start: u64,
+) noalloc {
+    if count == 0u64 {
+        return
+    }
+    let mut root = len / 2u64
+    while root > 0u64 {
+        root -= 1u64
+        let value = items[root]
+        sift_ranked(mut items, root, len, value)
+    }
+    selected[start] = items[0u64]
+    for i in 1u64 .. count {
+        let remaining = len - i
+        let value = items[remaining]
+        sift_ranked(mut items, 0u64, remaining, value)
+        selected[start + i] = items[0u64]
+    }
 }
 
 /// Check bit `(viewer, target)` in a flat row-major visibility bit matrix (`words_per_row = ceil(n/64)`).
@@ -646,16 +668,10 @@ pub fn schedule_viewer_tick(
     }
     // Aged tier (oldest first), then the duel set, then the
     // top accumulator entities.
-    let mut sel_len: u64 = 0
     let take_aged = order.min(sched.max_per_pkt, aged_len)
-    if take_aged > 0u64 {
-        sort_ranked(mut sched.scratch_aged, aged_len)
-    }
-    for i in 0u64 .. take_aged {
-        sched.scratch_selected[sel_len] = sched.scratch_aged[i]
-        sel_len += 1u64
-    }
+    select_ranked(mut sched.scratch_aged, aged_len, take_aged, mut sched.scratch_selected, 0u64)
     sched.aged_selected = take_aged
+    let mut sel_len = take_aged
     for i in 0u64 .. duel_len {
         let d = sched.scratch_duel[i]
         let d64: u64 = int.widen(d.entity_id)
@@ -666,14 +682,14 @@ pub fn schedule_viewer_tick(
     }
     let rem_cap = sched.max_per_pkt - sel_len
     let take_accum = order.min(rem_cap, accum_len)
-    if take_accum > 0u64 {
-        sort_ranked(mut sched.scratch_accum, accum_len)
-    }
-    for i in 0u64 .. take_accum {
-        sched.scratch_selected[sel_len] = sched.scratch_accum[i]
-        sel_len += 1u64
-    }
-    (sel_len, duel_len)
+    select_ranked(
+        mut sched.scratch_accum,
+        accum_len,
+        take_accum,
+        mut sched.scratch_selected,
+        sel_len,
+    )
+    (sel_len + take_accum, duel_len)
 }
 
 /// Slice-local pair index for `(viewer, entity)`, or `None` when either is out of range.

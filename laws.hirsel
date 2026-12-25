@@ -3934,6 +3934,137 @@ fn ggpo_delayed_checkpoint(seed: u64) {
     assert(predictor.rollback_count == 1u64 && predictor.replayed_ticks == 7u64)
 }
 
+type RefRank {
+    tier: u8,
+    rank: priority.RankedEntity,
+}
+
+/// All entities are co-located and stationary. The first four enemies win the
+/// tied duel scores. Build one full order from the slots before scheduling.
+fn reference_ranks(sched: priority.PriorityScheduler, tick: u32, duels: u64) -> List[RefRank] {
+    let mut ranks: List[RefRank] = list.with_capacity(sched.max_entities)
+    for i in 1u64 .. sched.max_entities {
+        let slot = option.unwrap(columns.get(sched.slots, i))
+        let age = tick - slot.last_sent_tick
+        let duel = i <= duels
+        let (tier, score) = if age >= sched.max_age_ticks {
+            (0u8, age)
+        } else if duel {
+            (1u8, priority.duel_rank_score(0.0f32, 1.0f32, true, false))
+        } else {
+            let delta = priority.compute_delta_priority(
+                0.0f32,
+                1.0f32,
+                0.0f32,
+                age,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            (2u8, int.saturating_add(slot.accum_prio, delta))
+        }
+        let rank = priority.RankedEntity(score, entity_id: int.narrow(i), is_duel: duel)
+        list.push(mut ranks, RefRank(tier, rank))
+    }
+    list.sort(
+        mut ranks,
+        fn(a: RefRank, b: RefRank) -> Order {
+            if a.tier != b.tier {
+                order.compare(a.tier, b.tier)
+            } else if a.rank.score != b.rank.score {
+                order.compare(b.rank.score, a.rank.score)
+            } else {
+                order.compare(a.rank.entity_id, b.rank.entity_id)
+            }
+        },
+    )
+    take ranks
+}
+
+/// Exercise every cut through a full accumulator, mixed tiers, a full aged
+/// tier, and the next tick after sparse sends, all on the same scratch.
+@test
+fn law_snapshot_rank_every_prefix_matches_full_order() -> Result[(), ()] {
+    let mut cfg = test_config_254()
+    cfg.duel_set_max = 4u64
+    cfg.max_datagram_bytes = 1600u64
+    let mut sched = result
+        .unwrap(priority.new_priority_scheduler(cfg, types.ViewerSlice(start: 0u64, end: 1u64)))
+    let mut member = priority.empty_kinematics()
+    member.active = true
+    let mut ks: List[priority.EntityKinematics] = list.with_capacity(cfg.max_entities)
+    list.fill(mut ks, cfg.max_entities, member)
+    let vis: List[u64] = list.new()
+    let max_cap = sched.max_per_pkt
+    for cap in 0u64 ..= max_cap {
+        sched.max_per_pkt = cap
+        for i in 1u64 .. cfg.max_entities {
+            let mut slot = priority.empty_viewer_entity_slot()
+            slot.last_sent_tick = 100u32 - int.narrow((i * 7u64) % 16u64)
+            slot.last_sent_valid = 1u8
+            slot.flags = types.SLOT_IN_SCOPE
+            slot.accum_prio = int.narrow((i * 13u64) % 23u64 * 10000u64)
+            let _ = columns.set(mut sched.slots, i, slot)
+        }
+        for tick in [100u32, 120u32, 151u32, 152u32] {
+            let enemies = tick == 120u32 || tick == 151u32
+            for i in 1u64 ..= 8u64 {
+                ks[i].team = if enemies {
+                    1u8
+                } else {
+                    0u8
+                }
+            }
+            let duels = if enemies {
+                cfg.duel_set_max
+            } else {
+                0u64
+            }
+            let expected = reference_ranks(sched, tick, duels)
+            let (n, d) = result.unwrap(
+                bound bytes 0 {
+                    priority.schedule_viewer_tick(
+                        mut sched,
+                        0u16,
+                        tick,
+                        ks,
+                        vis,
+                        false,
+                        cfg.max_entities,
+                    )
+                },
+            )
+            assert(n == order.min(cap, list.len(expected)) && d == duels)
+            let mut aged = 0u64
+            for i in 0u64 .. list.len(expected) {
+                let entry = expected[i]
+                let id: u64 = int.widen(entry.rank.entity_id)
+                let mark = if !entry.rank.is_duel {
+                    0u8
+                } else if entry.tier == 0u8 {
+                    2u8
+                } else {
+                    1u8
+                }
+                assert(sched.scratch_duel_marks[id] == mark)
+                if i < n {
+                    assert(sched.scratch_selected[i] == entry.rank)
+                    if entry.tier == 0u8 {
+                        aged += 1u64
+                    }
+                    if i % 3u64 == 0u64 {
+                        priority.mark_entity_sent(mut sched, 0u16, entry.rank.entity_id, tick)
+                    }
+                }
+            }
+            assert(sched.aged_selected == aged)
+        }
+    }
+    Ok(())
+}
+
 /// Rank a full match with overlapping duel and age tiers, then fill the packet
 /// with accumulator candidates. Every tied entity keeps its ascending ID order.
 @test

@@ -4,6 +4,7 @@ pkg_v1.Package(
     min_hirsel: "0.6.0",
     charge: ChargeV1,
     build: Some(Build(root_limit: Some(1073741824))),
+    program: Some(Program(grants: Some([Clock, Stdout]))),
     sources: [("netcode_bench.hirsel", "main")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),

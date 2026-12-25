@@ -86,7 +86,110 @@ fn report(out: Stdout, label: String, mut times: List[u64]) waits {
     write_line(out, "\(label): ticks=\(n) median=\(median)us p99=\(p99)us\n")
 }
 
-pub fn main(clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+/// Two opposing teams, 16 duel slots and a 30-tick age bound. Consume the entire
+/// requested order, then model 32 successful sends per viewer for next-tick feedback.
+fn bench_schedule(out: Stdout, capacity: u64, ticks: u32) waits {
+    let mut cfg = config()
+    cfg.max_entities = 254u64
+    cfg.tick_hz = 120u32
+    cfg.max_datagram_bytes = 1600u64
+    let mut sched = result
+        .unwrap(netcode.priority.new_priority_scheduler(
+        cfg,
+        netcode.types.ViewerSlice(start: 0u64, end: cfg.max_entities),
+    ))
+    sched.max_per_pkt = capacity
+    let mut rng = std.rand.new(254u64, 1u64)
+    let mut ks: List[netcode.priority.EntityKinematics] = list.with_capacity(cfg.max_entities)
+    for i in 0u64 .. cfg.max_entities {
+        let mut k = netcode.priority.empty_kinematics()
+        k.active = true
+        k.team = int.truncate(i & 1u64)
+        k.squad = int.truncate((i >> 2u64) & 7u64)
+        let x: f32 = float.from_int(std.rand.below(mut rng, 2000u64))
+        let z: f32 = float.from_int(std.rand.below(mut rng, 5200u64))
+        let angle: f32 = float.from_int(std.rand.below(mut rng, 1200u64))
+        let (s, c) = std.float.sin_cos_f32(angle * 0.001f32 - 0.6f32)
+        k.pos_x = (
+            if k.team == 0u8 {
+                6.0f32
+            } else {
+                38.0f32
+            }
+        )
+            + x * 0.01f32
+        k.pos_z = 6.0f32 + z * 0.01f32
+        k.look_x = if k.team == 0u8 {
+            c
+        } else {
+            -c
+        }
+        k.look_z = s
+        k.vel_x = 4.0f32 * k.look_x
+        k.vel_z = 4.0f32 * k.look_z
+        list.push(mut ks, k)
+    }
+    let vis: List[u64] = list.new()
+    let mut digest = 0u64
+    let mut aged = 0u64
+    for tick in 1u32 ..= ticks {
+        let t: u64 = int.widen(tick)
+        for i in 0u64 .. cfg.max_entities {
+            ks[i].pos_x += ks[i].vel_x / 120.0f32
+            ks[i].pos_z += ks[i].vel_z / 120.0f32
+            ks[i].fired_or_damaged = (t + i) % 5u64 == 0u64
+        }
+        for i in 0u64 .. cfg.max_entities {
+            let viewer: u16 = int.narrow(i)
+            let (
+                n,
+                duel,
+            ) = netcode.priority.schedule_viewer_tick(
+                mut sched,
+                viewer,
+                tick,
+                ks,
+                vis,
+                false,
+                cfg.max_entities,
+            )
+            assert(n == capacity && duel == cfg.duel_set_max)
+            aged += sched.aged_selected
+            for j in 0u64 .. n {
+                let rank = sched.scratch_selected[j]
+                let score: u64 = int.widen(rank.score)
+                let id: u64 = int.widen(rank.entity_id)
+                digest = int.wrapping_mul(digest, 1000003u64) ^ (score << 16u64) ^ id
+                if j < 32u64 {
+                    netcode.priority.mark_entity_sent(mut sched, viewer, rank.entity_id, tick)
+                }
+            }
+        }
+    }
+    write_line(out, "capacity=\(capacity) ticks=\(ticks) aged=\(aged) digest=\(digest)\n")
+}
+
+fn schedule_args(argv: Args) -> Option[(u64, u32)] {
+    if args.len(argv) != 3u64 || args.get(argv, 0u64)? != "--schedule" {
+        return None
+    }
+    let capacity: u64 = result.ok(int.parse(args.get(argv, 1u64)?))?
+    let ticks: u32 = result.ok(int.parse(args.get(argv, 2u64)?))?
+    if capacity > 253u64 {
+        return None
+    }
+    Some((capacity, ticks))
+}
+
+pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Some((capacity, ticks)) = schedule_args(argv) {
+        bench_schedule(out, capacity, ticks)
+        return Ok(())
+    }
+    if args.len(argv) != 0u64 {
+        write_line(out, "usage: netcode_bench [--schedule CAPACITY(0..253) TICKS]\n")
+        return Error(Exit(status: 2u8))
+    }
     let cfg = config()
     let mut srv = result
         .unwrap(netcode.transport.new_net_server(

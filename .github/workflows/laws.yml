@@ -74,6 +74,7 @@ jobs:
         hirsel.ai/netcode@2/laws/law_server_rtt_uses_confirmed_peer_sends
         hirsel.ai/netcode@2/laws/law_single_pass_snapshot_matches_reference_greedy
         hirsel.ai/netcode@2/laws/law_siphash_matches_openssl
+        hirsel.ai/netcode@2/laws/law_snapshot_rank_every_prefix_matches_full_order
         hirsel.ai/netcode@2/laws/law_snapshot_rank_tiers_preserve_exact_prefix
         hirsel.ai/netcode@2/laws/law_snapshot_trailer_mandatory_prefix_error_preserves_send_state
         hirsel.ai/netcode@2/laws/law_snapshot_trailer_wire_and_token_accounting
