@@ -66,7 +66,7 @@ pub type FowUnitHandle {
     vis_latest: Latest[netcode.fow.VisMatrix]
 }
 
-/// Spawn the Fog of War worker in a separate unit (`task.spawn_unit`), wired to read
+/// Spawn the Fog of War worker in a separate unit (`task.try_spawn_unit`), wired to read
 /// the world through `Latest[FowWorldSnapshot]` and publish results to `Latest[netcode.fow.VisMatrix]`.
 pub fn spawn_fow_unit(
     tasks: Tasks,
@@ -80,7 +80,7 @@ pub fn spawn_fow_unit(
     ] = conn.new(1u64, bytes 4096)
     let (take ready_tx, take ready_rx) = ready_res?
     let arg = FowWorkerArg(cfg, ready: take ready_tx)
-    let unit_task = match task.spawn_unit(tasks, bytes 67108864, take arg, fow_unit_main) {
+    let unit_task = match task.try_spawn_unit(tasks, bytes 67108864, take arg, fow_unit_main) {
         Ok(take t) => take t,
         Error((cap, _)) => return Error(cap)
     }
