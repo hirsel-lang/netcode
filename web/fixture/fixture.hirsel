@@ -41,14 +41,6 @@ fn pattern(seq: u32, j: u64) -> u8 {
     int.truncate((s * 31 + j * 7) & 255)
 }
 
-fn seq_of(d: View[List[u8]]) -> u32 {
-    let b0: u32 = int.widen(d[0])
-    let b1: u32 = int.widen(d[1])
-    let b2: u32 = int.widen(d[2])
-    let b3: u32 = int.widen(d[3])
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-}
-
 /// Queue the datagrams the pump read since the last call. Returns how many were queued.
 pub fn inbound(mut f: Fixture, now_us: u64, packed: Bytes) -> u64 {
     netcode.datagram.offer_packed(mut f.inbox, packed, now_us * 1000)
@@ -64,7 +56,7 @@ pub fn tick(mut f: Fixture, now_us: u64, send: u32) -> Bytes {
         if list.len(d) != PAYLOAD {
             f.short += 1
         } else {
-            let seq = seq_of(d)
+            let seq: u32 = list.word_le(d, 0)
             let mut intact = d[4] == TO_BROWSER
             for j in 5u64 .. PAYLOAD {
                 intact = intact && d[j] == pattern(seq, j)
@@ -79,10 +71,7 @@ pub fn tick(mut f: Fixture, now_us: u64, send: u32) -> Bytes {
     netcode.datagram.clear(mut f.out)
     for _ in 0u32 .. send {
         let seq = f.next_seq
-        f.frame[0] = int.truncate(seq & 255)
-        f.frame[1] = int.truncate((seq >> 8) & 255)
-        f.frame[2] = int.truncate((seq >> 16) & 255)
-        f.frame[3] = int.truncate(seq >> 24)
+        list.set_word_le(mut f.frame, 0, seq)
         f.frame[4] = TO_NATIVE
         for j in 5u64 .. PAYLOAD {
             f.frame[j] = pattern(seq, j)

@@ -186,17 +186,12 @@ pub fn encode_challenge_request(
     mut out: Bytes,
     client_nonce: u64,
 ) -> Result[u64, types.WireError] noalloc {
-    if list.capacity(out) - list.len(out) < types.CHALLENGE_PAD_BYTES {
+    let start = list.len(out)
+    if !list.fill_within(mut out, types.CHALLENGE_PAD_BYTES, 0u8) {
         return Error(Overflow)
     }
-    let _ = list.push_within(mut out, types.PKT_CHALLENGE_REQ)
-    for shift in 0u64 .. 8u64 {
-        let _ = list.push_within(mut out, int.truncate((client_nonce >> (shift * 8u64)) & 255u64))
-    }
-    let pad = types.CHALLENGE_PAD_BYTES - 9u64
-    for _ in 0u64 .. pad {
-        let _ = list.push_within(mut out, 0u8)
-    }
+    out[start] = types.PKT_CHALLENGE_REQ
+    list.set_word_le(mut out, start + 1, client_nonce)
     Ok(types.CHALLENGE_PAD_BYTES)
 }
 
@@ -215,16 +210,13 @@ pub fn encode_challenge_response(
     client_nonce: u64,
     cookie: u64,
 ) -> Result[u64, types.WireError] noalloc {
-    if list.capacity(out) - list.len(out) < 17u64 {
+    let start = list.len(out)
+    if !list.fill_within(mut out, 17u64, 0u8) {
         return Error(Overflow)
     }
-    let _ = list.push_within(mut out, types.PKT_CHALLENGE_RESP)
-    for s in 0u64 .. 8u64 {
-        let _ = list.push_within(mut out, int.truncate((client_nonce >> (s * 8u64)) & 255u64))
-    }
-    for s in 0u64 .. 8u64 {
-        let _ = list.push_within(mut out, int.truncate((cookie >> (s * 8u64)) & 255u64))
-    }
+    out[start] = types.PKT_CHALLENGE_RESP
+    list.set_word_le(mut out, start + 1, client_nonce)
+    list.set_word_le(mut out, start + 9, cookie)
     Ok(17u64)
 }
 
@@ -305,16 +297,13 @@ pub fn write_outer_header(
     mut out: Bytes,
     hdr: types.PacketOuterHeader,
 ) -> Result[(), types.WireError] noalloc {
-    if list.capacity(out) - list.len(out) < types.OUTER_HEADER_BYTES {
+    let start = list.len(out)
+    if !list.fill_within(mut out, types.OUTER_HEADER_BYTES, 0u8) {
         return Error(Overflow)
     }
-    let _ = list.push_within(mut out, hdr.pkt_type)
-    let _ = list.push_within(mut out, int.truncate(hdr.conn_id & 255u16))
-    let _ = list.push_within(mut out, int.truncate((hdr.conn_id >> 8u16) & 255u16))
-    let _ = list.push_within(mut out, int.truncate(hdr.pkt_seq & 255u32))
-    let _ = list.push_within(mut out, int.truncate((hdr.pkt_seq >> 8u32) & 255u32))
-    let _ = list.push_within(mut out, int.truncate((hdr.pkt_seq >> 16u32) & 255u32))
-    let _ = list.push_within(mut out, int.truncate((hdr.pkt_seq >> 24u32) & 255u32))
+    out[start] = hdr.pkt_type
+    list.set_word_le(mut out, start + 1, hdr.conn_id)
+    list.set_word_le(mut out, start + 3, hdr.pkt_seq)
     Ok(())
 }
 

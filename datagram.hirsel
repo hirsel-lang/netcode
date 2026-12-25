@@ -303,11 +303,7 @@ pub fn offer_packed(mut q: Queue, packed: Bytes, now_ns: u64) -> u64 {
             q.counters.truncated += 1
             return n
         }
-        let b0: u64 = int.widen(packed[at])
-        let b1: u64 = int.widen(packed[at + 1])
-        let b2: u64 = int.widen(packed[at + 2])
-        let b3: u64 = int.widen(packed[at + 3])
-        let len = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        let len: u64 = int.widen((list.word_le(packed, at) : u32))
         at += 4
         if len > total - at {
             q.counters.truncated += 1
@@ -336,10 +332,7 @@ pub fn pack(b: Batch, mut out: Bytes) -> bool {
     let mut at = start
     for i in 0u64 .. list.len(b.items) {
         let Item(at: from, len, ..) = b.items[i]
-        out[at] = int.truncate(len & 255)
-        out[at + 1] = int.truncate((len >> 8) & 255)
-        out[at + 2] = int.truncate((len >> 16) & 255)
-        out[at + 3] = int.truncate((len >> 24) & 255)
+        list.set_word_le(mut out, at, (int.truncate(len) : u32))
         list.copy_from_slice(mut out, at + 4, list.slice(b.data, from, from + len))
         at += 4 + len
     }

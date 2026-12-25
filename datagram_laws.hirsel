@@ -245,13 +245,8 @@ fn law_datagram_full_size_edges() -> Result[(), ()] {
 }
 
 fn record(mut out: Bytes, declared: u64, body: Bytes) {
-    list.push(mut out, int.truncate(declared & 255))
-    list.push(mut out, int.truncate((declared >> 8) & 255))
-    list.push(mut out, int.truncate((declared >> 16) & 255))
-    list.push(mut out, int.truncate((declared >> 24) & 255))
-    for b in body {
-        list.push(mut out, b)
-    }
+    list.put_word_le(mut out, (int.truncate(declared) : u32))
+    list.append(mut out, body)
 }
 
 /// Packed boundary law with hand-built bytes: records of 1,200 bytes (length 0xB0 0x04), 0 bytes
