@@ -165,16 +165,17 @@ pub fn ingest_bundle(
     let end_tick = bundle.end_tick
     let past_u32: u32 = int.truncate(types.MAX_INPUT_PAST_TICKS)
     let look_u32: u32 = int.truncate(types.MAX_INPUT_LOOKAHEAD_TICKS)
-    // Before the first accepted bundle the client has not synchronized its tick yet.
-    ring.late_ticks = if ring.has_received && types.tick_after(server_tick, end_tick) {
-        int.wrapping_sub(server_tick, end_tick)
-    } else {
-        0u32
-    }
-    if int.wrapping_sub(end_tick, server_tick) > look_u32
-        && int.wrapping_sub(server_tick, end_tick) > past_u32 {
+    let ahead = int.wrapping_sub(end_tick, server_tick)
+    let behind = int.wrapping_sub(server_tick, end_tick)
+    if ahead >= look_u32 && behind >= past_u32 {
         ring.total_rejected += 1u64
         return Error(LookaheadRejected)
+    }
+    // Before the first accepted bundle the client has not synchronized its tick yet.
+    ring.late_ticks = if ring.has_received && types.tick_after(server_tick, end_tick) {
+        behind
+    } else {
+        0u32
     }
     let mut inserted: u64 = 0
     for i in 0u64 .. count {
@@ -182,10 +183,18 @@ pub fn ingest_bundle(
         if ring.has_consumed && !types.tick_after(t, ring.last_consumed_tick) {
             continue
         }
+        if types.tick_after(server_tick, t) && int.wrapping_sub(server_tick, t) >= past_u32 {
+            continue
+        }
         let t64: u64 = int.widen(t)
         let idx: u64 = t64 & types.RING_MASK
-        if ring.present[idx] && ring.cmds[idx].tick == t {
-            continue
+        if ring.present[idx] {
+            let prev_t = ring.cmds[idx].tick
+            if prev_t == t
+                || types.tick_after(prev_t, t)
+                || !types.tick_after(server_tick, prev_t) {
+                continue
+            }
         }
         let mut cmd = bundle.cmds[i]
         cmd.tick = t

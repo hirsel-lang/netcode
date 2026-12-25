@@ -276,6 +276,9 @@ pub fn replay_advance(mut rp: ReplayProtector, seq: u64) noalloc {
             }
         }
         rp.most_recent = seq
+    } else if rp.most_recent >= types.SEQ_REPLAY_WINDOW
+        && seq <= rp.most_recent - types.SEQ_REPLAY_WINDOW {
+        return
     }
     rp.ring[seq & 255u64] = seq
 }
@@ -284,9 +287,11 @@ pub fn expand_seq_u32(expected: u64, wire_seq: u32) -> u64 noalloc {
     let w: u64 = int.widen(wire_seq)
     let hi: u64 = expected & ~4294967295u64
     let cand = hi | w
-    if cand + 2147483648u64 < expected {
+    if cand < expected
+        && expected - cand > 2147483648u64
+        && cand <= 0xFFFF_FFFF_FFFF_FFFFu64 - 4294967296u64 {
         cand + 4294967296u64
-    } else if cand > expected + 2147483648u64 && hi >= 4294967296u64 {
+    } else if cand > expected && cand - expected > 2147483648u64 && hi >= 4294967296u64 {
         cand - 4294967296u64
     } else {
         cand
@@ -561,7 +566,11 @@ pub fn write_input_bundle(
     write_sym(mut w, nacks, m_u5(types.MODEL_CH_COUNT))?
     let eid_m = m_entity_id(max_entities)
     for ni in 0u64 .. nacks {
-        write_sym(mut w, int.widen(b.nack_ids[ni]), eid_m)?
+        let nid: u64 = int.widen(b.nack_ids[ni])
+        if nid >= max_entities {
+            return Error(InvalidValue)
+        }
+        write_sym(mut w, nid, eid_m)?
     }
     let c0 = b.cmds[0]
     write_sym(mut w, int.widen(c0.yaw_q16), m_u16(types.MODEL_YAW_U16))?
@@ -696,7 +705,11 @@ pub fn read_input_bundle(
     b.nack_count = int.truncate(nacks)
     let eid_m = m_entity_id(max_entities)
     for ni in 0u64 .. nacks {
-        b.nack_ids[ni] = int.truncate(read_sym(mut r, eid_m)?)
+        let nid = read_sym(mut r, eid_m)?
+        if nid >= max_entities {
+            return Error(InvalidValue)
+        }
+        b.nack_ids[ni] = int.truncate(nid)
     }
     let mut c0 = types.empty_input_cmd(b.end_tick)
     c0.yaw_q16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_U16))?)
@@ -776,13 +789,14 @@ pub fn write_own_player_state(
     write_sym_i32(mut w, int.widen(own.vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
     write_sym_i32(mut w, int.widen(own.vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
     write_sym(mut w, int.widen(own.stance_flags), m_u16(types.MODEL_OWN_FLAGS))?
-    write_sym(mut w, int.widen(own.vehicle_id & 1023u16), m_u10(types.MODEL_VEHICLE_SEAT))?
+    let veh_id = own.vehicle_id & 1023u16
+    write_sym(mut w, int.widen(veh_id), m_u10(types.MODEL_VEHICLE_SEAT))?
     write_sym(mut w, int.widen(own.seat_idx & 15u8), m_u4(types.MODEL_VEHICLE_SEAT))?
     write_sym(mut w, int.widen(own.health), m_u8(types.MODEL_ANIM_STANCE_HEALTH))?
     write_sym(mut w, int.widen(own.ammo & 1023u16), m_u10(types.MODEL_AMMO_COOLDOWN))?
     write_sym(mut w, int.widen(own.fire_cooldown_ticks & 63u8), m_u6(types.MODEL_AMMO_COOLDOWN))?
     write_sym(mut w, int.widen(own.teleport_seq), m_u8(types.MODEL_OWN_FLAGS))?
-    if own.vehicle_id != 0u16 {
+    if veh_id != 0u16 {
         write_sym_i32(mut w, own.veh_pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
         write_sym_i32(mut w, own.veh_pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
         write_sym_i32(mut w, own.veh_pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
@@ -837,8 +851,12 @@ pub fn write_entity_record(
     cur: types.NetEntityState,
     base: types.NetEntityState,
 ) -> Result[(), types.WireError] {
-    write_sym(mut w, int.widen(entity_id), m_entity_id(max_entities))?
-    write_sym(mut w, int.widen(delta_mode & 3u8), m_u2(types.MODEL_DELTA_MODE))?
+    let eid64: u64 = int.widen(entity_id)
+    if eid64 >= max_entities || delta_mode > 3u8 {
+        return Error(InvalidValue)
+    }
+    write_sym(mut w, eid64, m_entity_id(max_entities))?
+    write_sym(mut w, int.widen(delta_mode), m_u2(types.MODEL_DELTA_MODE))?
     if delta_mode == types.DELTA_REMOVE {
         return Ok(())
     }
@@ -1204,7 +1222,11 @@ pub fn new_block_reassembler() -> BlockReassembler noalloc {
 }
 
 pub fn ingest_block_fragment(mut re: BlockReassembler, frag: types.BlockFragment) -> bool noalloc {
-    if frag.frag_count == 0u8 || frag.frag_count > 16u8 || frag.frag_idx >= frag.frag_count {
+    let plen: u64 = int.widen(frag.payload_len)
+    if frag.frag_count == 0u8
+        || frag.frag_count > 16u8
+        || frag.frag_idx >= frag.frag_count
+        || plen > types.CH1_FRAG_MAX_BYTES {
         return false
     }
     if re.expected_frags == 0u8 || re.active_block_id != frag.block_id {
@@ -1219,9 +1241,8 @@ pub fn ingest_block_fragment(mut re: BlockReassembler, frag: types.BlockFragment
     }
     let fi64: u64 = int.widen(frag.frag_idx)
     let off = fi64 * types.CH1_FRAG_MAX_BYTES
-    let plen: u64 = int.widen(frag.payload_len)
     let bit = 1u64 << fi64
-    if (re.received_mask & bit) != 0u64 || plen > types.CH1_FRAG_MAX_BYTES {
+    if (re.received_mask & bit) != 0u64 {
         return false
     }
     for i in 0u64 .. plen {

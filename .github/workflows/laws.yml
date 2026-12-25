@@ -47,6 +47,12 @@ jobs:
         hirsel.ai/netcode@2/laws/law_external_predictor_runs_once_per_tick
         hirsel.ai/netcode@2/laws/law_fow_accuracy_and_gating
         hirsel.ai/netcode@2/laws/law_fow_step_zero_alloc
+        hirsel.ai/netcode@2/laws/law_fuzz_admission_cookie_and_replay_security
+        hirsel.ai/netcode@2/laws/law_fuzz_datagram_batch_queue_and_packed_adversarial
+        hirsel.ai/netcode@2/laws/law_fuzz_fow_visibility_and_persistence_boundaries
+        hirsel.ai/netcode@2/laws/law_fuzz_input_predict_lagcomp_clock_adversarial
+        hirsel.ai/netcode@2/laws/law_fuzz_snapshot_baseline_priority_and_reassembly_state_machine
+        hirsel.ai/netcode@2/laws/law_fuzz_untrusted_wire_parsers_and_canonical_roundtrip
         hirsel.ai/netcode@2/laws/law_ggpo_delayed_checkpoint
         hirsel.ai/netcode@2/laws/law_hard_age_bound_under_max_boost
         hirsel.ai/netcode@2/laws/law_impaired_session_across_tick_wrap
@@ -81,8 +87,10 @@ jobs:
         hirsel.ai/netcode@2/laws/law_zero_alloc_hot_loop
         hirsel.ai/netcode@2/laws/law_zero_starvation_and_duel_set_rewind
         hirsel.ai/netcode_io@2/laws/law_fow_unit_matches_inline_engine
+        hirsel.ai/netcode_io@2/laws/law_fuzz_udp_batch_refusals_and_peer_isolation
         hirsel.ai/netcode_io@2/laws/law_udp_batch_moves_whole_datagrams_from_the_peer
         hirsel.ai/netcode_io@2/laws/law_udp_send_marks_and_refuses_before_sending
+        hirsel.ai/netcode_session@1/laws/law_fuzz_imported_packet_keys_policy_length_tamper_and_wrap
         hirsel.ai/netcode_session@1/laws/law_imported_packet_keys_match_independent_tls13_vectors
         hirsel.ai/netcode_session@1/laws/law_imported_packet_keys_refuse_policy_length_and_reissue
 

@@ -107,14 +107,12 @@ pub fn pitch_q16_to_rad(pitch_q16: i16) -> f32 noalloc {
 }
 
 pub fn rad_to_yaw_q16(rad: f32) -> u16 noalloc {
-    let mut r = float.widen(rad)
-    while float.lt(r, 0.0f64) {
-        r = r + TWO_PI_F64
+    let r = float.widen(rad)
+    if float.is_nan(r) || float.is_infinite(r) {
+        return 0u16
     }
-    while float.ge(r, TWO_PI_F64) {
-        r = r - TWO_PI_F64
-    }
-    let res: Result[u64, FloatError] = float.to_int(float.round((r / TWO_PI_F64) * 65536.0))
+    let norm = r - float.floor(r / TWO_PI_F64) * TWO_PI_F64
+    let res: Result[u64, FloatError] = float.to_int(float.round((norm / TWO_PI_F64) * 65536.0))
     match res {
         Ok(v) => int.truncate(v & 65535u64),
         Error(_) => 0u16
@@ -123,7 +121,7 @@ pub fn rad_to_yaw_q16(rad: f32) -> u16 noalloc {
 
 pub fn rad_to_pitch_q16(rad: f32) -> i16 noalloc {
     let r = float.widen(rad)
-    if !float.eq(r, r) {
+    if float.is_nan(r) {
         return 0i16
     }
     let scaled = float.round((r / (PI_F64 * 0.5)) * 32768.0)
@@ -135,14 +133,12 @@ pub fn rad_to_pitch_q16(rad: f32) -> i16 noalloc {
 }
 
 pub fn angle_diff_rad(from_rad: f32, target_rad: f32) -> f32 noalloc {
-    let mut d = float.widen(target_rad) - float.widen(from_rad)
-    while float.gt(d, PI_F64) {
-        d = d - TWO_PI_F64
+    let d = float.widen(target_rad) - float.widen(from_rad)
+    if float.is_nan(d) || float.is_infinite(d) {
+        return 0.0f32
     }
-    while float.lt(d, -PI_F64) {
-        d = d + TWO_PI_F64
-    }
-    float.narrow(d)
+    let wrapped = d - float.floor((d + PI_F64) / TWO_PI_F64) * TWO_PI_F64
+    float.narrow(float.clamp(wrapped, -PI_F64, PI_F64))
 }
 
 fn f32_from_i32_mm(v: i32) -> f32 noalloc {
@@ -815,7 +811,7 @@ pub fn sample_remote_pose_bounded(
     max_before_ticks: Option[f64],
     max_after_ticks: Option[f64],
 ) -> Option[RemotePoseSample] noalloc {
-    if buf.count == 0u8 {
+    if buf.count == 0u8 || float.is_nan(server_est_tick) || float.is_infinite(server_est_tick) {
         return None
     }
     let count: u64 = int.widen(buf.count)

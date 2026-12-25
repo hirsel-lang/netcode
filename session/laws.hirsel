@@ -144,3 +144,308 @@ fn law_imported_packet_keys_refuse_policy_length_and_reissue() -> Result[(), ()]
         _ => Error(())
     }
 }
+
+fn splitmix_next(mut state: u64) -> u64 {
+    state = int.wrapping_add(state, 0x9E37_79B9_7F4A_7C15u64)
+    let mut z = state
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xBF58_476D_1CE4_E5B9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+fn fill_secret_bytes(mut state: u64, len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    for _ in 0u64 .. len {
+        let w = splitmix_next(mut state)
+        list.push(mut out, int.truncate(w))
+    }
+    out
+}
+
+/// Class 2 (netcode_session) — Adversarial fuzz over imported packet-key lengths (0..=64),
+/// policy labels, spent-secret reissue (both send and receive aliases), cross-session key
+/// isolation, direction confusion, sequence wraparound across u32::MAX, out-of-order delivery,
+/// and per-byte bit-flip/truncation tamper preserving replay state.
+@test
+fn law_fuzz_imported_packet_keys_policy_length_tamper_and_wrap() -> Result[(), ()] {
+    let mut st = 0x5E55_10AA_BBCC_0001u64
+    let good_tx = fill_secret_bytes(mut st, 32u64)
+    let good_rx = fill_secret_bytes(mut st, 32u64)
+
+    // 1. Every wrong secret length in 0..=64 (excluding 32) must be rejected for send & receive.
+    for len in 0u64 ..= 64u64 {
+        if len == 32u64 {
+            continue
+        }
+        let bad_mat = fill_secret_bytes(mut st, len)
+        match keys.import_packet_keys(
+            traffic_secret(bad_mat, "traffic_import(send)"),
+            traffic_secret(good_rx, "traffic_import(receive)"),
+        ) {
+            Error(Invalid) => {},
+            Error(Denied) => {},
+            _ => fail("invalid send secret length accepted")
+        }
+        match keys.import_packet_keys(
+            traffic_secret(good_tx, "traffic_import(send)"),
+            traffic_secret(bad_mat, "traffic_import(receive)"),
+        ) {
+            Error(Invalid) => {},
+            Error(Denied) => {},
+            _ => fail("invalid receive secret length accepted")
+        }
+    }
+
+    // 2. Wrong policy labels must be rejected in both positions.
+    for bad_use in ["mac", "traffic_import(receive)"] {
+        match keys.import_packet_keys(
+            traffic_secret(good_tx, bad_use),
+            traffic_secret(good_rx, "traffic_import(receive)"),
+        ) {
+            Error(Denied) => {},
+            Error(Invalid) => {},
+            _ => fail("wrong send policy label accepted")
+        }
+    }
+    for bad_use in ["mac", "traffic_import(send)"] {
+        match keys.import_packet_keys(
+            traffic_secret(good_tx, "traffic_import(send)"),
+            traffic_secret(good_rx, bad_use),
+        ) {
+            Error(Denied) => {},
+            Error(Invalid) => {},
+            _ => fail("wrong receive policy label accepted")
+        }
+    }
+    // Malformed / unknown use strings must be rejected by secret.seal itself.
+    for malformed_use in [
+        "",
+        "traffic_import(both)",
+        "traffic_import(send) ",
+        "traffic_import(receive) ",
+    ] {
+        let copied: Bytes = clone(good_tx)
+        assert(result.is_err(secret.seal(take copied, malformed_use)))
+    }
+
+    // 3. Reissue of spent receive secret must also return Error(Spent).
+    let recv_s = traffic_secret(good_rx, "traffic_import(receive)")
+    let recv_alias = secret.share(recv_s)
+    let _ = result
+        .unwrap(keys.import_packet_keys(
+        traffic_secret(good_tx, "traffic_import(send)"),
+        take recv_s,
+    ))
+    match keys.import_packet_keys(
+        traffic_secret(good_tx, "traffic_import(send)"),
+        take recv_alias,
+    ) {
+        Error(Spent) => {},
+        _ => fail("reissued spent receive secret was not refused")
+    }
+
+    // 4. Multi-session isolation, direction confusion, u32::MAX sequence wraparound, out-of-order
+    //    delivery, and exhaustive per-byte tamper + truncation preserving replay window.
+    for sess in 0u64 .. 8u64 {
+        let c2s = fill_secret_bytes(mut st, 32u64)
+        let s2c = fill_secret_bytes(mut st, 32u64)
+        let alt = fill_secret_bytes(mut st, 32u64)
+        let (
+            take cs_r,
+            take co,
+        ) = result
+            .unwrap(keys.import_packet_keys(
+            traffic_secret(c2s, "traffic_import(send)"),
+            traffic_secret(s2c, "traffic_import(receive)"),
+        ))
+        let (
+            take ss_r,
+            take so,
+        ) = result
+            .unwrap(keys.import_packet_keys(
+            traffic_secret(s2c, "traffic_import(send)"),
+            traffic_secret(c2s, "traffic_import(receive)"),
+        ))
+        let (
+            _,
+            take wrong_o,
+        ) = result
+            .unwrap(keys.import_packet_keys(
+            traffic_secret(alt, "traffic_import(send)"),
+            traffic_secret(alt, "traffic_import(receive)"),
+        ))
+        let mut cs = take cs_r
+        let mut ss = take ss_r
+        let mut s_rp = netcode.wire.new_replay_protector()
+        let mut c_rp = netcode.wire.new_replay_protector()
+        let mut wire_buf: Bytes = list.with_capacity(1200u64)
+        let mut plain_out: Bytes = list.with_capacity(1200u64)
+
+        // Seal a window crossing u32::MAX -> 0 (0xFFFF_FFFA .. 0x1_0000_0005), deliver out of order!
+        // First advance both sides near the u32 wrap boundary with an authentic pre-wrap packet.
+        let base_seq: u64 = 0xFFFF_FFFAu64 + sess * 0x1_0000_0000u64
+        let seed_seq = base_seq - 1u64
+        let seed_hdr = netcode.types.PacketOuterHeader(
+            pkt_type: netcode.types.PKT_INPUT,
+            conn_id: int.truncate(100u64 + sess),
+            pkt_seq: int.truncate(seed_seq),
+        )
+        let _ = result
+            .unwrap(netcode.wire.seal_packet(
+            mut cs,
+            seed_hdr,
+            seed_seq,
+            1200u64,
+            b"seed",
+            b"",
+            mut wire_buf,
+        ))
+        s_rp.most_recent = seed_seq - 1u64
+        s_rp.has_any = true
+        let (
+            sh_got,
+            ss_got,
+        ) = result
+            .unwrap(netcode.wire.open_packet(so, mut s_rp, 1200u64, wire_buf, b"", mut plain_out))
+        assert(sh_got == seed_hdr && ss_got == seed_seq && plain_out == b"seed")
+
+        let mut sealed_pkts: List[Bytes] = list.with_capacity(12u64)
+        let mut payloads: List[Bytes] = list.with_capacity(12u64)
+        let mut seqs: List[u64] = list.with_capacity(12u64)
+        let mut hdrs: List[netcode.types.PacketOuterHeader] = list.with_capacity(12u64)
+        for k in 0u64 .. 12u64 {
+            let seq64 = base_seq + k
+            let hdr = netcode.types.PacketOuterHeader(
+                pkt_type: netcode.types.PKT_INPUT,
+                conn_id: int.truncate(100u64 + sess),
+                pkt_seq: int.truncate(seq64),
+            )
+            let plen = (splitmix_next(mut st) % 96u64) + 1u64
+            let body = fill_secret_bytes(mut st, plen)
+            let _ = result
+                .unwrap(netcode.wire.seal_packet(
+                mut cs,
+                hdr,
+                seq64,
+                1200u64,
+                body,
+                b"",
+                mut wire_buf,
+            ))
+            let saved_pkt = clone(wire_buf)
+            // Sealer must refuse nonce/sequence reuse!
+            assert(
+                netcode.wire.seal_packet(mut cs, hdr, seq64, 1200u64, body, b"", mut wire_buf)
+                    == Error(Overflow),
+            )
+            list.push(mut sealed_pkts, take saved_pkt)
+            list.push(mut payloads, take body)
+            list.push(mut seqs, seq64)
+            list.push(mut hdrs, hdr)
+        }
+
+        // Open in reordered pattern (advance past u32 wrap first, then backfill before & after wrap).
+        let order_arr: Inline[
+            u64,
+            12,
+        ] = [8u64, 0u64, 11u64, 5u64, 2u64, 9u64, 1u64, 7u64, 3u64, 10u64, 4u64, 6u64]
+        for oi in 0u64 .. 12u64 {
+            let idx = order_arr[oi]
+            let pkt = sealed_pkts[idx]
+            let wlen = list.len(pkt)
+            // Direction confusion and cross-session opener must fail without mutating replay.
+            assert(
+                netcode.wire.open_packet(co, mut c_rp, 1200u64, pkt, b"", mut plain_out)
+                    == Error(AuthFailed),
+            )
+            assert(
+                netcode.wire.open_packet(wrong_o, mut c_rp, 1200u64, pkt, b"", mut plain_out)
+                    == Error(AuthFailed),
+            )
+            // Exhaustive single-byte bit-flip tamper across AAD, ciphertext, and tag on first 2 packets.
+            if oi < 2u64 {
+                for pos in 0u64 .. wlen {
+                    let mut bad = clone(pkt)
+                    bad[pos] = bad[pos] ^ 0x01u8
+                    let res = netcode.wire.open_packet(
+                        so,
+                        mut s_rp,
+                        1200u64,
+                        bad,
+                        b"",
+                        mut plain_out,
+                    )
+                    if pos >= 3u64 && pos < 7u64 {
+                        // Flipping pkt_seq may land on a previously-seen or below-window seq.
+                        assert(res == Error(AuthFailed) || res == Error(ReplayRejected))
+                    } else {
+                        assert(res == Error(AuthFailed))
+                    }
+                }
+                // Truncated at boundary lengths must return Truncated or AuthFailed without advancing replay.
+                assert(
+                    netcode.wire.open_packet(
+                        so,
+                        mut s_rp,
+                        1200u64,
+                        list.slice(pkt, 0u64, 6u64),
+                        b"",
+                        mut plain_out,
+                    )
+                        == Error(Truncated),
+                )
+                assert(
+                    netcode.wire.open_packet(
+                        so,
+                        mut s_rp,
+                        1200u64,
+                        list.slice(pkt, 0u64, wlen - 1u64),
+                        b"",
+                        mut plain_out,
+                    )
+                        == Error(AuthFailed),
+                )
+            }
+            // Authentic packet opens cleanly and matches payload & exact expanded 64-bit seq across wrap!
+            let (
+                got_hdr,
+                got_seq,
+            ) = result
+                .unwrap(netcode.wire.open_packet(so, mut s_rp, 1200u64, pkt, b"", mut plain_out))
+            assert(got_hdr == hdrs[idx] && got_seq == seqs[idx] && plain_out == payloads[idx])
+            // Replay of the exact packet must immediately return ReplayRejected.
+            assert(
+                netcode.wire.open_packet(so, mut s_rp, 1200u64, pkt, b"", mut plain_out)
+                    == Error(ReplayRejected),
+            )
+        }
+        // Server->client direction roundtrip also works.
+        let s_hdr = netcode.types.PacketOuterHeader(
+            pkt_type: netcode.types.PKT_SNAPSHOT,
+            conn_id: 1u16,
+            pkt_seq: 1u32,
+        )
+        let _ = result
+            .unwrap(netcode.wire.seal_packet(
+            mut ss,
+            s_hdr,
+            1u64,
+            1200u64,
+            b"server-ok",
+            b"",
+            mut wire_buf,
+        ))
+        let (
+            gh,
+            gs,
+        ) = result
+            .unwrap(netcode.wire.open_packet(co, mut c_rp, 1200u64, wire_buf, b"", mut plain_out))
+        assert(gh == s_hdr && gs == 1u64 && plain_out == b"server-ok")
+        let _ = take cs
+        let _ = take ss
+        let _ = take co
+        let _ = take so
+        let _ = take wrong_o
+    }
+    Ok(())
+}

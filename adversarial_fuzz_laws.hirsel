@@ -1,0 +1,2211 @@
+// Class-level adversarial fuzz, differential, and state-machine laws for hirsel.ai/netcode.
+// Deterministic PCG streams + explicit boundary/regression vectors covering untrusted wire
+// inputs, authentication/admission/replay security, replication/reassembly/FOW state machines,
+// and input/prediction/lag-compensation/clock-sync adversarial edges.
+
+fn fuzz_is_finite_f64(x: f64) -> bool {
+    !float.is_nan(x) && !float.is_infinite(x)
+}
+
+fn fuzz_is_finite_f32(x: f32) -> bool {
+    let w = float.widen(x)
+    !float.is_nan(w) && !float.is_infinite(w)
+}
+
+fn fuzz_random_bytes(mut pcg: std.rand.Pcg, len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    for _ in 0u64 .. len {
+        list.push(mut out, int.truncate(std.rand.next(mut pcg)))
+    }
+    out
+}
+
+fn fuzz_small_cfg() -> types.NetConfig {
+    types.NetConfig(
+        max_entities: 12u64,
+        tick_hz: 60u32,
+        max_datagram_bytes: 1200u64,
+        downlink_bps: 1000000u64,
+        burst_cap_bytes: 6000u64,
+        ch0_budget_bytes: 128u64,
+        ch1_budget_bytes: 256u64,
+        duel_set_max: 4u64,
+        max_rewind_ms: 180u64,
+        fow_hz: 30u32,
+        fow_persist_ms: 200u64,
+        max_age_ticks: 30u32,
+        ch1_queue_capacity: 8u64,
+        control_ring_capacity: 16u64,
+    )
+}
+
+fn fuzz_peer_addr(port: u16) -> Addr {
+    Addr(ip: net.LOCALHOST_V4, port)
+}
+
+type FuzzClientDigest: key {
+    control_head: u64,
+    control_len: u64,
+    control_ring: List[types.ControlEvent],
+    re_active_block_id: u16,
+    re_expected_frags: u8,
+    re_received_mask: u64,
+    re_total_bytes: u32,
+    re_complete: bool,
+    re_buf_head: Inline[u8, 32],
+    ch1_completed: u64,
+    nack_triggers: u64,
+    ack_highest_recv: u32,
+    ack_has_recv: bool,
+    ack_recv_bits: u32,
+    ack_last_recv_ns: u64,
+    last_server_tick: u32,
+    input_last_acked: u32,
+    input_has_acked: bool,
+    baseline_in_scope: List[bool],
+    baseline_latest_ticks: List[u32],
+    baseline_latest_states: List[types.NetEntityState],
+    baseline_nacks: List[u8],
+    remote_counts: List[u8],
+    remote_latest_ticks: List[i64],
+}
+
+fn fuzz_reassembler_eq(a: wire.BlockReassembler, b: wire.BlockReassembler) -> bool {
+    if a.active_block_id != b.active_block_id
+        || a.expected_frags != b.expected_frags
+        || a.received_mask != b.received_mask
+        || a.total_bytes != b.total_bytes
+        || a.complete != b.complete {
+        return false
+    }
+    for i in 0u64 .. 4096u64 {
+        if a.buf[i] != b.buf[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn fuzz_ack_tracker_eq(a: wire.SequenceAckTracker, b: wire.SequenceAckTracker) -> bool {
+    a.highest_recv == b.highest_recv
+        && a.has_recv == b.has_recv
+        && a.recv_bits == b.recv_bits
+        && a.last_recv_ns == b.last_recv_ns
+}
+
+fn fuzz_digest_client(cli: transport.NetClient) -> FuzzClientDigest {
+    let n = cli.config.max_entities
+    let mut in_scope: List[bool] = list.with_capacity(n)
+    let mut latest_ticks: List[u32] = list.with_capacity(n)
+    let mut latest_states: List[types.NetEntityState] = list.with_capacity(n)
+    let mut r_counts: List[u8] = list.with_capacity(n)
+    let mut r_ticks: List[i64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let slot = cli.baselines.entities[i]
+        list.push(mut in_scope, slot.in_scope)
+        list.push(mut latest_ticks, slot.latest_tick)
+        list.push(mut latest_states, slot.latest_state)
+        list.push(mut r_counts, cli.remotes[i].count)
+        list.push(mut r_ticks, cli.remotes[i].ticks[0])
+    }
+    let mut re_head: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        re_head[i] = cli.reassembler.buf[i]
+    }
+    FuzzClientDigest(
+        control_head: cli.control_head,
+        control_len: cli.control_len,
+        control_ring: clone(cli.control_ring),
+        re_active_block_id: cli.reassembler.active_block_id,
+        re_expected_frags: cli.reassembler.expected_frags,
+        re_received_mask: cli.reassembler.received_mask,
+        re_total_bytes: cli.reassembler.total_bytes,
+        re_complete: cli.reassembler.complete,
+        re_buf_head: re_head,
+        ch1_completed: cli.ch1_completed,
+        nack_triggers: cli.nack_triggers,
+        ack_highest_recv: cli.ack_tracker.highest_recv,
+        ack_has_recv: cli.ack_tracker.has_recv,
+        ack_recv_bits: cli.ack_tracker.recv_bits,
+        ack_last_recv_ns: cli.ack_tracker.last_recv_ns,
+        last_server_tick: cli.last_server_tick,
+        input_last_acked: cli.input_ring.last_acked_tick,
+        input_has_acked: cli.input_ring.has_acked,
+        baseline_in_scope: take in_scope,
+        baseline_latest_ticks: take latest_ticks,
+        baseline_latest_states: take latest_states,
+        baseline_nacks: clone(cli.baselines.nack_pending),
+        remote_counts: take r_counts,
+        remote_latest_ticks: take r_ticks,
+    )
+}
+
+fn fuzz_make_frag(block_id: u16, idx: u8, count: u8, plen: u16, seed: u8) -> types.BlockFragment {
+    let mut f = types.empty_block_fragment()
+    f.block_id = block_id
+    f.frag_idx = idx
+    f.frag_count = count
+    f.payload_len = plen
+    let n = order.min(int.widen(plen), types.CH1_FRAG_MAX_BYTES)
+    for i in 0u64 .. n {
+        f.payload[i] = int.wrapping_add(seed, int.truncate(i * 13u64 + 7u64))
+    }
+    f
+}
+
+fn fuzz_write_rich_snapshot_plain(
+    max_entities: u64,
+    seq: u32,
+    server_tick: u32,
+    ch0_n: u64,
+    with_ch1: bool,
+    ent_count: u8,
+    append_bad_last_entity: bool,
+) -> Bytes {
+    let mut w = bitpack.writer()
+    let ack = types.AckHeader(ack: seq, ack_bits: 0x55AA_3301u32, ack_hold_32us: 12u16)
+    result.unwrap(wire.write_ack_header(mut w, seq, ack))
+    let total_ents: u8 = if append_bad_last_entity {
+        ent_count + 1u8
+    } else {
+        ent_count
+    }
+    result
+        .unwrap(wire.write_snapshot_header(
+        mut w,
+        types.SnapshotHeader(
+            server_tick,
+            input_queue_q4: 8i8,
+            input_starved_bits: 0u8,
+            duel_count: 1u8,
+            entity_count: total_ents,
+        ),
+    ))
+    let mut own = types.empty_own_player_state()
+    own.ack_input_tick = server_tick
+    own.pos_x_mm = 12345i32
+    own.vehicle_id = 3u16
+    own.veh_pos_x_mm = 54321i32
+    result.unwrap(wire.write_own_player_state(mut w, own))
+    result
+        .unwrap(wire.write_sym(mut w, ch0_n, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64)))
+    result.unwrap(wire.write_sym(
+        mut w,
+        if with_ch1 {
+            1u64
+        } else {
+            0u64
+        },
+        bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64),
+    ))
+    for i in 0u64 .. ch0_n {
+        let ev = types.ControlEvent(
+            seq: int.truncate(i + 1u64),
+            kind: 2u8,
+            flags: 1u8,
+            actor_id: 1u16,
+            target_id: 2u16,
+            param_a: server_tick,
+            param_b: 99u32,
+        )
+        result.unwrap(wire.write_control_event(mut w, ev))
+    }
+    if with_ch1 {
+        let frag = fuzz_make_frag(77u16, 0u8, 1u8, 24u16, 0x41u8)
+        result.unwrap(wire.write_block_fragment(mut w, frag))
+    }
+    for i in 0u64 .. int.widen(ent_count) {
+        let eid: u16 = int.truncate(i % max_entities)
+        let mut st = types.empty_entity_state()
+        st.pos_x_mm = int.truncate(1000u64 + i * 500u64)
+        st.vel_x_cms = 120i16
+        st.yaw_pitch = types.pack_yaw_pitch(4096u16, 1024i16)
+        let mode: u8 = if i == 1u64 {
+            types.DELTA_FROM_ACKED
+        } else if i == 2u64 {
+            types.DELTA_REMOVE
+        } else {
+            types.DELTA_FULL_STATE
+        }
+        result
+            .unwrap(wire.write_entity_record(
+            mut w,
+            max_entities,
+            eid,
+            mode,
+            99u8,
+            1u8,
+            st,
+            types.empty_entity_state(),
+        ))
+    }
+    if append_bad_last_entity {
+        // Non-power-of-two max_entities (e.g. 12 -> 4-bit model) allows raw id 12..15 on the wire.
+        let id_bits = bitpack.model(int.widen(types.MODEL_ENTITY_ID), 15u64)
+        result.unwrap(wire.write_sym(mut w, max_entities, id_bits))
+        result
+            .unwrap(wire.write_sym(
+            mut w,
+            int.widen(types.DELTA_REMOVE),
+            bitpack.model(int.widen(types.MODEL_DELTA_MODE), 3u64),
+        ))
+    }
+    bitpack.finish(take w)
+}
+
+/// Class 1A — Untrusted UDP wire & datagram parser fuzz + canonical roundtrip oracle +
+/// strict error-state preservation.
+/// Covers: AckHeader, InputBundle, OwnPlayerState (including vehicle_id multiples of 1024),
+/// SnapshotHeader, ControlEvent, BlockFragment, SnapshotEntityRecord (all 4 modes + invalid
+/// modes/ids), PacketOuterHeader, challenge req/resp, pack/unpack yaw_pitch, clamp_move_axis,
+/// expand_seq_u32 across u32/u64 wrap edges, 512 adversarial byte-stream parses, and full
+/// client/server error-state preservation when truncated or trailing records fail decode.
+@test
+fn law_fuzz_untrusted_wire_parsers_and_canonical_roundtrip() -> Result[(), ()] {
+    let mut pcg = std.rand.new(0xF022_0001u64, 17u64)
+    let cfg = fuzz_small_cfg()
+
+    // 1. Canonical roundtrip oracle across 256 randomized + boundary structured values.
+    let wrap_seqs: Inline[
+        u32,
+        8,
+    ] = [0u32, 1u32, 255u32, 256u32, 0x7FFF_FFFFu32, 0x8000_0000u32, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32]
+    let veh_edges: Inline[
+        u16,
+        8,
+    ] = [0u16, 1u16, 1023u16, 1024u16, 2048u16, 3072u16, 4097u16, 65535u16]
+    let mut client_baselines = baseline.new_client_baselines(cfg.max_entities)
+    for iter in 0u64 .. 256u64 {
+        let pkt_seq = if iter < 8u64 {
+            wrap_seqs[iter]
+        } else {
+            int.truncate(std.rand.next(mut pcg))
+        }
+        // AckHeader roundtrip.
+        let ack_delta: u32 = if iter % 4u64 == 0u64 {
+            int.truncate(std.rand.below(mut pcg, 256u64))
+        } else {
+            int.truncate(std.rand.next(mut pcg))
+        }
+        let ack = types.AckHeader(
+            ack: int.wrapping_sub(pkt_seq, ack_delta),
+            ack_bits: if iter % 5u64 == 0u64 {
+                0xFFFF_FFFFu32
+            } else {
+                int.truncate(std.rand.next(mut pcg))
+            },
+            ack_hold_32us: int.truncate(std.rand.below(mut pcg, 65536u64)),
+        )
+        let mut w_ack = bitpack.writer()
+        result.unwrap(wire.write_ack_header(mut w_ack, pkt_seq, ack))
+        let b_ack = bitpack.finish(take w_ack)
+        let mut r_ack = bitpack.reader(b_ack)
+        assert(result.unwrap(wire.read_ack_header(mut r_ack, pkt_seq)) == ack)
+
+        // OwnPlayerState roundtrip + canonical masking (including vehicle_id multiples of 1024!).
+        let mut own = types.empty_own_player_state()
+        own.ack_input_tick = int.truncate(std.rand.next(mut pcg))
+        own.pos_x_mm = int.truncate(std.rand.next(mut pcg))
+        own.pos_y_mm = int.truncate(std.rand.next(mut pcg))
+        own.pos_z_mm = int.truncate(std.rand.next(mut pcg))
+        own.vel_x_cms = int.truncate(std.rand.next(mut pcg))
+        own.vel_y_cms = int.truncate(std.rand.next(mut pcg))
+        own.vel_z_cms = int.truncate(std.rand.next(mut pcg))
+        own.stance_flags = int.truncate(std.rand.next(mut pcg))
+        own.vehicle_id = if iter < 8u64 {
+            veh_edges[iter]
+        } else {
+            int.truncate(std.rand.next(mut pcg))
+        }
+        own.seat_idx = int.truncate(std.rand.next(mut pcg))
+        own.health = int.truncate(std.rand.next(mut pcg))
+        own.ammo = int.truncate(std.rand.next(mut pcg))
+        own.fire_cooldown_ticks = int.truncate(std.rand.next(mut pcg))
+        own.teleport_seq = int.truncate(std.rand.next(mut pcg))
+        own.veh_pos_x_mm = int.truncate(std.rand.next(mut pcg))
+        own.veh_pos_y_mm = int.truncate(std.rand.next(mut pcg))
+        own.veh_pos_z_mm = int.truncate(std.rand.next(mut pcg))
+        own.veh_vel_x_cms = int.truncate(std.rand.next(mut pcg))
+        own.veh_vel_y_cms = int.truncate(std.rand.next(mut pcg))
+        own.veh_vel_z_cms = int.truncate(std.rand.next(mut pcg))
+        own.veh_yaw_q16 = int.truncate(std.rand.next(mut pcg))
+
+        let mut w_own = bitpack.writer()
+        result.unwrap(wire.write_own_player_state(mut w_own, own))
+        // Write a sentinel right after OwnPlayerState so any encoder/decoder bit-length mismatch
+        // (such as vehicle_id == 1024 emitting vehicle pose when wire vehicle_id is 0) is caught!
+        let sentinel: u32 = 0xA55A_C33Cu32
+        result
+            .unwrap(wire.write_sym(
+            mut w_own,
+            int.widen(sentinel),
+            bitpack.model(int.widen(types.MODEL_TICK_U32), 0xFFFF_FFFFu64),
+        ))
+        let b_own = bitpack.finish(take w_own)
+        let mut r_own = bitpack.reader(b_own)
+        let got_own = result.unwrap(wire.read_own_player_state(mut r_own))
+        let got_sentinel: u32 = int
+            .truncate(result
+            .unwrap(wire.read_sym(
+            mut r_own,
+            bitpack.model(int.widen(types.MODEL_TICK_U32), 0xFFFF_FFFFu64),
+        )))
+        assert(got_sentinel == sentinel)
+        let masked_veh = own.vehicle_id & 1023u16
+        assert(got_own.vehicle_id == masked_veh)
+        assert(got_own.seat_idx == (own.seat_idx & 15u8))
+        assert(got_own.ammo == (own.ammo & 1023u16))
+        assert(got_own.fire_cooldown_ticks == (own.fire_cooldown_ticks & 63u8))
+        assert(got_own.pos_x_mm == own.pos_x_mm && got_own.vel_z_cms == own.vel_z_cms)
+        if masked_veh != 0u16 {
+            assert(
+                got_own.veh_pos_x_mm == own.veh_pos_x_mm && got_own.veh_yaw_q16 == own.veh_yaw_q16,
+            )
+        } else {
+            assert(got_own.veh_pos_x_mm == 0i32 && got_own.veh_yaw_q16 == 0u16)
+        }
+
+        // InputBundle canonical roundtrip with random deltas, repeats, wraparound ticks & -128 clamp.
+        let mut b = types.empty_input_bundle()
+        b.end_tick = if iter < 8u64 {
+            wrap_seqs[iter]
+        } else {
+            int.truncate(std.rand.next(mut pcg))
+        }
+        b.interp_tick_offset = int.truncate(std.rand.next(mut pcg))
+        b.interp_frac = int.truncate(std.rand.next(mut pcg))
+        let ccount = std.rand.below(mut pcg, types.MAX_INPUT_CMD_COUNT) + 1u64
+        b.cmd_count = int.truncate(ccount)
+        let ncount = std.rand.below(mut pcg, types.MAX_NACKS_PER_PACKET + 1u64)
+        b.nack_count = int.truncate(ncount)
+        for ni in 0u64 .. ncount {
+            b.nack_ids[ni] = int.truncate(std.rand.below(mut pcg, cfg.max_entities))
+        }
+        for ci in 0u64 .. ccount {
+            let mut cmd = types.empty_input_cmd(int.wrapping_sub(b.end_tick, int.truncate(ci)))
+            if ci > 0u64 && std.rand.below(mut pcg, 3u64) == 0u64 {
+                cmd = b.cmds[ci - 1u64]
+                cmd.tick = int.wrapping_sub(b.end_tick, int.truncate(ci))
+            } else {
+                cmd.yaw_q16 = int.truncate(std.rand.next(mut pcg))
+                cmd.pitch_q16 = int.truncate(std.rand.next(mut pcg))
+                cmd.move_x = int.truncate(std.rand.next(mut pcg))
+                cmd.move_y = int.truncate(std.rand.next(mut pcg))
+                cmd.buttons = int.truncate(std.rand.next(mut pcg))
+                cmd.weapon_slot = int.truncate(std.rand.next(mut pcg))
+                cmd.subtick_fire = int.truncate(std.rand.next(mut pcg))
+            }
+            b.cmds[ci] = cmd
+        }
+        let mut w_in = bitpack.writer()
+        result.unwrap(wire.write_input_bundle(mut w_in, cfg.max_entities, b))
+        let b_in = bitpack.finish(take w_in)
+        let mut r_in = bitpack.reader(b_in)
+        let got_in = result.unwrap(wire.read_input_bundle(mut r_in, cfg.max_entities))
+        assert(
+            got_in.end_tick == b.end_tick
+                && got_in.cmd_count == b.cmd_count
+                && got_in.nack_count == b.nack_count,
+        )
+        for ni in 0u64 .. ncount {
+            assert(got_in.nack_ids[ni] == b.nack_ids[ni])
+        }
+        for ci in 0u64 .. ccount {
+            let want = b.cmds[ci]
+            let got_c = got_in.cmds[ci]
+            assert(got_c.tick == want.tick)
+            assert(got_c.yaw_q16 == want.yaw_q16 && got_c.pitch_q16 == want.pitch_q16)
+            assert(got_c.move_x == types.clamp_move_axis(want.move_x))
+            assert(got_c.move_y == types.clamp_move_axis(want.move_y))
+            assert(got_c.buttons == want.buttons && got_c.weapon_slot == want.weapon_slot)
+            assert(got_c.subtick_fire == want.subtick_fire)
+        }
+
+        // SnapshotEntityRecord roundtrip across all 4 delta modes, including extreme i32 positions.
+        let eid: u16 = int.truncate(iter % cfg.max_entities)
+        let mut base_st = types.empty_entity_state()
+        base_st.pos_x_mm = int.truncate(std.rand.next(mut pcg))
+        base_st.pos_y_mm = int.truncate(std.rand.next(mut pcg))
+        base_st.pos_z_mm = int.truncate(std.rand.next(mut pcg))
+        base_st.vel_x_cms = int.truncate(std.rand.next(mut pcg))
+        base_st.vel_y_cms = int.truncate(std.rand.next(mut pcg))
+        base_st.vel_z_cms = int.truncate(std.rand.next(mut pcg))
+        base_st.yaw_pitch = int.truncate(std.rand.next(mut pcg))
+        base_st.anim_stance_health = int.truncate(std.rand.next(mut pcg))
+        base_st.vehicle_seat = int.truncate(std.rand.next(mut pcg))
+        base_st.event_seq_type = int.truncate(std.rand.next(mut pcg))
+        let base_tick: u32 = int.truncate(iter + 1u64)
+        baseline.commit_client_entity(mut client_baselines, base_tick, eid, base_st)
+        let mut cur_st = base_st
+        if iter % 3u64 == 0u64 {
+            let dx: i32 = int.truncate(std.rand.below(mut pcg, 60000u64)) - 30000i32
+            cur_st.pos_x_mm = int.wrapping_add(base_st.pos_x_mm, dx)
+        } else {
+            cur_st.pos_x_mm = int.truncate(std.rand.next(mut pcg))
+            cur_st.pos_y_mm = int.truncate(std.rand.next(mut pcg))
+            cur_st.pos_z_mm = int.truncate(std.rand.next(mut pcg))
+        }
+        cur_st.vel_y_cms = int.truncate(std.rand.next(mut pcg))
+        cur_st.yaw_pitch = int.truncate(std.rand.next(mut pcg))
+        let mode: u8 = int.truncate(iter & 3u64)
+        let tag: u8 = int.truncate(base_tick & 255u32)
+        let life: u8 = int.truncate(iter & 255u64)
+        let mut w_ent = bitpack.writer()
+        result
+            .unwrap(wire.write_entity_record(
+            mut w_ent,
+            cfg.max_entities,
+            eid,
+            mode,
+            tag,
+            life,
+            cur_st,
+            base_st,
+        ))
+        let b_ent = bitpack.finish(take w_ent)
+        let mut r_ent = bitpack.reader(b_ent)
+        let (
+            got_rec,
+            found_base,
+        ) = result.unwrap(wire.read_entity_record(mut r_ent, client_baselines))
+        assert(found_base && got_rec.entity_id == eid && got_rec.delta_mode == mode)
+        if mode == types.DELTA_FULL_STATE {
+            assert(got_rec.life == life && got_rec.state == cur_st)
+        } else if mode != types.DELTA_REMOVE {
+            assert(got_rec.base_tick_tag == tag && got_rec.state == cur_st)
+        }
+
+        // ControlEvent, SnapshotHeader, BlockFragment, PacketOuterHeader, Challenge roundtrip.
+        let ce = types.ControlEvent(
+            seq: int.truncate(std.rand.next(mut pcg)),
+            kind: int.truncate(std.rand.next(mut pcg)),
+            flags: int.truncate(std.rand.next(mut pcg)),
+            actor_id: int.truncate(std.rand.next(mut pcg)),
+            target_id: int.truncate(std.rand.next(mut pcg)),
+            param_a: int.truncate(std.rand.next(mut pcg)),
+            param_b: int.truncate(std.rand.next(mut pcg)),
+        )
+        let mut w_ce = bitpack.writer()
+        result.unwrap(wire.write_control_event(mut w_ce, ce))
+        let b_ce = bitpack.finish(take w_ce)
+        let mut r_ce = bitpack.reader(b_ce)
+        assert(result.unwrap(wire.read_control_event(mut r_ce)) == ce)
+
+        let fcount: u8 = int.truncate(std.rand.below(mut pcg, 16u64) + 1u64)
+        let fidx: u8 = int.truncate(std.rand.below(mut pcg, int.widen(fcount)))
+        let flen: u16 = int.truncate(std.rand.below(mut pcg, types.CH1_FRAG_MAX_BYTES + 1u64))
+        let frag = fuzz_make_frag(int.truncate(iter), fidx, fcount, flen, int.truncate(iter))
+        let mut w_fr = bitpack.writer()
+        result.unwrap(wire.write_block_fragment(mut w_fr, frag))
+        let b_fr = bitpack.finish(take w_fr)
+        let mut r_fr = bitpack.reader(b_fr)
+        let got_fr = result.unwrap(wire.read_block_fragment(mut r_fr))
+        assert(got_fr == frag)
+
+        // Quantized yaw/pitch roundtrip tolerance + idempotence.
+        let y0: u16 = int.truncate(std.rand.next(mut pcg))
+        let p0: i16 = int.truncate(std.rand.next(mut pcg))
+        let packed_yp = types.pack_yaw_pitch(y0, p0)
+        let (y1, p1) = types.unpack_yaw_pitch(packed_yp)
+        assert(types.pack_yaw_pitch(y1, p1) == packed_yp)
+    }
+
+    // All 256 i8 values for clamp_move_axis.
+    for v in 0u64 .. 256u64 {
+        let s: i8 = int.truncate(v)
+        let clamped = types.clamp_move_axis(s)
+        assert(clamped >= -127i8 && clamped <= 127i8)
+        if s != -128i8 {
+            assert(clamped == s)
+        } else {
+            assert(clamped == -127i8)
+        }
+    }
+
+    // Reject invalid encoder inputs (delta_mode >= 4, entity_id >= max_entities, bad nack/cmd/frag).
+    let mut w_bad = bitpack.writer()
+    assert(
+        wire.write_entity_record(
+            mut w_bad,
+            cfg.max_entities,
+            0u16,
+            4u8,
+            0u8,
+            0u8,
+            types.empty_entity_state(),
+            types.empty_entity_state(),
+        )
+            == Error(InvalidValue),
+    )
+    assert(
+        wire.write_entity_record(
+            mut w_bad,
+            cfg.max_entities,
+            7u16,
+            7u8,
+            0u8,
+            0u8,
+            types.empty_entity_state(),
+            types.empty_entity_state(),
+        )
+            == Error(InvalidValue),
+    )
+    assert(
+        wire.write_entity_record(
+            mut w_bad,
+            cfg.max_entities,
+            12u16,
+            types.DELTA_REMOVE,
+            0u8,
+            0u8,
+            types.empty_entity_state(),
+            types.empty_entity_state(),
+        )
+            == Error(InvalidValue),
+    )
+    let mut bad_bundle = types.empty_input_bundle()
+    bad_bundle.cmd_count = 0u8
+    assert(wire.write_input_bundle(mut w_bad, cfg.max_entities, bad_bundle) == Error(InvalidValue))
+    bad_bundle.cmd_count = 17u8
+    assert(wire.write_input_bundle(mut w_bad, cfg.max_entities, bad_bundle) == Error(InvalidValue))
+    bad_bundle.cmd_count = 1u8
+    bad_bundle.nack_count = 17u8
+    assert(wire.write_input_bundle(mut w_bad, cfg.max_entities, bad_bundle) == Error(InvalidValue))
+    let mut bad_frag = types.empty_block_fragment()
+    assert(wire.write_block_fragment(mut w_bad, bad_frag) == Error(InvalidValue))
+    bad_frag.frag_count = 2u8
+    bad_frag.frag_idx = 2u8
+    assert(wire.write_block_fragment(mut w_bad, bad_frag) == Error(InvalidValue))
+    bad_frag.frag_idx = 0u8
+    bad_frag.payload_len = 241u16
+    assert(wire.write_block_fragment(mut w_bad, bad_frag) == Error(InvalidValue))
+    let _ = bitpack.finish(take w_bad)
+
+    // 2. expand_seq_u32 across 0, u32::MAX, 2^32, and u64::MAX-adjacent boundaries (must never trap!).
+    let u64_edges: Inline[
+        u64,
+        10,
+    ] = [
+        0u64,
+        1u64,
+        0x7FFF_FFFFu64,
+        0x8000_0000u64,
+        0xFFFF_FFFFu64,
+        0x1_0000_0000u64,
+        0xFFFF_FFFF_7FFF_FFFFu64,
+        0xFFFF_FFFF_8000_0000u64,
+        0xFFFF_FFFF_FFFF_FFF0u64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ]
+    for ei in 0u64 .. 10u64 {
+        let expected = u64_edges[ei]
+        for wi in 0u64 .. 8u64 {
+            let wire_seq = wrap_seqs[wi]
+            let expanded = wire.expand_seq_u32(expected, wire_seq)
+            let low: u32 = int.truncate(expanded)
+            assert(low == wire_seq)
+        }
+        // Small delta around expected must recover the exact nearby 64-bit sequence.
+        let near_lo = if expected >= 16u64 {
+            expected - 16u64
+        } else {
+            expected
+        }
+        assert(wire.expand_seq_u32(expected, int.truncate(near_lo)) == near_lo)
+        if expected <= 0xFFFF_FFFF_FFFF_FFEFu64 {
+            let near_hi = expected + 16u64
+            assert(wire.expand_seq_u32(expected, int.truncate(near_hi)) == near_hi)
+        }
+    }
+
+    // 3. Challenge request/response boundary & short-buffer overflow checks.
+    let mut short_buf: Bytes = list.with_capacity(10u64)
+    assert(wire.encode_challenge_request(mut short_buf, 123u64) == Error(Overflow))
+    assert(wire.encode_challenge_response(mut short_buf, 123u64, 456u64) == Error(Overflow))
+    let mut req_buf: Bytes = list.with_capacity(types.CHALLENGE_PAD_BYTES)
+    assert(
+        result.unwrap(wire.encode_challenge_request(mut req_buf, 0xCAFE_BABEu64))
+            == types.CHALLENGE_PAD_BYTES,
+    )
+    assert(result.unwrap(wire.decode_challenge_request(req_buf)) == 0xCAFE_BABEu64)
+    assert(wire.decode_challenge_request(list.slice(req_buf, 0u64, 511u64)) == Error(Truncated))
+    let mut bad_req = clone(req_buf)
+    bad_req[0] = types.PKT_CHALLENGE_RESP
+    assert(wire.decode_challenge_request(bad_req) == Error(InvalidPacketType))
+    let mut resp_buf: Bytes = list.with_capacity(17u64)
+    assert(result.unwrap(wire.encode_challenge_response(mut resp_buf, 11u64, 22u64)) == 17u64)
+    assert(result.unwrap(wire.decode_challenge_response(resp_buf)) == (11u64, 22u64))
+    assert(wire.decode_challenge_response(list.slice(resp_buf, 0u64, 16u64)) == Error(Truncated))
+
+    // 4. Untrusted arbitrary/truncated/oversize byte-stream fuzz across EVERY wire decoder.
+    let mut fuzz_srv = full_server(cfg, 101u64, 102u64)
+    transport.activate_peer(mut fuzz_srv, 0u16, 7u16, fuzz_peer_addr(5001u16))
+    let mut fuzz_cli = transport.new_net_client(cfg, 0u16, 7u16)
+    let mut raw_lens: Inline[
+        u64,
+        12,
+    ] = [0u64, 1u64, 2u64, 6u64, 7u64, 16u64, 17u64, 23u64, 64u64, 511u64, 512u64, 1400u64]
+    for iter in 0u64 .. 512u64 {
+        let len = if iter < 12u64 {
+            raw_lens[iter]
+        } else {
+            std.rand.below(mut pcg, 300u64)
+        }
+        let raw = fuzz_random_bytes(mut pcg, len)
+        let _ = wire.read_outer_header(raw)
+        let _ = wire.decode_challenge_request(raw)
+        let _ = wire.decode_challenge_response(raw)
+        let mut r0 = bitpack.reader(raw)
+        let _ = wire.read_ack_header(mut r0, int.truncate(iter))
+        let mut r1 = bitpack.reader(raw)
+        let _ = wire.read_input_bundle(mut r1, cfg.max_entities)
+        let mut r2 = bitpack.reader(raw)
+        let _ = wire.read_own_player_state(mut r2)
+        let mut r3 = bitpack.reader(raw)
+        let _ = wire.read_snapshot_header(mut r3)
+        let mut r4 = bitpack.reader(raw)
+        let _ = wire.read_control_event(mut r4)
+        let mut r5 = bitpack.reader(raw)
+        let _ = wire.read_block_fragment(mut r5)
+        let mut r6 = bitpack.reader(raw)
+        let _ = wire.read_entity_record(mut r6, client_baselines)
+
+        // Feed untrusted payload to client_handle_snapshot_payload and verify failed calls
+        // leave EVERY field of NetClient bit-for-bit unchanged.
+        let before_cli = fuzz_digest_client(fuzz_cli)
+        let mut rec_called = false
+        let snap_res = transport.client_handle_snapshot_payload(
+            mut fuzz_cli,
+            int.truncate(iter + 1u64),
+            1000u64 + iter * 1000u64,
+            raw,
+            fn(_own: types.OwnPlayerState, _in_ring: input.ClientInputRing) {
+                rec_called = true
+            },
+        )
+        if !is_ok(snap_res) {
+            assert(!rec_called)
+            assert(fuzz_digest_client(fuzz_cli) == before_cli)
+        }
+
+        // Feed untrusted payload to server_handle_input_payload and verify failed decode
+        // leaves peer recv counters and ack tracker unchanged.
+        let before_recv = fuzz_srv.peers[0].packets_recv_total
+        let before_ack = fuzz_srv.peers[0].ack_tracker
+        let bad_hdr = types.PacketOuterHeader(
+            pkt_type: types.PKT_INPUT,
+            conn_id: 7u16,
+            pkt_seq: int.truncate(iter + 1u64),
+        )
+        let in_res = transport.server_handle_input_payload(
+            mut fuzz_srv,
+            0u16,
+            bad_hdr,
+            fuzz_peer_addr(5001u16),
+            1000u64 + iter * 1000u64,
+            raw,
+        )
+        match in_res {
+            Error(Truncated) => {
+                assert(fuzz_srv.peers[0].packets_recv_total == before_recv)
+                assert(fuzz_ack_tracker_eq(fuzz_srv.peers[0].ack_tracker, before_ack))
+            },
+            Error(InvalidValue) => {
+                assert(fuzz_srv.peers[0].packets_recv_total == before_recv)
+                assert(fuzz_ack_tracker_eq(fuzz_srv.peers[0].ack_tracker, before_ack))
+            },
+            _ => {}
+        }
+    }
+
+    // 5. Explicit error-state preservation oracle on rich valid snapshots truncated at EVERY byte
+    //    AND with an invalid trailing entity ID after Ch 0 events + Ch 1 fragment + valid entities!
+    let mut clean_cli = transport.new_net_client(cfg, 0u16, 9u16)
+    // Seed one in-scope entity + one in-progress Ch 1 block so partial corruption would show up.
+    let seed_snap = fuzz_write_rich_snapshot_plain(
+        cfg.max_entities,
+        1u32,
+        10u32,
+        1u64,
+        false,
+        3u8,
+        false,
+    )
+    assert(is_ok(transport.client_handle_snapshot_payload(
+        mut clean_cli,
+        1u32,
+        10000u64,
+        seed_snap,
+        no_reconcile,
+    )))
+    let _ = wire.ingest_block_fragment(
+        mut clean_cli.reassembler,
+        fuzz_make_frag(55u16, 0u8, 2u8, 16u16, 9u8),
+    )
+
+    let rich_snap = fuzz_write_rich_snapshot_plain(
+        cfg.max_entities,
+        2u32,
+        11u32,
+        3u64,
+        true,
+        4u8,
+        false,
+    )
+    let before_trunc = fuzz_digest_client(clean_cli)
+    for cut in 0u64 .. list.len(rich_snap) {
+        let mut called = false
+        let res = transport.client_handle_snapshot_payload(
+            mut clean_cli,
+            2u32,
+            20000u64,
+            list.slice(rich_snap, 0u64, cut),
+            fn(_o: types.OwnPlayerState, _r: input.ClientInputRing) {
+                called = true
+            },
+        )
+        assert(res == Error(Truncated))
+        assert(!called)
+        assert(fuzz_digest_client(clean_cli) == before_trunc)
+    }
+
+    let bad_last = fuzz_write_rich_snapshot_plain(
+        cfg.max_entities,
+        2u32,
+        11u32,
+        3u64,
+        true,
+        4u8,
+        true,
+    )
+    let mut called_bad = false
+    let res_bad = transport.client_handle_snapshot_payload(
+        mut clean_cli,
+        2u32,
+        20000u64,
+        bad_last,
+        fn(_o: types.OwnPlayerState, _r: input.ClientInputRing) {
+            called_bad = true
+        },
+    )
+    assert(res_bad == Error(InvalidValue))
+    assert(!called_bad)
+    assert(fuzz_digest_client(clean_cli) == before_trunc)
+
+    // Verify valid snapshot still applies cleanly afterwards!
+    assert(is_ok(transport.client_handle_snapshot_payload(
+        mut clean_cli,
+        2u32,
+        20000u64,
+        rich_snap,
+        no_reconcile,
+    )))
+    assert(clean_cli.control_len == 4u64 && clean_cli.ch1_completed == 1u64)
+
+    // Out-of-range NACK entity ID in InputBundle wire stream must be refused without mutating server.
+    let mut w_nack = bitpack.writer()
+    result
+        .unwrap(wire.write_ack_header(
+        mut w_nack,
+        9u32,
+        types.AckHeader(ack: 0u32, ack_bits: 0u32, ack_hold_32us: 0u16),
+    ))
+    result
+        .unwrap(wire.write_sym(
+        mut w_nack,
+        1u64,
+        bitpack.model(int.widen(types.MODEL_TICK_U32), 0xFFFF_FFFFu64),
+    ))
+    result
+        .unwrap(wire.write_sym(
+        mut w_nack,
+        0u64,
+        bitpack.model(int.widen(types.MODEL_INTERP_OFFSET), 255u64),
+    ))
+    result
+        .unwrap(wire.write_sym(
+        mut w_nack,
+        0u64,
+        bitpack.model(int.widen(types.MODEL_INTERP_FRAC), 255u64),
+    ))
+    result
+        .unwrap(wire.write_sym(
+        mut w_nack,
+        0u64,
+        bitpack.model(int.widen(types.MODEL_CMD_COUNT), 15u64),
+    ))
+    result
+        .unwrap(wire.write_sym(
+        mut w_nack,
+        1u64,
+        bitpack.model(int.widen(types.MODEL_CH_COUNT), 31u64),
+    ))
+    result
+        .unwrap(wire.write_sym(
+        mut w_nack,
+        cfg.max_entities,
+        bitpack.model(int.widen(types.MODEL_ENTITY_ID), 15u64),
+    ))
+    let bad_nack_plain = bitpack.finish(take w_nack)
+    let mut r_bad_nack = bitpack.reader(bad_nack_plain)
+    let _ = result.unwrap(wire.read_ack_header(mut r_bad_nack, 9u32))
+    assert(wire.read_input_bundle(mut r_bad_nack, cfg.max_entities) == Error(InvalidValue))
+    Ok(())
+}
+
+/// Class 1B — Datagram Batch, Queue, adopt, pack, offer_packed & generation-wrap adversarial fuzz.
+/// Catches: u64 overflow in adopt(at, len), u32 overflow in renew() at u32::MAX, corrupt
+/// offer_packed framing/truncation/oversize accounting, zero-slot queue edge cases, and
+/// state mutation on refused pack/push/adopt.
+@test
+fn law_fuzz_datagram_batch_queue_and_packed_adversarial() -> Result[(), ()] {
+    let mut pcg = std.rand.new(0xF022_0002u64, 29u64)
+
+    // 1. Explicit overflow & boundary regressions on Batch.adopt / Batch.push / Batch.pack.
+    let mut b = datagram.new_batch(4u64, 64u64)
+    let Ok(()) = datagram.push(mut b, b"hello", 10u64, 1u32) else {
+        return Error(())
+    }
+    // at + len overflows u64 if computed naively!
+    let Error(Full) = datagram.adopt(mut b, 0xFFFF_FFFF_FFFF_FFFFu64, 1u64, 11u64, 1u32) else {
+        return Error(())
+    }
+    let Error(Full) = datagram.adopt(mut b, 0xFFFF_FFFF_FFFF_FFF8u64, 16u64, 11u64, 1u32) else {
+        return Error(())
+    }
+    let Error(Full) = datagram.adopt(mut b, 6u64, 0u64, 11u64, 1u32) else {
+        return Error(())
+    }
+    let Error(Full) = datagram.adopt(mut b, 5u64, 1u64, 11u64, 1u32) else {
+        return Error(())
+    }
+    let Error(
+        Oversize(len: 65u64, max: 64u64),
+    ) = datagram.adopt(mut b, 0u64, 65u64, 11u64, 1u32) else {
+        return Error(())
+    }
+    assert(datagram.count(b) == 1u64)
+    // Valid zero-length adopt at end of b.data succeeds.
+    let Ok(()) = datagram.adopt(mut b, 5u64, 0u64, 12u64, 2u32) else {
+        return Error(())
+    }
+    assert(datagram.count(b) == 2u64 && list.len(datagram.bytes_of(b, 1u64)) == 0u64)
+    // pack refuses without mutating `out` when spare capacity is 1 byte short.
+    let mut tight_out: Bytes = list.with_capacity(12u64) // need 4+5 + 4+0 = 13 bytes
+    list.push(mut tight_out, 0xAAu8)
+    assert(!datagram.pack(b, mut tight_out))
+    assert(tight_out == b"\xAA")
+
+    // 2. Generation wrap across u32::MAX -> 0 in renew() must not trap!
+    let mut wrap_q = datagram.new_queue(4u64, 32u64, 100u64)
+    wrap_q.generation = 0xFFFF_FFFEu32
+    assert(datagram.renew(mut wrap_q) == 0xFFFF_FFFFu32)
+    assert(datagram.renew(mut wrap_q) == 0u32)
+    assert(datagram.renew(mut wrap_q) == 1u32)
+    let Ok(()) = datagram.offer(mut wrap_q, b"ok", 50u64) else {
+        return Error(())
+    }
+    let mut recv_b = datagram.new_batch(2u64, 32u64)
+    let Moved(1u64) = datagram.recv(mut wrap_q, mut recv_b, 50u64) else {
+        return Error(())
+    }
+    let datagram.Item(generation: g0, ..) = recv_b.items[0]
+    assert(g0 == 1u32)
+
+    // 3. Zero-slot queue and zero-payload queue adversarial checks.
+    let mut zero_slots = datagram.new_queue(0u64, 32u64, 10u64)
+    let Error(Full) = datagram.offer(mut zero_slots, b"a", 1u64) else {
+        return Error(())
+    }
+    assert(datagram.counters(zero_slots).displaced == 1u64 && datagram.queued(zero_slots) == 0u64)
+    let mut zero_pay = datagram.new_queue(2u64, 0u64, 10u64)
+    let Ok(()) = datagram.offer(mut zero_pay, b"", 1u64) else {
+        return Error(())
+    }
+    let Error(Oversize(len: 1u64, max: 0u64)) = datagram.offer(mut zero_pay, b"x", 1u64) else {
+        return Error(())
+    }
+
+    // 4. Randomized 400-step adversarial fuzz across offer, offer_packed (corrupt + valid),
+    //    send, recv, expire (near u64::MAX), close, cancel, and renew with exact conservation.
+    let mut q = datagram.new_queue(5u64, 48u64, 50u64)
+    let mut now = 0xFFFF_FFFF_FFFF_FD00u64
+    let mut offered_ok = 0u64
+    let mut offered_oversize = 0u64
+    for step in 0u64 .. 400u64 {
+        if step % 97u64 == 0u64 {
+            // Stay near u64::MAX without wrapping now itself, testing expiry boundary arithmetic.
+            now = 0xFFFF_FFFF_FFFF_FD00u64 + std.rand.below(mut pcg, 500u64)
+        } else if now <= 0xFFFF_FFFF_FFFF_FF80u64 {
+            now += std.rand.below(mut pcg, 35u64)
+        }
+        let op = std.rand.below(mut pcg, 100u64)
+        if op < 30u64 {
+            let len = std.rand.below(mut pcg, 72u64)
+            let frame = fuzz_random_bytes(mut pcg, len)
+            let r = datagram.offer(mut q, frame, now)
+            match r {
+                Ok(()) => {
+                    offered_ok += 1u64
+                },
+                Error(Oversize(..)) => {
+                    offered_oversize += 1u64
+                },
+                Error(Shut(_)) => {},
+                _ => fail("unexpected refusal from non-zero-slot queue")
+            }
+        } else if op < 55u64 {
+            // Random or adversarially crafted packed stream (huge u32 lengths, partial headers, valid mixes).
+            let kind = std.rand.below(mut pcg, 4u64)
+            let raw = if kind == 0u64 {
+                let rlen = std.rand.below(mut pcg, 90u64)
+                fuzz_random_bytes(mut pcg, rlen)
+            } else if kind == 1u64 {
+                // Header claims 0xFFFF_FFFF bytes!
+                b"\xFF\xFF\xFF\xFFabcd"
+            } else if kind == 2u64 {
+                // Trailing 1..3 byte partial length header.
+                let plen = 1u64 + std.rand.below(mut pcg, 3u64)
+                fuzz_random_bytes(mut pcg, plen)
+            } else {
+                // Valid packed batch + optional oversize record + optional truncated tail.
+                let mut src_b = datagram.new_batch(3u64, 64u64)
+                let cnt = std.rand.below(mut pcg, 3u64) + 1u64
+                for _ in 0u64 .. cnt {
+                    let flen = std.rand.below(mut pcg, 60u64)
+                    let _ = datagram.push(mut src_b, fuzz_random_bytes(mut pcg, flen), now, 0u32)
+                }
+                let mut packed: Bytes = list.with_capacity(256u64)
+                assert(datagram.pack(src_b, mut packed))
+                if std.rand.below(mut pcg, 2u64) == 0u64 && list.len(packed) > 1u64 {
+                    list.truncate(mut packed, list.len(packed) - 1u64)
+                }
+                packed
+            }
+            let before_over = datagram.counters(q).oversize
+            let added = datagram.offer_packed(mut q, raw, now)
+            offered_ok += added
+            offered_oversize += datagram.counters(q).oversize - before_over
+        } else if op < 75u64 {
+            let cap = 1u64 + std.rand.below(mut pcg, 6u64)
+            let pay = 24u64 + std.rand.below(mut pcg, 40u64)
+            let mut dst = datagram.new_batch(cap, pay)
+            let _ = datagram.recv(mut q, mut dst, now)
+        } else if op < 85u64 {
+            let _ = datagram.expire(mut q, now)
+        } else if op < 90u64 {
+            datagram.close(mut q, Peer(0u32))
+        } else if op < 95u64 {
+            let _ = datagram.cancel(mut q)
+        } else {
+            let _ = datagram.renew(mut q)
+        }
+        let c = datagram.counters(q)
+        assert(c.oversize == offered_oversize)
+        assert(
+            c.moved + c.expired + c.displaced + c.cancelled + c.stale + datagram.queued(q)
+                == offered_ok,
+        )
+    }
+    Ok(())
+}
+
+/// Class 2 — Authenticated admission, SipHash cookie & AEAD replay security fuzz.
+/// Covers: admission InvalidLimits / ClockRegressed / u64::MAX timestamps / IPv4-mapped IPv6
+/// aliasing / check-vs-admit equivalence, SipHash cookie bit-flip across all 64 bits + bucket
+/// wraparound across 65535 -> 0 + TTL boundary, ReplayProtector differential oracle against
+/// exact seen-set + stale replay_advance safety + AEAD bit-flip tamper preserving replay window.
+@test
+fn law_fuzz_admission_cookie_and_replay_security() -> Result[(), ()] {
+    let mut pcg = std.rand.new(0xF022_0003u64, 41u64)
+
+    // 1. Admission InvalidLimits matrix.
+    let bad_limits = [
+        admission.Limits(
+            source_sets: 0u64,
+            per_source_burst: 1u64,
+            per_source_refill_ns: 1u64,
+            aggregate_burst: 1u64,
+            aggregate_refill_ns: 1u64,
+        ),
+        admission.Limits(
+            source_sets: 0x4000_0000_0000_0000u64,
+            per_source_burst: 1u64,
+            per_source_refill_ns: 1u64,
+            aggregate_burst: 1u64,
+            aggregate_refill_ns: 1u64,
+        ),
+        admission.Limits(
+            source_sets: 1u64,
+            per_source_burst: 0u64,
+            per_source_refill_ns: 1u64,
+            aggregate_burst: 1u64,
+            aggregate_refill_ns: 1u64,
+        ),
+        admission.Limits(
+            source_sets: 1u64,
+            per_source_burst: 1u64,
+            per_source_refill_ns: 0u64,
+            aggregate_burst: 1u64,
+            aggregate_refill_ns: 1u64,
+        ),
+        admission.Limits(
+            source_sets: 1u64,
+            per_source_burst: 1u64,
+            per_source_refill_ns: 1u64,
+            aggregate_burst: 0u64,
+            aggregate_refill_ns: 1u64,
+        ),
+        admission.Limits(
+            source_sets: 1u64,
+            per_source_burst: 1u64,
+            per_source_refill_ns: 1u64,
+            aggregate_burst: 1u64,
+            aggregate_refill_ns: 0u64,
+        ),
+    ]
+    for lim in bad_limits {
+        assert(!is_ok(admission.new(lim, 1u64, 2u64, 0u64)))
+    }
+
+    // Admission randomized flood near u64::MAX with IPv4, IPv4-mapped IPv6, and IPv6 sources.
+    let limits = admission.Limits(
+        source_sets: 2u64,
+        per_source_burst: 3u64,
+        per_source_refill_ns: 200u64,
+        aggregate_burst: 10u64,
+        aggregate_refill_ns: 50u64,
+    )
+    let mut now = 0xFFFF_FFFF_FFFF_0000u64
+    let mut adm = result.unwrap(admission.new(limits, 0x11223344u64, 0x55667788u64, now))
+    for step in 0u64 .. 500u64 {
+        let pick = std.rand.below(mut pcg, 18u64)
+        let ip: Ip = if pick < 6u64 {
+            V4(198u8, 51u8, 100u8, int.truncate(pick + 1u64))
+        } else if pick < 12u64 {
+            // Mapped IPv6 matching the same 6 IPv4 sources!
+            let b4: u16 = int.truncate(pick - 6u64 + 1u64)
+            V6(0u16, 0u16, 0u16, 0u16, 0u16, 0xFFFFu16, 0xC633u16, 0x6400u16 | b4)
+        } else {
+            V6(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, int.truncate(pick))
+        }
+        // 10% clock regression probes must refuse ClockRegressed on both check and admit without mutating clock.
+        if step % 10u64 == 0u64 && now > 0u64 {
+            let back = now - (1u64 + std.rand.below(mut pcg, 100u64))
+            assert(admission.check(adm, ip, back) == Error(ClockRegressed))
+            assert(admission.admit(mut adm, ip, back) == Error(ClockRegressed))
+            continue
+        }
+        let delta = std.rand.below(mut pcg, 120u64)
+        if now <= 0xFFFF_FFFF_FFFF_FFFFu64 - delta {
+            now += delta
+        }
+        // Repeated check() calls must be pure and agree identically with admit().
+        let c1 = admission.check(adm, ip, now)
+        let c2 = admission.check(adm, ip, now)
+        assert(c1 == c2)
+        let got = admission.admit(mut adm, ip, now)
+        assert(got == c1)
+    }
+
+    // 2. SipHash cookie security fuzz: every bit flip (0..64), key/addr/port tamper, bucket wraparound & TTL.
+    let bucket_ns: u64 = 1000u64 * 1048576u64
+    for iter in 0u64 .. 128u64 {
+        let k0 = std.rand.next(mut pcg)
+        let k1 = std.rand.next(mut pcg)
+        let port: u16 = int.truncate(std.rand.next(mut pcg))
+        let peer = if iter % 2u64 == 0u64 {
+            Addr(
+                ip: V4(
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                ),
+                port,
+            )
+        } else {
+            Addr(
+                ip: V6(
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                    int.truncate(std.rand.next(mut pcg)),
+                ),
+                port,
+            )
+        }
+        // Test bucket wraparound across 65534 -> 65535 -> 0 -> 1 -> 2 -> 3 on first cases.
+        let t0 = if iter < 4u64 {
+            (65534u64 + iter) * bucket_ns + 500u64
+        } else {
+            std.rand.below(mut pcg, 100000u64) * bucket_ns + std.rand.below(mut pcg, bucket_ns)
+        }
+        let cookie = wire.compute_challenge_cookie(k0, k1, t0, peer)
+        for age in 0u64 ..= types.COOKIE_BUCKET_TTL {
+            assert(wire.verify_challenge_cookie(k0, k1, t0 + age * bucket_ns, peer, cookie))
+        }
+        // Expired by 1 bucket (age == 5) and future bucket (age == -1 mod 65536) must fail.
+        assert(
+            !wire.verify_challenge_cookie(
+                k0,
+                k1,
+                t0 + (types.COOKIE_BUCKET_TTL + 1u64) * bucket_ns,
+                peer,
+                cookie,
+            ),
+        )
+        if t0 >= bucket_ns {
+            assert(!wire.verify_challenge_cookie(k0, k1, t0 - bucket_ns, peer, cookie))
+        }
+        // Every single bit flip in the 64-bit cookie (both 48-bit MAC and 16-bit bucket) must reject.
+        if iter < 16u64 {
+            for bit in 0u64 .. 64u64 {
+                assert(!wire.verify_challenge_cookie(k0, k1, t0, peer, cookie ^ (1u64 << bit)))
+            }
+        }
+        // Wrong key or wrong port must reject.
+        assert(!wire.verify_challenge_cookie(k0 ^ 1u64, k1, t0, peer, cookie))
+        assert(!wire.verify_challenge_cookie(k0, k1 ^ 1u64, t0, peer, cookie))
+        let wrong_port = Addr(ip: peer.ip, port: int.wrapping_add(peer.port, 1u16))
+        assert(!wire.verify_challenge_cookie(k0, k1, t0, wrong_port, cookie))
+    }
+
+    // 3. ReplayProtector differential fuzz against exact seen list + stale advance + u64::MAX.
+    let mut rp = wire.new_replay_protector()
+    let mut seen_seqs: List[u64] = list.new()
+    let mut ref_max = 0u64
+    let mut ref_has = false
+    for step in 0u64 .. 400u64 {
+        let seq: u64 = if step == 398u64 {
+            0xFFFF_FFFF_FFFF_FFFEu64
+        } else if step == 399u64 {
+            0xFFFF_FFFF_FFFF_FFFFu64
+        } else if !ref_has {
+            1000u64
+        } else {
+            let pick = std.rand.below(mut pcg, 100u64)
+            if pick < 35u64 {
+                ref_max + 1u64 + std.rand.below(mut pcg, 8u64)
+            } else if pick < 65u64 {
+                let back = std.rand.below(mut pcg, 260u64)
+                if ref_max >= back {
+                    ref_max - back
+                } else {
+                    0u64
+                }
+            } else if pick < 85u64 {
+                // Exact window boundaries: most_recent - 255 vs most_recent - 256.
+                let edge = if step % 2u64 == 0u64 {
+                    255u64
+                } else {
+                    256u64
+                }
+                if ref_max >= edge {
+                    ref_max - edge
+                } else {
+                    0u64
+                }
+            } else {
+                ref_max + 300u64 + std.rand.below(mut pcg, 1000u64)
+            }
+        }
+        let mut already = false
+        for s in seen_seqs {
+            if s == seq {
+                already = true
+                break
+            }
+        }
+        let too_old = ref_has
+            && ref_max >= types.SEQ_REPLAY_WINDOW
+            && seq <= ref_max - types.SEQ_REPLAY_WINDOW
+        let want_ok = !already && !too_old
+        let got_ok = wire.replay_check(rp, seq)
+        assert(got_ok == want_ok)
+        if got_ok {
+            wire.replay_advance(mut rp, seq)
+            list.push(mut seen_seqs, seq)
+            if !ref_has || seq > ref_max {
+                ref_max = seq
+                ref_has = true
+            }
+            assert(!wire.replay_check(rp, seq))
+        } else if too_old {
+            // Direct stale replay_advance MUST NOT clobber active in-window slots!
+            let active_slot_seq = if ref_max >= 1u64 {
+                ref_max
+            } else {
+                0u64
+            }
+            wire.replay_advance(mut rp, seq)
+            assert(!wire.replay_check(rp, active_slot_seq))
+        }
+    }
+
+    // 4. AEAD open_packet tamper/truncation/oversize/wrap fuzz: failed open MUST NOT advance replay!
+    // QUIC Initial token > 20 bytes must be refused cleanly.
+    assert(result.is_err(wire.make_token_crypto_pair(b"fuzz-token-too-long-22")))
+    let (
+        take c_seal_r,
+        take c_open,
+        take s_seal_r,
+        take s_open,
+    ) = result.unwrap(wire.make_token_crypto_pair(b"fuzz-aead-replay"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let mut aead_rp = wire.new_replay_protector()
+    let mut sealed: Bytes = list.with_capacity(1200u64)
+    let mut plain_out: Bytes = list.with_capacity(1200u64)
+    let base_seq: u64 = 0xFFFF_FFF8u64
+    for k in 0u64 .. 20u64 {
+        let seq64 = base_seq + k
+        let hdr = types.PacketOuterHeader(
+            pkt_type: types.PKT_INPUT,
+            conn_id: 42u16,
+            pkt_seq: int.truncate(seq64),
+        )
+        let body = fuzz_random_bytes(mut pcg, 16u64 + (k % 32u64))
+        let wire_len = result
+            .unwrap(wire.seal_packet(mut c_seal, hdr, seq64, 1200u64, body, b"", mut sealed))
+        // Tamper byte in AAD, pkt_seq, ciphertext, and tag -> must fail without advancing replay.
+        for pos in [0u64, 3u64, 6u64, 7u64, wire_len - 1u64] {
+            let mut bad = clone(sealed)
+            bad[pos] = bad[pos] ^ 0x80u8
+            let res = wire.open_packet(s_open, mut aead_rp, 1200u64, bad, b"", mut plain_out)
+            if pos >= 3u64 && pos < 7u64 {
+                assert(res == Error(AuthFailed) || res == Error(ReplayRejected))
+            } else {
+                assert(res == Error(AuthFailed))
+            }
+        }
+        // Oversize check.
+        assert(
+            wire.open_packet(s_open, mut aead_rp, wire_len - 1u64, sealed, b"", mut plain_out)
+                == Error(Oversize),
+        )
+        // Authentic packet still opens after all tampered/oversize attempts!
+        let (
+            got_hdr,
+            got_seq,
+        ) = result
+            .unwrap(wire.open_packet(s_open, mut aead_rp, 1200u64, sealed, b"", mut plain_out))
+        assert(got_hdr == hdr && got_seq == seq64 && plain_out == body)
+        // Duplicate must return ReplayRejected.
+        assert(
+            wire.open_packet(s_open, mut aead_rp, 1200u64, sealed, b"", mut plain_out)
+                == Error(ReplayRejected),
+        )
+    }
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
+    Ok(())
+}
+
+type FuzzWireFlight {
+    due_tick: u32,
+    pkt_seq: u32,
+    hdr: types.PacketOuterHeader,
+    plain: Bytes,
+}
+
+/// Class 3A — Delta-snapshot, baseline, priority, Ch 0/Ch 1 reassembly & link-recovery
+/// state-machine fuzz.
+/// Catches: invalid-payload_len BlockReassembler state clobber on new block_id, u64 overflow in
+/// compute_delta_priority for huge age_ticks, u16 overflow in empty_server_peer(65535), Ch 1 FIFO
+/// poisoning via invalid frag_count/frag_idx, baseline aliasing across 256-tick expiry/reentry,
+/// mandatory-prefix trailer errors mutating send state, and convergence failures after loss/churn.
+@test
+fn law_fuzz_snapshot_baseline_priority_and_reassembly_state_machine() -> Result[(), ()] {
+    let mut pcg = std.rand.new(0xF022_0004u64, 53u64)
+
+    // 1. BlockReassembler adversarial fuzz + malformed new-block_id state preservation regression.
+    let mut re = wire.new_block_reassembler()
+    let good_f0 = fuzz_make_frag(10u16, 0u8, 2u8, 32u16, 0x11u8)
+    let good_f1 = fuzz_make_frag(10u16, 1u8, 2u8, 20u16, 0x22u8)
+    assert(!wire.ingest_block_fragment(mut re, good_f0))
+    let saved_re = re
+    // Malformed fragment with NEW block_id and payload_len == 241 MUST NOT wipe active block 10!
+    let bad_new_block = fuzz_make_frag(11u16, 0u8, 2u8, 241u16, 0x99u8)
+    assert(!wire.ingest_block_fragment(mut re, bad_new_block))
+    assert(fuzz_reassembler_eq(re, saved_re))
+    // Other malformed fragments (frag_count == 0, > 16, frag_idx >= frag_count, mismatched count).
+    assert(!wire.ingest_block_fragment(mut re, fuzz_make_frag(12u16, 0u8, 0u8, 10u16, 1u8)))
+    assert(!wire.ingest_block_fragment(mut re, fuzz_make_frag(12u16, 0u8, 17u8, 10u16, 1u8)))
+    assert(!wire.ingest_block_fragment(mut re, fuzz_make_frag(12u16, 3u8, 3u8, 10u16, 1u8)))
+    assert(!wire.ingest_block_fragment(mut re, fuzz_make_frag(10u16, 1u8, 3u8, 10u16, 1u8)))
+    assert(fuzz_reassembler_eq(re, saved_re))
+    // Duplicate good_f0 returns false; good_f1 completes block 10 with exact bytes!
+    assert(!wire.ingest_block_fragment(mut re, good_f0))
+    assert(wire.ingest_block_fragment(mut re, good_f1))
+    assert(re.complete && re.total_bytes == 52u32)
+    for i in 0u64 .. 32u64 {
+        assert(re.buf[i] == good_f0.payload[i])
+    }
+    for i in 0u64 .. 20u64 {
+        assert(re.buf[types.CH1_FRAG_MAX_BYTES + i] == good_f1.payload[i])
+    }
+
+    // Randomized 300-fragment reassembly fuzz (out-of-order, duplicates, corrupt, interleaved blocks).
+    for iter in 0u64 .. 30u64 {
+        let block_id: u16 = int.truncate(100u64 + iter)
+        let fcount: u8 = int.truncate(std.rand.below(mut pcg, 8u64) + 1u64)
+        let mut frags: List[types.BlockFragment] = list.with_capacity(int.widen(fcount))
+        let mut order_idx: List[u64] = list.with_capacity(int.widen(fcount))
+        let mut expected_bytes = 0u32
+        for fi in 0u64 .. int.widen(fcount) {
+            let plen: u16 = int.truncate(std.rand.below(mut pcg, types.CH1_FRAG_MAX_BYTES + 1u64))
+            expected_bytes += int.widen(plen)
+            list.push(
+                mut frags,
+                fuzz_make_frag(block_id, int.truncate(fi), fcount, plen, int.truncate(iter + fi)),
+            )
+            list.push(mut order_idx, fi)
+        }
+        std.rand.shuffle(mut pcg, mut order_idx)
+        let mut completed = 0u64
+        for idx in order_idx {
+            // Inject malformed noise between valid fragments.
+            let _ = wire.ingest_block_fragment(
+                mut re,
+                fuzz_make_frag(int.wrapping_add(block_id, 500u16), 0u8, 2u8, 250u16, 0u8),
+            )
+            if wire.ingest_block_fragment(mut re, frags[idx]) {
+                completed += 1u64
+            }
+            // Duplicate of same fragment must never complete twice.
+            assert(!wire.ingest_block_fragment(mut re, frags[idx]))
+        }
+        assert(completed == 1u64 && re.complete && re.total_bytes == expected_bytes)
+    }
+
+    // 2. Priority overflow fuzz (age_ticks up to u32::MAX, non-finite floats) + peer 65535 + Ch 1 refusal.
+    let extreme_ages: Inline[
+        u32,
+        8,
+    ] = [0u32, 15u32, 16u32, 140u32, 10000u32, 536870927u32, 0x7FFF_FFFFu32, 0xFFFF_FFFFu32]
+    for ai in 0u64 .. 8u64 {
+        let dp = priority.compute_delta_priority(
+            10.0f32,
+            0.5f32,
+            5.0f32,
+            extreme_ages[ai],
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        assert(dp >= 16u32 && dp <= 1000000u32)
+    }
+    for _ in 0u64 .. 256u64 {
+        let dist = float.narrow(std.rand.float64(mut pcg) * 2000.0 - 100.0)
+        let cos_t = float.narrow(std.rand.float64(mut pcg) * 4.0 - 2.0)
+        let speed = float.narrow(std.rand.float64(mut pcg) * 500.0 - 50.0)
+        let age: u32 = int.truncate(std.rand.next(mut pcg))
+        let dp = priority.compute_delta_priority(
+            dist,
+            cos_t,
+            speed,
+            age,
+            std.rand.below(mut pcg, 2u64) == 0u64,
+            std.rand.below(mut pcg, 2u64) == 0u64,
+            std.rand.below(mut pcg, 2u64) == 0u64,
+            std.rand.below(mut pcg, 2u64) == 0u64,
+            std.rand.below(mut pcg, 2u64) == 0u64,
+        )
+        assert(dp >= 16u32 && dp <= 1000000u32)
+    }
+    // empty_server_peer(65535u16) must wrap conn_id safely instead of trapping!
+    let max_peer = transport.empty_server_peer(65535u16)
+    assert(max_peer.client_id == 65535u16 && max_peer.conn_id == 0u16)
+
+    // queue_block_fragment MUST refuse invalid frag_count == 0 or frag_idx >= frag_count before poisoning FIFO.
+    let cfg = fuzz_small_cfg()
+    let mut poison_srv = full_server(cfg, 201u64, 202u64)
+    transport.activate_peer(mut poison_srv, 0u16, 1u16, fuzz_peer_addr(5100u16))
+    assert(
+        transport.queue_block_fragment(
+            mut poison_srv,
+            0u16,
+            fuzz_make_frag(1u16, 0u8, 0u8, 8u16, 1u8),
+        )
+            == Error(InvalidValue),
+    )
+    assert(
+        transport.queue_block_fragment(
+            mut poison_srv,
+            0u16,
+            fuzz_make_frag(1u16, 2u8, 2u8, 8u16, 1u8),
+        )
+            == Error(InvalidValue),
+    )
+    assert(
+        transport.queue_block_fragment(
+            mut poison_srv,
+            0u16,
+            fuzz_make_frag(1u16, 0u8, 1u8, 241u16, 1u8),
+        )
+            == Error(InvalidValue),
+    )
+    assert(poison_srv.peers[0].ch1_len == 0u64)
+    assert(
+        transport.queue_block_fragment(
+            mut poison_srv,
+            0u16,
+            fuzz_make_frag(1u16, 0u8, 1u8, 12u16, 7u8),
+        )
+            == Ok(()),
+    )
+    assert(poison_srv.peers[0].ch1_len == 1u64)
+
+    // 3. Multi-seed stateful differential replication fuzz (loss, reordering, duplication,
+    //    dynamic scope/FOW enter/exit/reentry, entity churn, Ch 0/Ch 1, trailer errors, recovery).
+    for seed_idx in 0u64 .. 4u64 {
+        let mut lpcg = std.rand.new(0xF022_3000u64 + seed_idx * 97u64, 13u64)
+        let mut srv = full_server(cfg, 300u64 + seed_idx, 400u64 + seed_idx)
+        let mut cli = transport.new_net_client(cfg, 0u16, 11u16)
+        transport.activate_peer(mut srv, 0u16, 11u16, fuzz_peer_addr(5200u16))
+        let n = cfg.max_entities
+        let mut active_ent: List[bool] = list.with_capacity(n)
+        let mut visible_ent: List[bool] = list.with_capacity(n)
+        list.fill(mut active_ent, n, true)
+        list.fill(mut visible_ent, n, true)
+        let mut up_flights: List[FuzzWireFlight] = list.new()
+        let mut down_flights: List[FuzzWireFlight] = list.new()
+        // History of exact world states keyed by ring slot for differential verification.
+        let mut expected_world_ticks: List[u32] = list.with_capacity(200u64)
+        let mut expected_world: List[List[types.NetEntityState]] = list.with_capacity(200u64)
+        let mut ch0_sent_seq = 0u16
+        let mut ch0_seen_count = 0u64
+        let mut last_ch0_seq = 0u16
+
+        let total_ticks: u32 = 130u32
+        let recover_start: u32 = 90u32
+        for tick in 1u32 ..= total_ticks {
+            let now_ns: u64 = int.widen(tick) * 16666667u64
+            let impaired = tick < recover_start
+            // Mutate world: churn active/visible flags during impaired phase, then freeze topology for recovery.
+            if impaired && tick % 7u32 == 0u32 {
+                let e = 1u64 + std.rand.below(mut lpcg, n - 1u64)
+                if std.rand.below(mut lpcg, 2u64) == 0u64 {
+                    active_ent[e] = !active_ent[e]
+                } else {
+                    visible_ent[e] = !visible_ent[e]
+                }
+            }
+            // Queue Ch 0 control events and Ch 1 block fragments periodically.
+            if tick % 11u32 == 0u32 && srv.peers[0].ch0_count < 8u8 {
+                ch0_sent_seq += 1u16
+                let ev = types.ControlEvent(
+                    seq: ch0_sent_seq,
+                    kind: 1u8,
+                    flags: 0u8,
+                    actor_id: 0u16,
+                    target_id: 1u16,
+                    param_a: tick,
+                    param_b: 0u32,
+                )
+                assert(transport.queue_control_event(mut srv, 0u16, ev))
+            }
+            if tick == 10u32 || tick == 100u32 {
+                let bid: u16 = int.truncate(tick)
+                let _ = transport.queue_block_fragment(
+                    mut srv,
+                    0u16,
+                    fuzz_make_frag(bid, 0u8, 2u8, 20u16, 3u8),
+                )
+                let _ = transport.queue_block_fragment(
+                    mut srv,
+                    0u16,
+                    fuzz_make_frag(bid, 1u8, 2u8, 18u16, 4u8),
+                )
+            }
+
+            // Build world snapshot & kinematics.
+            srv.server_tick = tick
+            baseline.begin_world_tick(mut srv.world_ring, tick)
+            let mut kins: List[priority.EntityKinematics] = list.with_capacity(n)
+            let mut snap_states: List[types.NetEntityState] = list.with_capacity(n)
+            let mut vis = fow.new_vis_matrix(n, false)
+            fow.vis_set(mut vis, 0u16, 0u16, true)
+            for e in 0u64 .. n {
+                let mut k = priority.empty_kinematics()
+                k.active = e == 0u64 || active_ent[e]
+                k.team = if e == 0u64 {
+                    1u8
+                } else {
+                    2u8
+                }
+                k.pos_x = float.from_int(int.widen(tick) * 2u64 + e * 5u64)
+                k.pos_y = 1.0f32
+                k.pos_z = float.from_int(e * 3u64)
+                k.vel_x = 2.0f32
+                k.fired_or_damaged = impaired && std.rand.below(mut lpcg, 8u64) == 0u64
+                list.push(mut kins, k)
+                let st = entity_state_from_kin(k, tick)
+                list.push(mut snap_states, st)
+                if k.active {
+                    baseline.set_world_entity(mut srv.world_ring, tick, int.truncate(e), st)
+                }
+                if e > 0u64 && active_ent[e] && visible_ent[e] {
+                    fow.vis_set(mut vis, 0u16, int.truncate(e), true)
+                    fow.vis_set(mut vis, int.truncate(e), 0u16, true)
+                }
+            }
+            list.push(mut expected_world_ticks, tick)
+            list.push(mut expected_world, take snap_states)
+
+            // Client sends input packet.
+            let mut cmd = types.empty_input_cmd(tick)
+            cmd.yaw_q16 = int.truncate(tick * 257u32)
+            cmd.move_y = 100i8
+            let (
+                cseq,
+                _,
+            ) = result
+                .unwrap(transport.client_step_and_build_input(
+                mut cli,
+                now_ns,
+                cmd,
+                2u8,
+                0u8,
+                no_predict,
+            ))
+            let c_hdr = types.PacketOuterHeader(
+                pkt_type: types.PKT_INPUT,
+                conn_id: 11u16,
+                pkt_seq: cseq,
+            )
+            let drop_up = impaired && std.rand.below(mut lpcg, 100u64) < 25u64
+            if !drop_up {
+                let delay: u32 = if impaired {
+                    int.truncate(1u64 + std.rand.below(mut lpcg, 4u64))
+                } else {
+                    1u32
+                }
+                list.push(
+                    mut up_flights,
+                    FuzzWireFlight(
+                        due_tick: tick + delay,
+                        pkt_seq: cseq,
+                        hdr: c_hdr,
+                        plain: clone(cli.scratch.plain),
+                    ),
+                )
+            }
+
+            // Deliver due uplink packets to server.
+            let mut ui = 0u64
+            while ui < list.len(up_flights) {
+                if up_flights[ui].due_tick > tick {
+                    ui += 1u64
+                    continue
+                }
+                let fl = list.remove(mut up_flights, ui)
+                let _ = transport.server_handle_input_payload(
+                    mut srv,
+                    0u16,
+                    fl.hdr,
+                    fuzz_peer_addr(5200u16),
+                    now_ns,
+                    fl.plain,
+                )
+            }
+
+            // Periodically inject an impossible trailer size to verify send-state preservation mid-session.
+            if tick == 25u32 {
+                let seq_before = srv.peers[0].next_send_seq
+                let pkts_before = srv.peers[0].packets_sent_total
+                let tr_res = transport.server_build_snapshot_plain_with_trailer(
+                    mut srv,
+                    0u16,
+                    now_ns,
+                    types.empty_own_player_state(),
+                    kins,
+                    vis.bits,
+                    true,
+                    n,
+                    cfg.max_datagram_bytes - 100u64,
+                )
+                assert(tr_res == Error(Oversize) || is_ok(tr_res))
+                if tr_res == Error(Oversize) {
+                    assert(
+                        srv.peers[0].next_send_seq == seq_before
+                            && srv.peers[0].packets_sent_total == pkts_before,
+                    )
+                }
+            }
+
+            // Server builds snapshot.
+            let (
+                sseq,
+                _,
+                _,
+            ) = result
+                .unwrap(transport.server_build_snapshot_plain(
+                mut srv,
+                0u16,
+                now_ns,
+                types.empty_own_player_state(),
+                kins,
+                vis.bits,
+                true,
+                n,
+            ))
+            if sseq != 0u32 {
+                let drop_dn = impaired && std.rand.below(mut lpcg, 100u64) < 25u64
+                if !drop_dn {
+                    let copies = if impaired && std.rand.below(mut lpcg, 10u64) == 0u64 {
+                        2u64
+                    } else {
+                        1u64
+                    }
+                    for _ in 0u64 .. copies {
+                        let delay: u32 = if impaired {
+                            int.truncate(1u64 + std.rand.below(mut lpcg, 5u64))
+                        } else {
+                            1u32
+                        }
+                        list.push(
+                            mut down_flights,
+                            FuzzWireFlight(
+                                due_tick: tick + delay,
+                                pkt_seq: sseq,
+                                hdr: types.PacketOuterHeader(
+                                    pkt_type: types.PKT_SNAPSHOT,
+                                    conn_id: 11u16,
+                                    pkt_seq: sseq,
+                                ),
+                                plain: clone(srv.scratch.plain),
+                            ),
+                        )
+                    }
+                }
+            }
+
+            // Deliver due downlink packets to client & verify zero baseline corruption against oracle.
+            let mut di = 0u64
+            while di < list.len(down_flights) {
+                if down_flights[di].due_tick > tick {
+                    di += 1u64
+                    continue
+                }
+                let fl = list.remove(mut down_flights, di)
+                // Deduplicate exact packet sequence just like AEAD ReplayProtector does on wire.
+                if wire.replay_check(cli.replay, int.widen(fl.pkt_seq)) {
+                    wire.replay_advance(mut cli.replay, int.widen(fl.pkt_seq))
+                    let (
+                        sh,
+                        _,
+                    ) = result
+                        .unwrap(transport.client_handle_snapshot_payload(
+                        mut cli,
+                        fl.pkt_seq,
+                        now_ns,
+                        fl.plain,
+                        no_reconcile,
+                    ))
+                    assert(sh.server_tick <= tick)
+                    // Drain Ch 0 events and verify strictly non-decreasing sequence order (no corruption).
+                    while let Some(ev) = transport.client_next_control_event(mut cli) {
+                        assert(ev.seq >= last_ch0_seq)
+                        last_ch0_seq = ev.seq
+                        ch0_seen_count += 1u64
+                    }
+                    // Every entity held in client baselines MUST exactly match the server's world state
+                    // at that entity's recorded latest_tick (zero delta/baseline corruption!).
+                    for e in 1u64 .. n {
+                        let slot = cli.baselines.entities[e]
+                        if slot.in_scope {
+                            let wt_idx: u64 = int.widen(slot.latest_tick - 1u32)
+                            assert(expected_world_ticks[wt_idx] == slot.latest_tick)
+                            assert(slot.latest_state == expected_world[wt_idx][e])
+                        }
+                    }
+                }
+            }
+        }
+        // After 40 clean recovery ticks, every in-scope entity must be held at a fresh tick
+        // and every out-of-scope / despawned entity must be removed!
+        for e in 1u64 .. n {
+            let want_in_scope = active_ent[e] && visible_ent[e]
+            let slot = cli.baselines.entities[e]
+            assert(slot.in_scope == want_in_scope)
+            if want_in_scope {
+                assert(slot.latest_tick >= total_ticks - 10u32)
+            }
+        }
+        assert(ch0_seen_count > 0u64 && cli.ch1_completed >= 1u64)
+    }
+    Ok(())
+}
+
+/// Class 3B — Fog of War visibility symmetry, persistence near u64::MAX, extreme Hz/coordinates,
+/// and randomized obstacle soundness.
+/// Catches: u32 overflow in new_fow_engine slice calculation, u64 overflow in step_fow_slice
+/// persistence near u64::MAX, i32 overflow in flat_has_air_path / test_pair_16_rays_boxes /
+/// entity_future_head_air_safe, and symmetry / same-team visibility violations.
+@test
+fn law_fuzz_fow_visibility_and_persistence_boundaries() -> Result[(), ()] {
+    let mut pcg = std.rand.new(0xF022_0005u64, 67u64)
+
+    // 1. Extreme server_hz / fow_hz overflow check in new_fow_engine.
+    let extreme_cfg = fow.FowConfig(
+        max_entities: 4u64,
+        fow_hz: 0xFFFF_FFFEu32,
+        server_hz: 0xFFFF_FFFFu32,
+        persist_ms: 200u64,
+        voxel_size_m: 0.5f32,
+        look_ahead_s: 0.15f32,
+        half_width_m: 0.4f32,
+        height_m: 1.8f32,
+        max_air_chunk_radius: 4i32,
+    )
+    let ext_eng = fow.new_fow_engine(extreme_cfg)
+    assert(ext_eng.slice_count == 2u64)
+
+    // 2. Build a small voxel world with a separating wall + randomized pillars.
+    let mut w = voxel.world_new()
+    let mut air_scratch = voxel.air_flood_scratch_new()
+    let mut c = voxel.chunk_mixed_empty()
+    for y in 0u64 .. 12u64 {
+        for z in 0u64 .. 24u64 {
+            let _ = voxel.chunk_set_voxel_mixed(mut c, 16u64, y, z, 1u8)
+        }
+    }
+    for _ in 0u64 .. 40u64 {
+        let px = std.rand.below(mut pcg, 32u64)
+        let py = std.rand.below(mut pcg, 12u64)
+        let pz = std.rand.below(mut pcg, 24u64)
+        let _ = voxel.chunk_set_voxel_mixed(mut c, px, py, pz, 1u8)
+    }
+    voxel.recompute_chunk_mips(mut c)
+    let _ = voxel.update_chunk_air_vis(mut c, mut air_scratch)
+    let _ = voxel.world_set_chunk(mut w, voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32), take c)
+    let fw = fow.flatten_voxel_world(w)
+
+    // 3. Extreme i32 coordinate checks on flat_has_air_path and test_pair_16_rays_boxes.
+    let c_min = voxel.ChunkCoord(x: -2000000000i32, y: 0i32, z: 0i32)
+    let c_max = voxel.ChunkCoord(x: 2000000000i32, y: 0i32, z: 0i32)
+    assert(fow.flat_has_air_path(fw, c_min, c_max, 6i32))
+    let box_hi = fow.VoxelBox(
+        min_x: 2147483640i32,
+        min_y: 0i32,
+        min_z: 0i32,
+        max_x: 2147483647i32,
+        max_y: 2i32,
+        max_z: 2i32,
+    )
+    let box_lo = fow.VoxelBox(
+        min_x: 2147483640i32,
+        min_y: 0i32,
+        min_z: 0i32,
+        max_x: 2147483647i32,
+        max_y: 2i32,
+        max_z: 2i32,
+    )
+    assert(fow.test_pair_16_rays_boxes(
+        fw,
+        box_hi,
+        box_lo,
+        (2147483640i32, 2i32, 0i32),
+        (2147483640i32, 2i32, 0i32),
+        6i32,
+    ))
+
+    // 4. Persistence near u64::MAX (must not trap!) + exact hysteresis transition + symmetry.
+    let n = 12u64
+    let fcfg = fow.FowConfig(
+        max_entities: n,
+        fow_hz: 60u32,
+        server_hz: 120u32,
+        persist_ms: 200u64,
+        voxel_size_m: 0.5f32,
+        look_ahead_s: 0.1f32,
+        half_width_m: 0.4f32,
+        height_m: 1.8f32,
+        max_air_chunk_radius: 4i32,
+    )
+    let mut eng = fow.new_fow_engine(fcfg)
+    let mut ents: List[fow.FowEntity] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let mut e = fow.empty_fow_entity()
+        e.entity_id = int.truncate(i)
+        e.team = int.truncate(i % 2u64)
+        e.active = true
+        // Start everyone in the open side (x = 2..6 m) so pairs are visible, then move team 1 behind the wall.
+        e.pos_x = 2.0f32 + float.from_int(i % 4u64)
+        e.pos_y = 1.0f32
+        e.pos_z = 2.0f32 + float.from_int(i) * 0.5f32
+        list.push(mut ents, e)
+    }
+    let t_start: u64 = 0xFFFF_FFFF_FFFF_FF00u64
+    let _ = fow.step_fow_slice(mut eng, fw, ents, t_start)
+    let _ = fow.step_fow_slice(mut eng, fw, ents, t_start + 10u64)
+    // Now move team 1 behind the wall (x = 12 m -> voxel 24 > wall at 16) and step up to u64::MAX!
+    for i in 0u64 .. n {
+        if ents[i].team == 1u8 {
+            ents[i].pos_x = 12.0f32
+        }
+    }
+    let _ = fow.step_fow_slice(mut eng, fw, ents, 0xFFFF_FFFF_FFFF_FF80u64)
+    let _ = fow.step_fow_slice(mut eng, fw, ents, 0xFFFF_FFFF_FFFF_FFFFu64)
+    // Symmetry & same-team invariants across 40 randomized world states.
+    for step in 0u64 .. 40u64 {
+        for i in 0u64 .. n {
+            ents[i].active = std.rand.below(mut pcg, 5u64) != 0u64
+            ents[i].pos_x = float.from_int(std.rand.below(mut pcg, 15u64))
+            ents[i].pos_y = float.from_int(std.rand.below(mut pcg, 4u64))
+            ents[i].pos_z = float.from_int(std.rand.below(mut pcg, 11u64))
+            ents[i].vel_x = float.from_int(std.rand.below(mut pcg, 11u64)) - 5.0f32
+            ents[i].vel_z = float.from_int(std.rand.below(mut pcg, 11u64)) - 5.0f32
+        }
+        let now_ms = 1000u64 + step * 75u64
+        let _ = fow.step_fow_slice(mut eng, fw, ents, now_ms)
+        for i in 0u64 .. n {
+            if !ents[i].active {
+                continue
+            }
+            let ii: u16 = int.truncate(i)
+            assert(fow.vis_get(eng.matrix, ii, ii))
+            for j in (i + 1u64) .. n {
+                if !ents[j].active {
+                    continue
+                }
+                let jj: u16 = int.truncate(j)
+                let vij = fow.vis_get(eng.matrix, ii, jj)
+                let vji = fow.vis_get(eng.matrix, jj, ii)
+                assert(vij == vji)
+                if ents[i].team == ents[j].team {
+                    assert(vij)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Class 4 — Input queue, client prediction, lag compensation & clock sync adversarial fuzz.
+/// Catches: 64-slot input ring aliasing clobbering unconsumed commands, late_ticks mutation on
+/// LookaheadRejected, infinite loops in rad_to_yaw_q16/angle_diff_rad on Inf/huge floats,
+/// non-finite server_est_tick returning Some in sample_remote_pose_bounded, float.clamp trap /
+/// NaN leak in lagcomp on negative/NaN/Inf delays, u64 overflow in RttEstimator update_rtt &
+/// min_rtt_ns, and tick_dt_ns == 0 div-by-zero in ClockController when tick_hz > 1e9.
+@test
+fn law_fuzz_input_predict_lagcomp_clock_adversarial() -> Result[(), ()] {
+    let mut pcg = std.rand.new(0xF022_0006u64, 79u64)
+
+    // 1. ServerInputRing: 64-slot ring aliasing & rejected-bundle state preservation + wraparound fuzz.
+    let mut sring = input.new_server_input_ring()
+    let mut b100 = types.empty_input_bundle()
+    b100.end_tick = 100u32
+    b100.cmd_count = 4u8
+    b100.interp_tick_offset = 3u8
+    b100.interp_frac = 88u8
+    b100.cmds[0].buttons = 0x1234u16
+    assert(result.unwrap(input.ingest_bundle(mut sring, 100u32, b100)) == 4u64)
+    // Consume 99 so last_consumed_tick = 99 and tick 100 is buffered and awaiting consumption.
+    let _ = input.consume_server_tick(mut sring, 99u32)
+    let saved_late = sring.late_ticks
+    // Bundle at server_tick + 64 aliases slot (100 & 63): MUST NOT clobber buffered tick 100!
+    let mut b_alias_hi = types.empty_input_bundle()
+    b_alias_hi.end_tick = 164u32
+    b_alias_hi.cmd_count = 1u8
+    b_alias_hi.cmds[0].buttons = 0xDEADu16
+    assert(input.ingest_bundle(mut sring, 100u32, b_alias_hi) == Error(LookaheadRejected))
+    assert(sring.late_ticks == saved_late)
+    // Rejected far-future / ancient bundles MUST NOT mutate late_ticks!
+    let mut b_ancient = types.empty_input_bundle()
+    b_ancient.end_tick = 10u32
+    b_ancient.cmd_count = 2u8
+    assert(input.ingest_bundle(mut sring, 100u32, b_ancient) == Error(LookaheadRejected))
+    assert(sring.late_ticks == saved_late)
+    let mut b_future = types.empty_input_bundle()
+    b_future.end_tick = 1000u32
+    b_future.cmd_count = 2u8
+    assert(input.ingest_bundle(mut sring, 100u32, b_future) == Error(LookaheadRejected))
+    assert(sring.late_ticks == saved_late)
+    // Buffered tick 100 must still be completely intact!
+    let c100 = input.consume_server_tick(mut sring, 100u32)
+    assert(!c100.starved && c100.cmd.tick == 100u32 && c100.cmd.buttons == 0x1234u16)
+    assert(option.unwrap(c100.bundle_end_tick) == 100u32 && c100.interp_tick_offset == 3u8)
+
+    // Pre-consume past-aliasing regression: before any consume, end_tick = server_tick - 64 must not clobber server_tick!
+    let mut fresh_ring = input.new_server_input_ring()
+    assert(result.unwrap(input.ingest_bundle(mut fresh_ring, 100u32, b100)) == 4u64)
+    let mut b_alias_lo = types.empty_input_bundle()
+    b_alias_lo.end_tick = 36u32
+    b_alias_lo.cmd_count = 16u8
+    b_alias_lo.cmds[0].buttons = 0xBEEFu16
+    let _ = input.ingest_bundle(mut fresh_ring, 100u32, b_alias_lo)
+    let cf100 = input.consume_server_tick(mut fresh_ring, 100u32)
+    assert(!cf100.starved && cf100.cmd.buttons == 0x1234u16)
+
+    // Randomized input ring fuzz across u32 wraparound (0xFFFF_FFE0 .. 0x0000_0050).
+    let mut cring = input.new_client_input_ring()
+    let mut wring = input.new_server_input_ring()
+    let start_tick: u32 = 0xFFFF_FFE0u32
+    let mut client_t = start_tick
+    let mut server_t = start_tick
+    for step in 0u64 .. 160u64 {
+        client_t = int.wrapping_add(client_t, 1u32)
+        let mut cmd = types.empty_input_cmd(client_t)
+        cmd.yaw_q16 = int.truncate(std.rand.next(mut pcg))
+        cmd.pitch_q16 = int.truncate(std.rand.next(mut pcg))
+        cmd.move_x = int.truncate(std.rand.next(mut pcg))
+        cmd.move_y = int.truncate(std.rand.next(mut pcg))
+        cmd.buttons = int.truncate(std.rand.next(mut pcg))
+        let merged = input.push_client_cmd(mut cring, cmd)
+        assert(merged.move_x >= -127i8 && merged.move_y >= -127i8)
+        let bundle = input.build_input_bundle(cring, 2u8, 64u8, 0u8, [0u16; 16])
+        // Mix in-order, out-of-order, future-jitter, and ancient adversarial bundles.
+        let pick = std.rand.below(mut pcg, 10u64)
+        if pick < 7u64 {
+            let _ = input.ingest_bundle(mut wring, server_t, bundle)
+        } else if pick == 7u64 {
+            let mut far = bundle
+            far.end_tick = int.wrapping_add(server_t, 200u32)
+            assert(input.ingest_bundle(mut wring, server_t, far) == Error(LookaheadRejected))
+        } else if pick == 8u64 {
+            let mut old = bundle
+            old.end_tick = int.wrapping_sub(server_t, 200u32)
+            assert(input.ingest_bundle(mut wring, server_t, old) == Error(LookaheadRejected))
+        }
+        if step >= 2u64 {
+            server_t = int.wrapping_add(server_t, 1u32)
+            let got = input.consume_server_tick(mut wring, server_t)
+            assert(got.cmd.tick == server_t)
+            assert(got.cmd.move_x >= -127i8 && got.cmd.move_y >= -127i8)
+            assert(got.queue_depth_ticks >= -128i32 && got.queue_depth_ticks <= 32i32)
+            input.note_server_ack_input(mut cring, server_t)
+        }
+    }
+
+    // 2. Prediction & RemoteInterpBuffer adversarial fuzz (non-finite / huge floats, wraparound, retire).
+    let nasty_f32: Inline[
+        f32,
+        9,
+    ] = [
+        float.narrow(float.NAN),
+        float.narrow(float.INFINITY),
+        float.narrow(float.NEG_INFINITY),
+        1.0e30f32,
+        -1.0e30f32,
+        0.0f32,
+        -0.0f32,
+        3.1415927f32,
+        -6.2831855f32,
+    ]
+    for i in 0u64 .. 9u64 {
+        let _ = predict.rad_to_yaw_q16(nasty_f32[i])
+        let _ = predict.rad_to_pitch_q16(nasty_f32[i])
+        for j in 0u64 .. 9u64 {
+            let diff = predict.angle_diff_rad(nasty_f32[i], nasty_f32[j])
+            assert(fuzz_is_finite_f32(diff))
+            assert(float.ge(diff, -3.1416f32) && float.le(diff, 3.1416f32))
+        }
+    }
+    for _ in 0u64 .. 200u64 {
+        let a = float.narrow((std.rand.float64(mut pcg) - 0.5) * 1000.0)
+        let b = float.narrow((std.rand.float64(mut pcg) - 0.5) * 1000.0)
+        let diff = predict.angle_diff_rad(a, b)
+        assert(fuzz_is_finite_f32(diff) && float.ge(diff, -3.1416f32) && float.le(diff, 3.1416f32))
+        let yq = predict.rad_to_yaw_q16(a)
+        let yr = predict.yaw_q16_to_rad(yq)
+        assert(fuzz_is_finite_f32(yr) && float.ge(yr, 0.0f32) && float.le(yr, 6.2832f32))
+    }
+
+    // RemoteInterpBuffer: non-finite server_est_tick must return None, randomized wrap/retire/life fuzz.
+    let mut rbuf = predict.empty_remote_interp_buffer()
+    predict.push_remote_sample(mut rbuf, 10u32, types.empty_entity_state(), false)
+    predict.push_remote_sample(mut rbuf, 12u32, types.empty_entity_state(), true)
+    assert(option.is_none(predict.sample_remote_pose(rbuf, float.NAN)))
+    assert(option.is_none(predict.sample_remote_pose(rbuf, float.INFINITY)))
+    assert(option.is_none(predict.sample_remote_pose(rbuf, float.NEG_INFINITY)))
+    assert(option.is_none(predict.sample_remote_pose_bounded(rbuf, 11.0, Some(-1.0), None)))
+    assert(option.is_none(predict.sample_remote_pose_bounded(rbuf, 11.0, None, Some(float.NAN))))
+    let mut rbuf2 = predict.empty_remote_interp_buffer()
+    let mut rtick: u32 = 0xFFFF_FFF0u32
+    for step in 0u64 .. 160u64 {
+        let op = std.rand.below(mut pcg, 10u64)
+        if op < 7u64 {
+            let jitter: u32 = int.truncate(std.rand.below(mut pcg, 5u64))
+            let t = int.wrapping_sub(rtick, jitter)
+            let mut st = types.empty_entity_state()
+            st.pos_x_mm = int.truncate(step * 100u64)
+            st.yaw_pitch = types.pack_yaw_pitch(int.truncate(step * 500u64), 0i16)
+            predict.push_remote_sample(mut rbuf2, t, st, step % 3u64 == 0u64)
+            assert(rbuf2.count <= 16u8)
+        } else if op == 7u64 {
+            predict.note_remote_life(mut rbuf2, rtick, int.truncate(step & 255u64))
+        } else if op == 8u64 {
+            predict.retire_remote_samples(mut rbuf2, rtick)
+        } else {
+            predict.step_remote_delay_slew(mut rbuf2)
+        }
+        if let Some(pose) = predict.sample_remote_pose(rbuf2, float.from_int(rtick)) {
+            assert(
+                fuzz_is_finite_f32(pose.pos_x)
+                    && fuzz_is_finite_f32(pose.yaw_rad)
+                    && fuzz_is_finite_f32(pose.alpha),
+            )
+            assert(float.ge(pose.alpha, 0.0f32) && float.le(pose.alpha, 1.0f32))
+        }
+        rtick = int.wrapping_add(rtick, 1u32)
+    }
+
+    // 3. Lag compensation adversarial fuzz (negative/NaN/Inf delays & view ticks, extreme Hz/srtt/max_rewind_ms).
+    let nasty_f64: Inline[
+        f64,
+        8,
+    ] = [float.NAN, float.INFINITY, float.NEG_INFINITY, -1000.0, -0.5, 0.0, 5.5, 1.0e20]
+    let hz_edges: Inline[u32, 5] = [0u32, 1u32, 60u32, 120u32, 0xFFFF_FFFFu32]
+    let mut lcfg = test_config_254()
+    for i in 0u64 .. 8u64 {
+        for j in 0u64 .. 8u64 {
+            let server_tick: u32 = if (i + j) % 3u64 == 0u64 {
+                0u32
+            } else if (i + j) % 3u64 == 1u64 {
+                500u32
+            } else {
+                0xFFFF_FFFFu32
+            }
+            let hz = hz_edges[(i + j) % 5u64]
+            let srtt = if i % 2u64 == 0u64 {
+                0u64
+            } else {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            }
+            let max_ms = if j % 2u64 == 0u64 {
+                180u64
+            } else {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            }
+            let rt = lagcomp.rewind_tick_for_target(server_tick, nasty_f64[i], 20u32)
+            assert(
+                fuzz_is_finite_f64(rt)
+                    && float.ge(rt, 0.0)
+                    && float.le(rt, float.from_int(server_tick)),
+            )
+
+            let (
+                clamped,
+                _,
+                _,
+            ) = lagcomp.clamp_rewind_time(server_tick, nasty_f64[j], srtt, nasty_f64[i], max_ms, hz)
+            assert(
+                fuzz_is_finite_f64(clamped)
+                    && float.ge(clamped, 0.0)
+                    && float.le(clamped, float.from_int(server_tick)),
+            )
+
+            lcfg.tick_hz = hz
+            lcfg.max_rewind_ms = max_ms
+            let pol = lagcomp.explicit_rewind_policy(
+                lcfg,
+                server_tick,
+                1u16,
+                server_tick,
+                5u8,
+                128u8,
+                srtt,
+                nasty_f64[i],
+            )
+            assert(
+                fuzz_is_finite_f64(pol.rewind_tick)
+                    && float.ge(pol.rewind_tick, 0.0)
+                    && float.le(pol.rewind_tick, float.from_int(server_tick)),
+            )
+            assert(
+                fuzz_is_finite_f32(pol.subtick_alpha)
+                    && float.ge(pol.subtick_alpha, 0.0f32)
+                    && float.le(pol.subtick_alpha, 1.0f32),
+            )
+
+            let catchup = lagcomp.ballistic_catchup_seconds(lcfg, server_tick, nasty_f64[j])
+            assert(fuzz_is_finite_f64(catchup) && float.ge(catchup, 0.0))
+        }
+    }
+
+    // 4. Clock sync adversarial fuzz: u64::MAX RTT/timestamps, tick_hz > 1e9, NaN jitter, step jumps, wraparound.
+    let mut rtt = clock.new_rtt_estimator()
+    let huge_base: u64 = 0xFFFF_FFFF_0000_0000u64
+    assert(clock.update_rtt(mut rtt, huge_base, 100u64, 0u16))
+    assert(clock.update_rtt(mut rtt, 0xFFFF_FFFF_FFFF_FFF0u64, 50u64, 0u16))
+    assert(clock.update_rtt(mut rtt, 0xFFFF_FFFF_FFFF_FFFFu64, 10u64, 0u16))
+    assert(!clock.update_rtt(mut rtt, 10u64, 100u64, 0u16))
+    let _ = clock.min_rtt_ns(rtt)
+    assert(fuzz_is_finite_f64(rtt.srtt_ns) && fuzz_is_finite_f64(rtt.rtt_dev_ns))
+
+    // compute_target_depth with tick_dt_ns == 0, NaN, +/-Inf, negative jitter must stay finite in [1.0, 6.0].
+    for ni in 0u64 .. 8u64 {
+        for dt in [0u64, 1u64, 16666667u64] {
+            let d = clock.compute_target_depth(nasty_f64[ni], dt, 1u8)
+            assert(fuzz_is_finite_f64(d) && float.ge(d, 1.0) && float.le(d, 6.0))
+        }
+    }
+
+    // ClockController with extreme tick_hz (0, 60, 120, 1_000_000_001, u32::MAX) across jitter/skew/hitch/wrap.
+    for hz in [0u32, 60u32, 120u32, 1000000001u32, 0xFFFF_FFFFu32] {
+        let mut ctrl = clock.new_clock_controller(hz)
+        assert(ctrl.tick_dt_ns >= 1u64)
+        let mut c_tick: u32 = 0xFFFF_FFF0u32
+        let mut s_tick: u32 = 0xFFFF_FFE0u32
+        let mut now_ns: u64 = 1000000000u64
+        for step in 0u64 .. 64u64 {
+            let dt_step = if step == 30u64 {
+                500000000u64
+            } else {
+                15000000u64 + std.rand.below(mut pcg, 6000000u64)
+            }
+            now_ns += dt_step
+            c_tick = int.wrapping_add(c_tick, 1u32)
+            s_tick = int.wrapping_add(s_tick, 1u32)
+            let sent_ns = now_ns - (20000000u64 + std.rand.below(mut pcg, 40000000u64))
+            let acked = if std.rand.below(mut pcg, 5u64) == 0u64 {
+                None
+            } else {
+                Some(clock.SentInput(tick: s_tick, sent_ns))
+            }
+            let hold: u16 = if step % 9u64 == 0u64 {
+                65535u16
+            } else {
+                int.truncate(std.rand.below(mut pcg, 500u64))
+            }
+            let q4: i8 = int.truncate(std.rand.below(mut pcg, 40u64)) - 12i8
+            let starved: u8 = int.truncate(std.rand.below(mut pcg, 5u64))
+            let act = clock.on_snapshot(
+                mut ctrl,
+                now_ns,
+                acked,
+                hold,
+                clock.SentInput(tick: c_tick, sent_ns: now_ns),
+                s_tick,
+                q4,
+                starved,
+            )
+            match act {
+                InitialSnap(t) => {
+                    c_tick = t
+                },
+                HitchSnap(t) => {
+                    c_tick = t
+                },
+                Slew => {}
+            }
+            assert(fuzz_is_finite_f64(ctrl.relative_speed))
+            assert(float.ge(ctrl.relative_speed, 0.98) && float.le(ctrl.relative_speed, 1.02))
+            assert(fuzz_is_finite_f64(ctrl.target_depth_ticks))
+            assert(float.ge(ctrl.target_depth_ticks, 1.0) && float.le(ctrl.target_depth_ticks, 6.0))
+            let _ = clock.scale_dt_ns(ctrl, 16666667u64)
+        }
+    }
+    Ok(())
+}

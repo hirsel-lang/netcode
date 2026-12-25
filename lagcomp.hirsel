@@ -30,7 +30,12 @@ pub fn rewind_tick_for_target(
 ) -> f64 {
     let t_f: f64 = float.from_int(tick)
     let cap_f: f64 = float.from_int(max_rewind_ticks)
-    let clamped_delay = float.clamp(target_interp_delay_ticks, 0.0, cap_f)
+    let safe_delay = if float.is_nan(target_interp_delay_ticks) {
+        0.0
+    } else {
+        target_interp_delay_ticks
+    }
+    let clamped_delay = float.clamp(safe_delay, 0.0, cap_f)
     float.max(0.0, t_f - clamped_delay)
 }
 
@@ -85,9 +90,17 @@ pub fn clamp_rewind_time(
     let max_hard: f64 = float.from_int(max_hard_u32)
     let srtt_f: f64 = float.from_int(srtt_ns)
     let slack_f: f64 = float.from_int(JITTER_SLACK_NS)
-    let max_plausible = ((srtt_f * 0.5 + slack_f) / tick_dt_ns) + interp_delay_ticks
-    let max_back = float.min(max_hard, max_plausible)
+    let safe_delay = if float.is_nan(interp_delay_ticks) || float.lt(interp_delay_ticks, 0.0) {
+        0.0
+    } else {
+        interp_delay_ticks
+    }
+    let max_plausible = ((srtt_f * 0.5 + slack_f) / tick_dt_ns) + safe_delay
+    let max_back = float.max(0.0, float.min(max_hard, max_plausible))
     let earliest = float.max(0.0, s_f - max_back)
+    if float.is_nan(requested_view_tick) {
+        return (s_f, max_hard_u32, true)
+    }
     let clamped = float.clamp(requested_view_tick, earliest, s_f)
     let was_clamped = float.lt(requested_view_tick, earliest) || float.gt(requested_view_tick, s_f)
     (clamped, max_hard_u32, was_clamped)
@@ -193,6 +206,9 @@ pub fn explicit_rewind_policy(
 
 /// Compute hybrid ballistic catch-up duration in seconds, capped by `cfg.max_rewind_ms`.
 pub fn ballistic_catchup_seconds(cfg: types.NetConfig, server_tick: u32, rewind_tick: f64) -> f64 {
+    if float.is_nan(rewind_tick) {
+        return 0.0
+    }
     let hz_f: f64 = if cfg.tick_hz == 0u32 {
         60.0
     } else {

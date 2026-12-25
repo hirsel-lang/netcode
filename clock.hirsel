@@ -161,7 +161,8 @@ pub fn update_rtt(mut est: RttEstimator, now_ns: u64, send_ns: u64, ack_hold_32u
             est.bucket_min_ns[i] = raw_ns
             est.bucket_time_ns[i] = now_ns
         }
-    } else if now_ns >= est.bucket_time_ns[bi] + PING_BUCKET_SPAN_NS {
+    } else if now_ns >= est.bucket_time_ns[bi]
+        && now_ns - est.bucket_time_ns[bi] >= PING_BUCKET_SPAN_NS {
         let next_i: u64 = (bi + 1u64) % PING_BUCKETS
         est.bucket_idx = int.truncate(next_i)
         est.bucket_min_ns[next_i] = raw_ns
@@ -206,8 +207,16 @@ pub fn min_rtt_ns(est: RttEstimator) -> u64 {
     let a = est.bucket_min_ns[0]
     let b = est.bucket_min_ns[1]
     let c = est.bucket_min_ns[2]
-    let hi = order.max(a, order.max(b, c))
-    (a + b + c - hi) / 2u64
+    let (x, y) = if a >= b && a >= c {
+        (b, c)
+    } else if b >= a && b >= c {
+        (a, c)
+    } else {
+        (a, b)
+    }
+    let lo = order.min(x, y)
+    let hi = order.max(x, y)
+    lo + (hi - lo) / 2u64
 }
 
 /// Estimated one-way jitter in nanoseconds (rtt_dev / 2).
@@ -254,7 +263,7 @@ pub fn new_clock_controller(tick_hz: u32) -> ClockController noalloc {
     let dt_ns: u64 = if tick_hz == 0u32 {
         16666667u64
     } else {
-        1000000000u64 / hz64
+        order.max(1u64, 1000000000u64 / hz64)
     }
     ClockController(
         tick_dt_ns: dt_ns,
@@ -279,13 +288,22 @@ pub fn new_clock_controller(tick_hz: u32) -> ClockController noalloc {
 
 /// Compute adaptive target server buffer depth D* in [1.0, 6.0] ticks.
 pub fn compute_target_depth(jitter_ns: f64, tick_dt_ns: u64, input_starved_bits: u8) -> f64 {
-    let dt_f: f64 = float.from_int(tick_dt_ns)
+    let dt_f: f64 = if tick_dt_ns == 0u64 {
+        16666667.0
+    } else {
+        float.from_int(tick_dt_ns)
+    }
+    let safe_jitter = if float.is_nan(jitter_ns) {
+        0.0
+    } else {
+        jitter_ns
+    }
     let starve_bump: f64 = if input_starved_bits > 0u8 {
         0.5
     } else {
         0.0
     }
-    let raw: f64 = 1.0 + (2.5 * jitter_ns) / dt_f + starve_bump
+    let raw: f64 = 1.0 + (2.5 * safe_jitter) / dt_f + starve_bump
     float.clamp(raw, 1.0, 6.0)
 }
 
@@ -355,7 +373,7 @@ fn jump(mut ctrl: ClockController, latest: SentInput, slow_margin: f64) -> u32 {
     ctrl.consec_err = 0u32
     ctrl.has_prev_error = false
     ctrl.settling_from = Some(target)
-    ctrl.hard_snap_count += 1u32
+    ctrl.hard_snap_count = int.saturating_add(ctrl.hard_snap_count, 1u32)
     target
 }
 

@@ -308,3 +308,245 @@ fn big_slice(b: netcode.datagram.Batch) -> netcode.datagram.Batch {
     let _ = netcode.datagram.push(mut one, netcode.datagram.bytes_of(b, 0), 0, 0)
     one
 }
+
+/// Adversarial fuzz over UDP send/receive batch refusals, crafted overflow Item offsets,
+/// randomized peer/stranger/oversize/truncated interleaved traffic, and exact counter accounting.
+/// Catches: u64 overflow in udp_send_batch bounds check (`at + len`), partial send on bad batch,
+/// stranger/oversize/truncated datagrams leaking into admitted items, or counter drift.
+@test
+fn law_fuzz_udp_batch_refusals_and_peer_isolation(
+    network: Net,
+    clock: Clock,
+) -> Result[(), ()] waits {
+    let options = UdpOptions(
+        slots: 32,
+        slot_bytes: 2048,
+        recv_bytes: 131072,
+        send_bytes: 131072,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let (
+        take recv_sock,
+        recv_addr,
+    ) = result.unwrap(host.udp_bind(network, net.localhost(0), options))
+    let mut receiver = take recv_sock
+    let (
+        take peer_sock,
+        peer_addr,
+    ) = result.unwrap(host.udp_bind(network, net.localhost(0), options))
+    let mut peer = take peer_sock
+    let mut stranger_a = result.unwrap(host.udp_open(network, false, options))
+    let mut stranger_b = result.unwrap(host.udp_open(network, false, options))
+
+    let mut tx: List[UdpTx] = list.with_capacity(8)
+    let mut short_tx: List[UdpTx] = list.with_capacity(1)
+    let until = At(clock, host.mono_ns(clock) + 5000000000)
+
+    // 1. Crafted malformed Batch items: at + len u64 overflow, past-end, len > payload, empty batch.
+    let mut overflow_batch = netcode.datagram.new_batch(2, 1200)
+    let _ = netcode.datagram.push(mut overflow_batch, pattern_frame(1, 16), 0, 0)
+    list.push(
+        mut overflow_batch.items,
+        netcode.datagram.Item(
+            at: 0xFFFF_FFFF_FFFF_FFFFu64,
+            len: 1u64,
+            stamp_ns: 0u64,
+            generation: 0u32,
+        ),
+    )
+    let Error(
+        Oversize(max: 1200),
+    ) = udp.udp_send_batch(mut peer, recv_addr, overflow_batch, 0, 0, mut tx, until) else {
+        return Error(())
+    }
+
+    let mut overflow_batch2 = netcode.datagram.new_batch(1, 1200)
+    list.push(
+        mut overflow_batch2.items,
+        netcode.datagram.Item(
+            at: 0xFFFF_FFFF_FFFF_FFF8u64,
+            len: 16u64,
+            stamp_ns: 0u64,
+            generation: 0u32,
+        ),
+    )
+    let Error(
+        Oversize(max: 1200),
+    ) = udp.udp_send_batch(mut peer, recv_addr, overflow_batch2, 0, 0, mut tx, until) else {
+        return Error(())
+    }
+
+    let mut past_end = netcode.datagram.new_batch(1, 1200)
+    list.push(
+        mut past_end.items,
+        netcode.datagram.Item(at: 10u64, len: 1u64, stamp_ns: 0u64, generation: 0u32),
+    )
+    let Error(
+        Oversize(max: 1200),
+    ) = udp.udp_send_batch(mut peer, recv_addr, past_end, 0, 0, mut tx, until) else {
+        return Error(())
+    }
+
+    let empty_batch = netcode.datagram.new_batch(2, 1200)
+    let Ok(
+        Blocked,
+    ) = udp.udp_send_batch(mut peer, recv_addr, empty_batch, 0, 0, mut tx, until) else {
+        return Error(())
+    }
+
+    // Two valid items with 1-slot tx_scratch refuses Exhausted before sending either.
+    let mut two_batch = netcode.datagram.new_batch(2, 1200)
+    let Ok(()) = netcode.datagram.push(mut two_batch, pattern_frame(2, 32), 0, 0) else {
+        return Error(())
+    }
+    let Ok(()) = netcode.datagram.push(mut two_batch, pattern_frame(3, 64), 0, 0) else {
+        return Error(())
+    }
+    let Error(
+        Exhausted,
+    ) = udp.udp_send_batch(mut peer, recv_addr, two_batch, 0, 0, mut short_tx, until) else {
+        return Error(())
+    }
+
+    // Verify ZERO packets leaked onto receiver socket from any of the refused calls above.
+    let mut drain_buf: Bytes = list.with_capacity(2048)
+    let mut drain_pkts: List[UdpPacket] = list.with_capacity(4)
+    assert(result.unwrap(host.udp_try_recv(mut receiver, mut drain_buf, mut drain_pkts)) == 0)
+
+    // 2. Randomized 24-round loopback fuzz mixing valid peer batches, oversize peer datagrams,
+    //    and two strangers, verifying byte-exact isolation and exact counter conservation.
+    let mut pcg = std.rand.new(0xF022_1001u64, 91u64)
+    let mut counters = netcode.datagram.zero_counters()
+    let mut want_moved = 0u64
+    let mut want_stale = 0u64
+    let mut want_oversize = 0u64
+    let mut pkts: List[UdpPacket] = list.with_capacity(8)
+    let mut rx_batch = netcode.datagram.new_batch(8, 512)
+    for round in 0u64 .. 24u64 {
+        let mut expected_frames: List[Bytes] = list.new()
+        let mut sent_this_round = 0u64
+        let count = 1u64 + std.rand.below(mut pcg, 4u64)
+        for k in 0u64 .. count {
+            let kind = std.rand.below(mut pcg, 10u64)
+            if kind < 5u64 {
+                // Valid peer datagram in [0, 512] bytes.
+                let sz = if k == 0u64 && round % 4u64 == 0u64 {
+                    0u64
+                } else {
+                    std.rand.below(mut pcg, 513u64)
+                }
+                let frame = pattern_frame(round * 31u64 + k + 1u64, sz)
+                let ecn: u8 = int.truncate(std.rand.below(mut pcg, 4u64))
+                assert(
+                    result
+                        .unwrap(udp.udp_send_one(
+                        mut peer,
+                        recv_addr,
+                        512u64,
+                        frame,
+                        ecn,
+                        0u8,
+                        mut tx,
+                    ))
+                        == 1u64,
+                )
+                list.push(mut expected_frames, take frame)
+                want_moved += 1u64
+                sent_this_round += 1u64
+            } else if kind < 8u64 {
+                // Stranger traffic (from either stranger_a or stranger_b).
+                let sz = 1u64 + std.rand.below(mut pcg, 200u64)
+                let frame = pattern_frame(9000u64 + round * 7u64 + k, sz)
+                if kind == 5u64 {
+                    assert(
+                        result
+                            .unwrap(udp.udp_send_one(
+                            mut stranger_a,
+                            recv_addr,
+                            1200u64,
+                            frame,
+                            0u8,
+                            0u8,
+                            mut tx,
+                        ))
+                            == 1u64,
+                    )
+                } else {
+                    assert(
+                        result
+                            .unwrap(udp.udp_send_one(
+                            mut stranger_b,
+                            recv_addr,
+                            1200u64,
+                            frame,
+                            0u8,
+                            0u8,
+                            mut tx,
+                        ))
+                            == 1u64,
+                    )
+                }
+                want_stale += 1u64
+                sent_this_round += 1u64
+            } else {
+                // Oversize peer datagram (> 512 bytes, <= 700 bytes).
+                let sz = 513u64 + std.rand.below(mut pcg, 180u64)
+                let frame = pattern_frame(5000u64 + round * 11u64 + k, sz)
+                assert(
+                    result
+                        .unwrap(udp.udp_send_one(
+                        mut peer,
+                        recv_addr,
+                        1200u64,
+                        frame,
+                        0u8,
+                        0u8,
+                        mut tx,
+                    ))
+                        == 1u64,
+                )
+                want_oversize += 1u64
+                sent_this_round += 1u64
+            }
+        }
+        netcode.datagram.clear(mut rx_batch)
+        let gen: u32 = int.truncate(round + 1u64)
+        let before_total = counters.moved + counters.stale + counters.oversize + counters.truncated
+        while (counters.moved + counters.stale + counters.oversize + counters.truncated) -
+            before_total
+            < sent_this_round {
+            let cap_left = 8u64 - netcode.datagram.count(rx_batch)
+            if list.capacity(pkts) > cap_left {
+                pkts = list.with_capacity(cap_left)
+            }
+            let Ok(
+                _,
+            ) = udp.udp_recv_batch(
+                mut receiver,
+                peer_addr,
+                mut rx_batch,
+                gen,
+                mut counters,
+                mut pkts,
+                clock,
+                until,
+            ) else {
+                return Error(())
+            }
+        }
+        assert(netcode.datagram.count(rx_batch) == list.len(expected_frames))
+        for i in 0u64 .. list.len(expected_frames) {
+            let netcode.datagram.Item(generation: item_gen, ..) = rx_batch.items[i]
+            assert(netcode.datagram.bytes_of(rx_batch, i) == expected_frames[i])
+            assert(item_gen == gen)
+        }
+    }
+    assert(
+        counters.moved == want_moved
+            && counters.stale == want_stale
+            && counters.oversize == want_oversize,
+    )
+    assert(counters.truncated == 0u64)
+    Ok(())
+}

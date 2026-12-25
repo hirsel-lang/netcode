@@ -232,9 +232,12 @@ fn flat_chunk_slot(fw: FlatVoxelWorld, cx: i32, cy: i32, cz: i32) -> i32 noalloc
     if fw.dim_x == 0u64 || cx < fw.min_cx || cy < fw.min_cy || cz < fw.min_cz {
         return -1i32
     }
-    let lx = nonneg_i32_to_u64(cx - fw.min_cx)
-    let ly = nonneg_i32_to_u64(cy - fw.min_cy)
-    let lz = nonneg_i32_to_u64(cz - fw.min_cz)
+    let lx64: i64 = int.widen(cx) - int.widen(fw.min_cx)
+    let ly64: i64 = int.widen(cy) - int.widen(fw.min_cy)
+    let lz64: i64 = int.widen(cz) - int.widen(fw.min_cz)
+    let lx: u64 = int.truncate(lx64)
+    let ly: u64 = int.truncate(ly64)
+    let lz: u64 = int.truncate(lz64)
     if lx >= fw.dim_x || ly >= fw.dim_y || lz >= fw.dim_z {
         return -1i32
     }
@@ -299,10 +302,17 @@ pub fn flat_has_air_path(
     if src == dst {
         return true
     }
-    let dx = int.abs(dst.x - src.x)
-    let dy = int.abs(dst.y - src.y)
-    let dz = int.abs(dst.z - src.z)
-    if dx > max_radius || dy > max_radius || dz > max_radius {
+    if max_radius < 0i32 {
+        return true
+    }
+    let max_r: i64 = int.widen(max_radius)
+    let dx64: i64 = int.widen(dst.x) - int.widen(src.x)
+    let dy64: i64 = int.widen(dst.y) - int.widen(src.y)
+    let dz64: i64 = int.widen(dst.z) - int.widen(src.z)
+    let dx = int.abs(dx64)
+    let dy = int.abs(dy64)
+    let dz = int.abs(dz64)
+    if dx > max_r || dy > max_r || dz > max_r {
         return true
     }
     let s_slot = flat_chunk_slot(fw, src.x, src.y, src.z)
@@ -389,18 +399,21 @@ pub fn flat_has_air_path(
     if fast_ok {
         return true
     }
-    let min_x = order.min(src.x, dst.x) - 1i32
-    let max_x = order.max(src.x, dst.x) + 1i32
-    let min_y = order.min(src.y, dst.y) - 1i32
-    let max_y = order.max(src.y, dst.y) + 1i32
-    let min_z = order.min(src.z, dst.z) - 1i32
-    let max_z = order.max(src.z, dst.z) + 1i32
-    let rx = nonneg_i32_to_u64(max_x - min_x) + 1u64
-    let ry = nonneg_i32_to_u64(max_y - min_y) + 1u64
-    let rz = nonneg_i32_to_u64(max_z - min_z) + 1u64
-    if rx * ry * rz > 512u64 {
+    let min_x64 = order.max(-2147483648i64, int.widen(order.min(src.x, dst.x)) - 1i64)
+    let max_x64 = order.min(2147483647i64, int.widen(order.max(src.x, dst.x)) + 1i64)
+    let min_y64 = order.max(-2147483648i64, int.widen(order.min(src.y, dst.y)) - 1i64)
+    let max_y64 = order.min(2147483647i64, int.widen(order.max(src.y, dst.y)) + 1i64)
+    let min_z64 = order.max(-2147483648i64, int.widen(order.min(src.z, dst.z)) - 1i64)
+    let max_z64 = order.min(2147483647i64, int.widen(order.max(src.z, dst.z)) + 1i64)
+    let rx: u64 = int.truncate(max_x64 - min_x64) + 1u64
+    let ry: u64 = int.truncate(max_y64 - min_y64) + 1u64
+    let rz: u64 = int.truncate(max_z64 - min_z64) + 1u64
+    if rx > 512u64 || ry > 512u64 || rz > 512u64 || rx * ry > 512u64 || rx * ry * rz > 512u64 {
         return true
     }
+    let min_x: i32 = int.truncate(min_x64)
+    let min_y: i32 = int.truncate(min_y64)
+    let min_z: i32 = int.truncate(min_z64)
     let mut visited: Inline[u8, 512] = [0u8; 512]
     let mut qx: Inline[i32, 512] = [0i32; 512]
     let mut qy: Inline[i32, 512] = [0i32; 512]
@@ -442,36 +455,47 @@ pub fn flat_has_air_path(
             if enter_face != 255u8 && !voxel.air_vis_connected(air_vis, enter_face, face) {
                 continue
             }
-            let nx = cx
+            let nx64 = int.widen(cx)
                 + (
                     if face == voxel.FACE_PX {
-                        1i32
+                        1i64
                     } else if face == voxel.FACE_NX {
-                        -1i32
+                        -1i64
                     } else {
-                        0i32
+                        0i64
                     }
                 )
-            let ny = cy
+            let ny64 = int.widen(cy)
                 + (
                     if face == voxel.FACE_PY {
-                        1i32
+                        1i64
                     } else if face == voxel.FACE_NY {
-                        -1i32
+                        -1i64
                     } else {
-                        0i32
+                        0i64
                     }
                 )
-            let nz = cz
+            let nz64 = int.widen(cz)
                 + (
                     if face == voxel.FACE_PZ {
-                        1i32
+                        1i64
                     } else if face == voxel.FACE_NZ {
-                        -1i32
+                        -1i64
                     } else {
-                        0i32
+                        0i64
                     }
                 )
+            if nx64 < min_x64
+                || nx64 > max_x64
+                || ny64 < min_y64
+                || ny64 > max_y64
+                || nz64 < min_z64
+                || nz64 > max_z64 {
+                continue
+            }
+            let nx: i32 = int.truncate(nx64)
+            let ny: i32 = int.truncate(ny64)
+            let nz: i32 = int.truncate(nz64)
             let n_enter = voxel.opposite_face(face)
             let n_slot = flat_chunk_slot(fw, nx, ny, nz)
             if n_slot >= 0i32 {
@@ -482,9 +506,6 @@ pub fn flat_has_air_path(
             }
             if nx == dst.x && ny == dst.y && nz == dst.z {
                 return true
-            }
-            if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
-                continue
             }
             let vidx = (nonneg_i32_to_u64(ny - min_y) * rz + nonneg_i32_to_u64(nz - min_z)) * rx
                 + nonneg_i32_to_u64(nx - min_x)
@@ -548,11 +569,11 @@ fn lerp_i32(lo: i32, hi: i32, idx: u64, steps_m1: u64) -> i32 noalloc {
     if lo >= hi || steps_m1 == 0u64 {
         return lo
     }
-    let span: i64 = int.widen(hi - lo)
+    let span: i64 = int.widen(hi) - int.widen(lo)
     let i64v: i64 = int.truncate(idx)
     let sm1: i64 = int.truncate(steps_m1)
-    let off: i32 = int.truncate((span * i64v + (sm1 >> 1i64)) / sm1)
-    lo + off
+    let off: i64 = (span * i64v + (sm1 >> 1i64)) / sm1
+    int.truncate(int.widen(lo) + off)
 }
 
 /// Single-DDA 8x8 bit-lane ray bundle (`u64` of 64 live parallel rays)
@@ -565,12 +586,12 @@ pub fn test_pair_bitlane_bundle(
 ) -> bool {
     let box_a = entity_expanded_voxel_box(a, cfg)
     let box_b = entity_expanded_voxel_box(b, cfg)
-    if box_a.max_x + 1i32 >= box_b.min_x
-        && box_b.max_x + 1i32 >= box_a.min_x
-        && box_a.max_y + 1i32 >= box_b.min_y
-        && box_b.max_y + 1i32 >= box_a.min_y
-        && box_a.max_z + 1i32 >= box_b.min_z
-        && box_b.max_z + 1i32 >= box_a.min_z {
+    if int.widen(box_a.max_x) + 1i64 >= int.widen(box_b.min_x)
+        && int.widen(box_b.max_x) + 1i64 >= int.widen(box_a.min_x)
+        && int.widen(box_a.max_y) + 1i64 >= int.widen(box_b.min_y)
+        && int.widen(box_b.max_y) + 1i64 >= int.widen(box_a.min_y)
+        && int.widen(box_a.max_z) + 1i64 >= int.widen(box_b.min_z)
+        && int.widen(box_b.max_z) + 1i64 >= int.widen(box_a.min_z) {
         return true
     }
     let ca_min = voxel.voxel_to_chunk(box_a.min_x, box_a.min_y, box_a.min_z)
@@ -768,18 +789,14 @@ fn ray_segment_clear_a1(
     y1: i32,
     z1: i32,
 ) -> bool {
-    let dx = x1 - x0
-    let dy = y1 - y0
-    let dz = z1 - z0
-    let steps_i32 = order.max(int.abs(dx), order.max(int.abs(dy), int.abs(dz)))
-    if steps_i32 <= 1i32 {
+    let dx64: i64 = int.widen(x1) - int.widen(x0)
+    let dy64: i64 = int.widen(y1) - int.widen(y0)
+    let dz64: i64 = int.widen(z1) - int.widen(z0)
+    let s64: i64 = order.max(int.abs(dx64), order.max(int.abs(dy64), int.abs(dz64)))
+    if s64 <= 1i64 {
         return true
     }
-    let steps = nonneg_i32_to_u64(steps_i32)
-    let s64: i64 = int.widen(steps_i32)
-    let dx64: i64 = int.widen(dx)
-    let dy64: i64 = int.widen(dy)
-    let dz64: i64 = int.widen(dz)
+    let steps: u64 = int.truncate(s64)
     let dx_fp: i64 = (dx64 << 16i64) / s64
     let dy_fp: i64 = (dy64 << 16i64) / s64
     let dz_fp: i64 = (dz64 << 16i64) / s64
@@ -891,15 +908,14 @@ pub fn entity_future_head_air_safe(
     let mut cx = x0
     let mut cy = y0
     let mut cz = z0
-    let steps = order.max(int.abs(x1 - x0), order.max(int.abs(y1 - y0), int.abs(z1 - z0)))
-    if steps <= 0i32 {
+    let dx64: i64 = int.widen(x1) - int.widen(x0)
+    let dy64: i64 = int.widen(y1) - int.widen(y0)
+    let dz64: i64 = int.widen(z1) - int.widen(z0)
+    let s64: i64 = order.max(int.abs(dx64), order.max(int.abs(dy64), int.abs(dz64)))
+    if s64 <= 0i64 {
         return (cx, cy, cz)
     }
-    let n = nonneg_i32_to_u64(steps)
-    let s64: i64 = int.widen(steps)
-    let dx64: i64 = int.widen(x1 - x0)
-    let dy64: i64 = int.widen(y1 - y0)
-    let dz64: i64 = int.widen(z1 - z0)
+    let n: u64 = int.truncate(s64)
     let dx_fp: i64 = (dx64 << 16i64) / s64
     let dy_fp: i64 = (dy64 << 16i64) / s64
     let dz_fp: i64 = (dz64 << 16i64) / s64
@@ -938,12 +954,12 @@ pub fn test_pair_16_rays_boxes(
     fut_b: (i32, i32, i32),
     max_air_chunk_radius: i32,
 ) -> bool {
-    if box_a.max_x + 1i32 >= box_b.min_x
-        && box_b.max_x + 1i32 >= box_a.min_x
-        && box_a.max_y + 1i32 >= box_b.min_y
-        && box_b.max_y + 1i32 >= box_a.min_y
-        && box_a.max_z + 1i32 >= box_b.min_z
-        && box_b.max_z + 1i32 >= box_a.min_z {
+    if int.widen(box_a.max_x) + 1i64 >= int.widen(box_b.min_x)
+        && int.widen(box_b.max_x) + 1i64 >= int.widen(box_a.min_x)
+        && int.widen(box_a.max_y) + 1i64 >= int.widen(box_b.min_y)
+        && int.widen(box_b.max_y) + 1i64 >= int.widen(box_a.min_y)
+        && int.widen(box_a.max_z) + 1i64 >= int.widen(box_b.min_z)
+        && int.widen(box_b.max_z) + 1i64 >= int.widen(box_a.min_z) {
         return true
     }
     let ca_min = voxel.voxel_to_chunk(box_a.min_x, box_a.min_y, box_a.min_z)
@@ -986,10 +1002,10 @@ pub fn test_pair_16_rays_boxes(
     // Velocity look-ahead probe: reveal peekers `look_ahead_s` before they cross a corner.
     let (fax, fay, faz) = fa
     let (fbx, fby, fbz) = fb
-    if fax != ((bsa.min_x + bsa.max_x) >> 1i32)
-        || faz != ((bsa.min_z + bsa.max_z) >> 1i32)
-        || fbx != ((bsb.min_x + bsb.max_x) >> 1i32)
-        || fbz != ((bsb.min_z + bsb.max_z) >> 1i32) {
+    if int.widen(fax) != ((int.widen(bsa.min_x) + int.widen(bsa.max_x)) >> 1i64)
+        || int.widen(faz) != ((int.widen(bsa.min_z) + int.widen(bsa.max_z)) >> 1i64)
+        || int.widen(fbx) != ((int.widen(bsb.min_x) + int.widen(bsb.max_x)) >> 1i64)
+        || int.widen(fbz) != ((int.widen(bsb.min_z) + int.widen(bsb.max_z)) >> 1i64) {
         if ray_segment_clear_a1(fw, fax, fay, faz, fbx, fby, fbz) {
             return true
         }
@@ -1054,18 +1070,14 @@ fn l0_segment_clear(
     y1: i32,
     z1: i32,
 ) -> bool {
-    let dx = x1 - x0
-    let dy = y1 - y0
-    let dz = z1 - z0
-    let steps_i32 = order.max(int.abs(dx), order.max(int.abs(dy), int.abs(dz)))
-    if steps_i32 <= 1i32 {
+    let dx64: i64 = int.widen(x1) - int.widen(x0)
+    let dy64: i64 = int.widen(y1) - int.widen(y0)
+    let dz64: i64 = int.widen(z1) - int.widen(z0)
+    let s64: i64 = order.max(int.abs(dx64), order.max(int.abs(dy64), int.abs(dz64)))
+    if s64 <= 1i64 {
         return true
     }
-    let steps = nonneg_i32_to_u64(steps_i32)
-    let s64: i64 = int.widen(steps_i32)
-    let dx64: i64 = int.widen(dx)
-    let dy64: i64 = int.widen(dy)
-    let dz64: i64 = int.widen(dz)
+    let steps: u64 = int.truncate(s64)
     let dx_fp: i64 = (dx64 << 16i64) / s64
     let dy_fp: i64 = (dy64 << 16i64) / s64
     let dz_fp: i64 = (dz64 << 16i64) / s64
@@ -1109,7 +1121,9 @@ pub fn new_fow_engine(cfg: FowConfig) -> FowEngine {
     let slices: u64 = if cfg.fow_hz == 0u32 || cfg.server_hz <= cfg.fow_hz {
         1u64
     } else {
-        int.widen((cfg.server_hz + cfg.fow_hz - 1u32) / cfg.fow_hz)
+        let srv64: u64 = int.widen(cfg.server_hz)
+        let fow64: u64 = int.widen(cfg.fow_hz)
+        (srv64 + fow64 - 1u64) / fow64
     }
     let pairs = n * n
     let mut last_vis_ms: List[u64] = list.with_capacity(pairs)
@@ -1202,12 +1216,12 @@ pub fn step_fow_slice(
                     vis_set(mut eng.matrix, j16, i16, true)
                 } else {
                     let persist = eng.has_ever_vis[p_ij] != 0u8
-                        && now_ms <= eng.last_vis_ms[p_ij] + eng.cfg.persist_ms
+                        && now_ms <= int.saturating_add(eng.last_vis_ms[p_ij], eng.cfg.persist_ms)
                     vis_set(mut eng.matrix, i16, j16, persist)
                     vis_set(mut eng.matrix, j16, i16, persist)
                 }
             } else if eng.has_ever_vis[p_ij] != 0u8
-                && now_ms > eng.last_vis_ms[p_ij] + eng.cfg.persist_ms {
+                && now_ms > int.saturating_add(eng.last_vis_ms[p_ij], eng.cfg.persist_ms) {
                 if vis_get(eng.matrix, i16, j16) {
                     vis_set(mut eng.matrix, i16, j16, false)
                     vis_set(mut eng.matrix, j16, i16, false)

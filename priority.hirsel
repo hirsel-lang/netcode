@@ -349,7 +349,8 @@ pub fn compute_delta_priority(
         dp += int.widen(BOOST_SQUAD)
     }
     if age_ticks > AGE_ESCALATION_START {
-        let over: u64 = int.widen(age_ticks - AGE_ESCALATION_START)
+        // 64 * 128^2 = 1_048_576 > MAX_DELTA_PRIO; capping before squaring avoids u64 overflow.
+        let over: u64 = order.min(int.widen(age_ticks - AGE_ESCALATION_START), 128u64)
         let coeff: u64 = int.widen(AGE_ESCALATION_COEFF)
         dp += coeff * over * over
     }

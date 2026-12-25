@@ -45,7 +45,7 @@ pub fn udp_send_batch(
     let n = netcode.datagram.count(b)
     for i in 0u64 .. n {
         let netcode.datagram.Item(at, len, ..) = b.items[i]
-        if len > b.payload || at + len > list.len(b.data) {
+        if len > b.payload || at > list.len(b.data) || len > list.len(b.data) - at {
             let narrow: Option[u32] = int.try_narrow(b.payload)
             let max = match narrow {
                 Some(limit) => limit,
