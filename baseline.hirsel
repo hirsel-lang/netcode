@@ -487,6 +487,7 @@ pub type ClientEntitySlot: send + cross {
     cursor: u8,
     latest_tick: u32,
     in_scope: bool,
+    unique_latest_tag: Option[u8],
     latest_state: types.NetEntityState
 }
 
@@ -498,6 +499,7 @@ pub fn empty_client_entity_slot() -> ClientEntitySlot noalloc {
         cursor: 0,
         latest_tick: 0,
         in_scope: false,
+        unique_latest_tag: None,
         latest_state: types.empty_entity_state(),
     )
 }
@@ -555,6 +557,9 @@ pub fn find_client_baseline(
     if e >= c.max_entities {
         return None
     }
+    if c.entities[e].unique_latest_tag == Some(base_tick_tag) {
+        return Some(c.entities[e].latest_state)
+    }
     let mut best: Option[u64] = None
     for i in 0u64 .. CLIENT_BASELINE_SLOTS {
         let slot_tag: u8 = int.truncate(c.entities[e].ticks[i] & 255u32)
@@ -583,11 +588,17 @@ pub fn commit_client_entity(
         return
     }
     let cursor: u64 = int.widen(c.entities[e].cursor)
+    let tag: u8 = int.truncate(server_tick)
+    let mut unique_tag = Some(tag)
     let mut at = cursor
     for i in 0u64 .. CLIENT_BASELINE_SLOTS {
-        if c.entities[e].ticks[i] == server_tick && c.entities[e].valid[i] {
-            at = i
-            break
+        let tick = c.entities[e].ticks[i]
+        if int.truncate(tick) == tag && c.entities[e].valid[i] {
+            unique_tag = None
+            if tick == server_tick {
+                at = i
+                break
+            }
         }
     }
     if at == cursor {
@@ -600,6 +611,9 @@ pub fn commit_client_entity(
         c.entities[e].latest_tick = server_tick
         c.entities[e].latest_state = state
         c.entities[e].in_scope = true
+        c.entities[e].unique_latest_tag = unique_tag
+    } else {
+        c.entities[e].unique_latest_tag = None
     }
     clear_nack(mut c, entity_id)
 }
@@ -612,6 +626,7 @@ pub fn remove_client_entity(mut c: ClientBaselines, entity_id: u16, server_tick:
     if e >= c.max_entities {
         return
     }
+    c.entities[e].unique_latest_tag = None
     for i in 0u64 .. CLIENT_BASELINE_SLOTS {
         if !types.tick_after(c.entities[e].ticks[i], server_tick) {
             c.entities[e].valid[i] = false

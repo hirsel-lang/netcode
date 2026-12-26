@@ -341,11 +341,99 @@ fn law_impaired_session_across_tick_wrap() -> Result[(), ()] {
     Ok(())
 }
 
+fn check_client_tag_history(origin: u32, seed: u64) {
+    let mut edits: List[(u32, bool)] = list.new()
+    for age in 1u32 ..= 32u32 {
+        list.push(mut edits, (age, false))
+    }
+    list.push(mut edits, (1u32, false))
+    list.push(mut edits, (17u32, false))
+    for n in 0u32 .. 32u32 {
+        list.push(mut edits, (8192u32 - n * 256u32, false))
+    }
+    list.push(mut edits, (1u32, false))
+    list.push(mut edits, (4096u32, true))
+    list.push(mut edits, (8192u32, true))
+    let mut rng = std.rand.new(seed, 13u64)
+    for _ in 0u64 .. 128u64 {
+        let age: u32 = int.truncate(std.rand.below(mut rng, 1024u64))
+        list.push(mut edits, (age + 1u32, std.rand.below(mut rng, 8u64) == 0u64))
+    }
+
+    let mut c = baseline.new_client_baselines(2u64)
+    let mut fifo: List[(u32, u32)] = list.with_capacity(32u64)
+    list.fill(mut fifo, 32u64, (0u32, 0u32))
+    let mut latest = 0u32
+    let mut visible = types.empty_entity_state()
+    let mut revision = 0u32
+    for (age, remove) in edits {
+        revision += 1u32
+        let tick = int.wrapping_add(origin, age)
+        baseline.set_nack(mut c, 1u16)
+        if remove {
+            baseline.remove_client_entity(mut c, 1u16, tick)
+            for i in 0u64 .. 32u64 {
+                let (held, _) = fifo[i]
+                if held <= age {
+                    fifo[i] = (0u32, 0u32)
+                }
+            }
+            if latest <= age {
+                latest = 0u32
+                visible = types.empty_entity_state()
+            }
+        } else {
+            let state = link_state(1u64, revision)
+            baseline.commit_client_entity(mut c, tick, 1u16, state)
+            let mut replace_at = 0u64
+            for i in 1u64 .. 32u64 {
+                let (held, _) = fifo[i]
+                if held == age {
+                    replace_at = i
+                }
+            }
+            if replace_at == 0u64 {
+                let _ = list.remove(mut fifo, 0u64)
+                list.push(mut fifo, (age, revision))
+            } else {
+                fifo[replace_at] = (age, revision)
+            }
+            if age >= latest {
+                latest = age
+                visible = state
+            }
+        }
+        let visible_tick = if latest == 0u32 {
+            0u32
+        } else {
+            int.wrapping_add(origin, latest)
+        }
+        assert(c.entities[1].in_scope == (latest > 0u32))
+        assert(c.entities[1].latest_tick == visible_tick)
+        assert(c.entities[1].latest_state == visible)
+        assert((c.nack_pending[1] != 0u8) == (remove && latest > age))
+        for tag in 0u32 .. 256u32 {
+            let mut newest = 0u32
+            let mut want: Option[types.NetEntityState] = None
+            for (held, write) in fifo {
+                if held > newest && int.wrapping_add(origin, held) % 256u32 == tag {
+                    newest = held
+                    want = Some(link_state(1u64, write))
+                }
+            }
+            assert(baseline.find_client_baseline(c, 1u16, int.truncate(tag)) == want)
+        }
+    }
+}
+
 /// Baseline tag law: a delta names its baseline by the low 8 bits of the tick. The server's
 /// last acknowledged tick is 9, and the client later holds tick 265, which has the same tag.
 /// Catches: a server that still sends deltas against tick 9, which the client applies to 265.
 @test
 fn law_stale_baseline_tag_is_never_reused() -> Result[(), ()] {
+    check_client_tag_history(0u32, 9001u64)
+    check_client_tag_history(0xFFFF_FF00u32, 9002u64)
+    check_client_tag_history(0xFFFF_FFF7u32, 9003u64)
     let cfg = removal_config()
     let mut srv = full_server(cfg, 53u64, 54u64)
     transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
@@ -368,6 +456,22 @@ fn law_stale_baseline_tag_is_never_reused() -> Result[(), ()] {
             sealed,
             _,
         ) = removal_snapshot(mut srv, mut s_seal, now_ns, ks, no_vis, false, cli.baselines)
+        if tick == 265u32 {
+            let cut = list.slice(srv.scratch.plain, 0u64, list.len(srv.scratch.plain) - 1u64)
+            let hdr = result.unwrap(wire.read_outer_header(sealed))
+            let got = transport.client_handle_snapshot_payload(
+                mut cli,
+                hdr.pkt_seq,
+                now_ns,
+                cut,
+                no_reconcile,
+            )
+            assert(!is_ok(got))
+            assert(
+                baseline.find_client_baseline(cli.baselines, RM_E, 9u8)
+                    == Some(removal_state(9u32, 0i32)),
+            )
+        }
         if tick <= 10u32 || tick == 130u32 || tick >= 265u32 {
             removal_deliver(mut cli, c_open, sealed, now_ns)
             let slot = cli.baselines.entities[e]
