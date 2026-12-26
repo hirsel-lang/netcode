@@ -1310,37 +1310,87 @@ pub fn new_block_reassembler() -> BlockReassembler noalloc {
     )
 }
 
+fn copy_fragment_bulk(
+    mut buf: Inline[u8, 4096],
+    off: u64,
+    src: Inline[u8, 240],
+    plen: u64,
+) noalloc {
+    if plen < 16u64 {
+        let tail = plen - 8u64
+        let w0: u64 = inline.word_le(src, 0u64)
+        let w1: u64 = inline.word_le(src, tail)
+        inline.set_word_le(mut buf, off, w0)
+        inline.set_word_le(mut buf, off + tail, w1)
+        return
+    }
+    let mut i = 0u64
+    while i + 32u64 <= plen {
+        let c0: Simd[u8, 16] = inline.lanes(src, i)
+        let c1: Simd[u8, 16] = inline.lanes(src, i + 16u64)
+        inline.set_lanes(mut buf, off + i, c0)
+        inline.set_lanes(mut buf, off + i + 16u64, c1)
+        i += 32u64
+    }
+    if i + 16u64 <= plen {
+        let c0: Simd[u8, 16] = inline.lanes(src, i)
+        inline.set_lanes(mut buf, off + i, c0)
+        i += 16u64
+    }
+    if i < plen {
+        let tail = plen - 16u64
+        let c0: Simd[u8, 16] = inline.lanes(src, tail)
+        inline.set_lanes(mut buf, off + tail, c0)
+    }
+}
+
 pub fn ingest_block_fragment(mut re: BlockReassembler, frag: types.BlockFragment) -> bool noalloc {
     let plen: u64 = int.widen(frag.payload_len)
-    if frag.frag_count == 0u8
-        || frag.frag_count > 16u8
-        || frag.frag_idx >= frag.frag_count
-        || plen > types.CH1_FRAG_MAX_BYTES {
+    let fc = frag.frag_count
+    if fc == 0u8 || fc > 16u8 || frag.frag_idx >= fc || plen > types.CH1_FRAG_MAX_BYTES {
         return false
     }
     if re.expected_frags == 0u8 || re.active_block_id != frag.block_id {
         re.active_block_id = frag.block_id
-        re.expected_frags = frag.frag_count
+        re.expected_frags = fc
         re.received_mask = 0u64
         re.total_bytes = 0u32
         re.complete = false
     }
-    if frag.frag_count != re.expected_frags {
+    if fc != re.expected_frags {
         return false
     }
     let fi64: u64 = int.widen(frag.frag_idx)
-    let off = fi64 * types.CH1_FRAG_MAX_BYTES
     let bit = 1u64 << fi64
-    if (re.received_mask & bit) != 0u64 {
+    let prev_mask = re.received_mask
+    if (prev_mask & bit) != 0u64 {
         return false
     }
-    for i in 0u64 .. plen {
-        re.buf[off + i] = frag.payload[i]
+    if plen != 0u64 {
+        let off = fi64 * types.CH1_FRAG_MAX_BYTES
+        if plen < 4u64 {
+            re.buf[off] = frag.payload[0]
+            if plen > 1u64 {
+                re.buf[off + 1u64] = frag.payload[1]
+                if plen > 2u64 {
+                    re.buf[off + 2u64] = frag.payload[2]
+                }
+            }
+        } else if plen < 8u64 {
+            let tail = plen - 4u64
+            let w0: u32 = inline.word_le(frag.payload, 0u64)
+            let w1: u32 = inline.word_le(frag.payload, tail)
+            inline.set_word_le(mut re.buf, off, w0)
+            inline.set_word_le(mut re.buf, off + tail, w1)
+        } else {
+            copy_fragment_bulk(mut re.buf, off, frag.payload, plen)
+        }
+        re.total_bytes += int.truncate(plen)
     }
-    re.received_mask = re.received_mask | bit
-    re.total_bytes += int.widen(frag.payload_len)
-    let exp64: u64 = int.widen(re.expected_frags)
-    let full_mask = (1u64 << exp64) - 1u64
-    re.complete = re.received_mask == full_mask
-    re.complete
+    let new_mask = prev_mask | bit
+    re.received_mask = new_mask
+    let exp64: u64 = int.widen(fc)
+    let done = new_mask == (1u64 << exp64) - 1u64
+    re.complete = done
+    done
 }

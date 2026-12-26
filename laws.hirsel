@@ -4532,6 +4532,84 @@ fn law_snapshot_trailer_mandatory_prefix_error_preserves_send_state() -> Result[
 }
 
 @test
+fn law_snapshot_trailer_tiny_tight_capacity_zero_alloc() -> Result[(), ()] {
+    let cfg = test_config_254()
+    let own = types.empty_own_player_state()
+    let ks: List[priority.EntityKinematics] = list.new()
+    let vis: List[u64] = list.new()
+    for trailer_len in [1u64, 2u64, 3u64, 4u64] {
+        let mut trailer: Bytes = list.with_capacity(trailer_len)
+        for i in 0u64 .. trailer_len {
+            list.push(mut trailer, int.truncate(41u64 * i + 7u64))
+        }
+        for spare in [0u64, trailer_len - 1u64] {
+            let mut srv = result
+                .unwrap(transport.new_net_server(
+                cfg,
+                types.ViewerSlice(start: 0u64, end: 1u64),
+                1u64,
+                2u64,
+            ))
+            transport.activate_peer(mut srv, 0u16, 3u16, Addr(ip: net.LOCALHOST_V4, port: 52000u16))
+            let (
+                seq,
+                plain_len,
+                _,
+            ) = result
+                .unwrap(transport.server_build_snapshot_plain_with_trailer(
+                mut srv,
+                0u16,
+                1000000u64,
+                own,
+                ks,
+                vis,
+                false,
+                0u64,
+                trailer_len,
+            ))
+            let mut tight: Bytes = list.with_capacity(plain_len + spare)
+            for i in 0u64 .. plain_len {
+                list.push(mut tight, srv.scratch.plain[i])
+            }
+            let tight_cap = list.capacity(tight)
+            while list.len(tight) + spare < tight_cap {
+                list.push(mut tight, 0u8)
+            }
+            let target_len = list.len(tight)
+            assert(tight_cap - target_len == spare && spare < trailer_len)
+            srv.scratch.plain = take tight
+            let (
+                take cs,
+                take co,
+                take ss,
+                take so,
+            ) = result.unwrap(wire.make_token_crypto_pair(b"netcode-tight-cap"))
+            let _ = take cs
+            let _ = take co
+            let _ = take so
+            let mut sealer = take ss
+            let checked = bound bytes 0 {
+                let Error(
+                    CapacityRefused,
+                ) = transport.server_seal_snapshot_with_trailer(
+                    mut srv,
+                    mut sealer,
+                    0u16,
+                    seq,
+                    trailer,
+                ) else {
+                    fail("tight-capacity trailer did not refuse with CapacityRefused")
+                }
+                assert(list.len(srv.scratch.plain) == target_len)
+                assert(list.capacity(srv.scratch.plain) == tight_cap)
+            }
+            let _ = result.unwrap(checked)
+        }
+    }
+    Ok(())
+}
+
+@test
 fn law_unauthenticated_admission_bounds_sources_and_aggregate() -> Result[(), ()] {
     let loopback = net.LOCALHOST_V4
     let mapped: Ip = V6(0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0x7f00u16, 1u16)

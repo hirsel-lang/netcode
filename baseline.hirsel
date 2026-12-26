@@ -488,7 +488,8 @@ pub type ClientEntitySlot: send + cross {
     latest_tick: u32,
     in_scope: bool,
     unique_latest_tag: Option[u8],
-    latest_state: types.NetEntityState
+    latest_state: types.NetEntityState,
+    valid_mask: u32
 }
 
 pub fn empty_client_entity_slot() -> ClientEntitySlot noalloc {
@@ -501,8 +502,13 @@ pub fn empty_client_entity_slot() -> ClientEntitySlot noalloc {
         in_scope: false,
         unique_latest_tag: None,
         latest_state: types.empty_entity_state(),
+        valid_mask: 0u32,
     )
 }
+
+const NACK_SEQ_LO: Inline[u16, 8] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16]
+
+const NACK_SEQ_HI: Inline[u16, 8] = [8u16, 9u16, 10u16, 11u16, 12u16, 13u16, 14u16, 15u16]
 
 pub type ClientBaselines: send {
     max_entities: u64,
@@ -535,17 +541,166 @@ pub fn clear_nack(mut c: ClientBaselines, entity_id: u16) noalloc {
 /// Collect up to 16 pending NACK entity IDs to attach to the next outgoing input bundle.
 pub fn collect_nacks(c: ClientBaselines) -> (u8, Inline[u16, 16]) noalloc {
     let mut ids: Inline[u16, 16] = [0u16; 16]
+    let n = list.len(c.nack_pending)
     let mut count: u64 = 0
-    for e in 0u64 .. c.max_entities {
+    let mut e: u64 = 0
+    while e + 32u64 <= n {
+        let c0: Simd[u8, 16] = list.lanes(c.nack_pending, e)
+        let c1: Simd[u8, 16] = list.lanes(c.nack_pending, e + 16u64)
+        if !simd.any(c0 | c1) {
+            e += 32u64
+            continue
+        }
+        let zero: Simd[u8, 16] = simd.splat(0u8)
+        if simd.any(c0) {
+            let z0 = simd.bitmask(simd.eq(c0, zero))
+            if z0 == 0u64 {
+                if count == 0u64 {
+                    let vbase: Simd[u16, 8] = simd.splat(int.truncate(e))
+                    inline.set_lanes(
+                        mut ids,
+                        0u64,
+                        simd.wrapping_add(vbase, simd.from(NACK_SEQ_LO)),
+                    )
+                    inline.set_lanes(
+                        mut ids,
+                        8u64,
+                        simd.wrapping_add(vbase, simd.from(NACK_SEQ_HI)),
+                    )
+                    return (16u8, ids)
+                }
+                let base: u16 = int.truncate(e)
+                let mut j = 0u64
+                while count < types.MAX_NACKS_PER_PACKET {
+                    ids[count] = base + int.truncate(j)
+                    count += 1u64
+                    j += 1u64
+                }
+                return (16u8, ids)
+            }
+            let mut b0 = z0 ^ 0xffffu64
+            while b0 != 0u64 {
+                let off: u64 = int.widen(int.trailing_zeros(b0))
+                b0 = b0 & (b0 - 1u64)
+                ids[count] = int.truncate(e + off)
+                count += 1u64
+                if count >= types.MAX_NACKS_PER_PACKET {
+                    return (16u8, ids)
+                }
+            }
+        }
+        if simd.any(c1) {
+            let z1 = simd.bitmask(simd.eq(c1, zero))
+            if z1 == 0u64 {
+                if count == 0u64 {
+                    let vbase: Simd[u16, 8] = simd.splat(int.truncate(e + 16u64))
+                    inline.set_lanes(
+                        mut ids,
+                        0u64,
+                        simd.wrapping_add(vbase, simd.from(NACK_SEQ_LO)),
+                    )
+                    inline.set_lanes(
+                        mut ids,
+                        8u64,
+                        simd.wrapping_add(vbase, simd.from(NACK_SEQ_HI)),
+                    )
+                    return (16u8, ids)
+                }
+                let base: u16 = int.truncate(e + 16u64)
+                let mut j = 0u64
+                while count < types.MAX_NACKS_PER_PACKET {
+                    ids[count] = base + int.truncate(j)
+                    count += 1u64
+                    j += 1u64
+                }
+                return (16u8, ids)
+            }
+            let mut b1 = z1 ^ 0xffffu64
+            while b1 != 0u64 {
+                let off: u64 = int.widen(int.trailing_zeros(b1))
+                b1 = b1 & (b1 - 1u64)
+                ids[count] = int.truncate(e + 16u64 + off)
+                count += 1u64
+                if count >= types.MAX_NACKS_PER_PACKET {
+                    return (16u8, ids)
+                }
+            }
+        }
+        e += 32u64
+    }
+    while e + 16u64 <= n {
+        let c0: Simd[u8, 16] = list.lanes(c.nack_pending, e)
+        if simd.any(c0) {
+            let zero: Simd[u8, 16] = simd.splat(0u8)
+            let z0 = simd.bitmask(simd.eq(c0, zero))
+            if z0 == 0u64 && count == 0u64 {
+                let vbase: Simd[u16, 8] = simd.splat(int.truncate(e))
+                inline.set_lanes(mut ids, 0u64, simd.wrapping_add(vbase, simd.from(NACK_SEQ_LO)))
+                inline.set_lanes(mut ids, 8u64, simd.wrapping_add(vbase, simd.from(NACK_SEQ_HI)))
+                return (16u8, ids)
+            }
+            let mut b0 = z0 ^ 0xffffu64
+            while b0 != 0u64 {
+                let off: u64 = int.widen(int.trailing_zeros(b0))
+                b0 = b0 & (b0 - 1u64)
+                ids[count] = int.truncate(e + off)
+                count += 1u64
+                if count >= types.MAX_NACKS_PER_PACKET {
+                    return (16u8, ids)
+                }
+            }
+        }
+        e += 16u64
+    }
+    while e < n {
         if c.nack_pending[e] != 0u8 {
             ids[count] = int.truncate(e)
             count += 1u64
             if count >= types.MAX_NACKS_PER_PACKET {
-                break
+                return (16u8, ids)
             }
         }
+        e += 1u64
     }
     (int.truncate(count), ids)
+}
+
+fn find_client_baseline_scan(
+    c: ClientBaselines,
+    e: u64,
+    mask: u32,
+    base_tick_tag: u8,
+) -> Option[types.NetEntityState] noalloc {
+    let v_ff: Simd[u32, 8] = simd.splat(255u32)
+    let v_tag: Simd[u32, 8] = simd.splat(int.widen(base_tick_tag))
+    let t0: Simd[u32, 8] = inline.lanes(c.entities[e].ticks, 0u64)
+    let mut hits: u64 = simd.bitmask(simd.eq(t0 & v_ff, v_tag))
+    if (mask >> 8u32) != 0u32 {
+        let t1: Simd[u32, 8] = inline.lanes(c.entities[e].ticks, 8u64)
+        hits = hits | (simd.bitmask(simd.eq(t1 & v_ff, v_tag)) << 8u64)
+        if (mask >> 16u32) != 0u32 {
+            let t2: Simd[u32, 8] = inline.lanes(c.entities[e].ticks, 16u64)
+            let t3: Simd[u32, 8] = inline.lanes(c.entities[e].ticks, 24u64)
+            hits = hits
+                | (simd.bitmask(simd.eq(t2 & v_ff, v_tag)) << 16u64)
+                | (simd.bitmask(simd.eq(t3 & v_ff, v_tag)) << 24u64)
+        }
+    }
+    let hits32: u32 = int.truncate(hits) & mask
+    if hits32 == 0u32 {
+        return None
+    }
+    let first: u64 = int.widen(int.trailing_zeros(hits32) & 31u32)
+    let mut rem = hits32 & (hits32 - 1u32)
+    let mut best = first
+    while rem != 0u32 {
+        let i: u64 = int.widen(int.trailing_zeros(rem) & 31u32)
+        rem = rem & (rem - 1u32)
+        if types.tick_after(c.entities[e].ticks[i], c.entities[e].ticks[best]) {
+            best = i
+        }
+    }
+    Some(c.entities[e].states[best])
 }
 
 pub fn find_client_baseline(
@@ -560,21 +715,86 @@ pub fn find_client_baseline(
     if c.entities[e].unique_latest_tag == Some(base_tick_tag) {
         return Some(c.entities[e].latest_state)
     }
-    let mut best: Option[u64] = None
-    for i in 0u64 .. CLIENT_BASELINE_SLOTS {
-        let slot_tag: u8 = int.truncate(c.entities[e].ticks[i] & 255u32)
-        if slot_tag == base_tick_tag && c.entities[e].valid[i] {
-            let newer = match best {
-                Some(j) => types.tick_after(c.entities[e].ticks[i], c.entities[e].ticks[j]),
-                None => true
+    let mask = c.entities[e].valid_mask
+    if mask == 0u32 {
+        return None
+    }
+    find_client_baseline_scan(c, e, mask, base_tick_tag)
+}
+
+fn scan_commit_tail(
+    c: ClientBaselines,
+    e: u64,
+    mask: u32,
+    server_tick: u32,
+    tag: u8,
+    cursor: u64,
+    has_tag0: bool,
+) -> (u64, bool) noalloc {
+    let v_tick: Simd[u32, 4] = simd.splat(server_tick)
+    let v_ff: Simd[u32, 4] = simd.splat(255u32)
+    let v_tag: Simd[u32, 4] = simd.splat(int.widen(tag))
+    let mut th: u32 = if has_tag0 {
+        1u32
+    } else {
+        0u32
+    }
+    let t1: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 4u64)
+    let m1 = mask >> 4u32
+    let eh1: u32 = int.truncate(simd.bitmask(simd.eq(t1, v_tick))) & m1
+    if eh1 != 0u32 {
+        return (4u64 + int.widen(int.trailing_zeros(eh1) & 3u32), true)
+    }
+    if th == 0u32 {
+        th = int.truncate(simd.bitmask(simd.eq(t1 & v_ff, v_tag))) & m1
+    }
+    if (mask >> 8u32) != 0u32 {
+        let t2: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 8u64)
+        let t3: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 12u64)
+        let m23 = mask >> 8u32
+        let eh23: u32 = (
+            int.truncate(simd.bitmask(simd.eq(t2, v_tick)))
+                | (int.truncate(simd.bitmask(simd.eq(t3, v_tick))) << 4u32)
+        )
+            & m23
+        if eh23 != 0u32 {
+            return (8u64 + int.widen(int.trailing_zeros(eh23) & 7u32), true)
+        }
+        if th == 0u32 {
+            th = (
+                int.truncate(simd.bitmask(simd.eq(t2 & v_ff, v_tag)))
+                    | (int.truncate(simd.bitmask(simd.eq(t3 & v_ff, v_tag))) << 4u32)
+            )
+                & m23
+        }
+        if (mask >> 16u32) != 0u32 {
+            let t4: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 16u64)
+            let t5: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 20u64)
+            let t6: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 24u64)
+            let t7: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 28u64)
+            let m47 = mask >> 16u32
+            let eh47: u32 = (
+                int.truncate(simd.bitmask(simd.eq(t4, v_tick)))
+                    | (int.truncate(simd.bitmask(simd.eq(t5, v_tick))) << 4u32)
+                    | (int.truncate(simd.bitmask(simd.eq(t6, v_tick))) << 8u32)
+                    | (int.truncate(simd.bitmask(simd.eq(t7, v_tick))) << 12u32)
+            )
+                & m47
+            if eh47 != 0u32 {
+                return (16u64 + int.widen(int.trailing_zeros(eh47) & 15u32), true)
             }
-            if newer {
-                best = Some(i)
+            if th == 0u32 {
+                th = (
+                    int.truncate(simd.bitmask(simd.eq(t4 & v_ff, v_tag)))
+                        | (int.truncate(simd.bitmask(simd.eq(t5 & v_ff, v_tag))) << 4u32)
+                        | (int.truncate(simd.bitmask(simd.eq(t6 & v_ff, v_tag))) << 8u32)
+                        | (int.truncate(simd.bitmask(simd.eq(t7 & v_ff, v_tag))) << 12u32)
+                )
+                    & m47
             }
         }
     }
-    let at = best?
-    Some(c.entities[e].states[at])
+    (cursor, th != 0u32)
 }
 
 pub fn commit_client_entity(
@@ -587,25 +807,45 @@ pub fn commit_client_entity(
     if e >= c.max_entities {
         return
     }
+    let mask = c.entities[e].valid_mask
     let cursor: u64 = int.widen(c.entities[e].cursor)
     let tag: u8 = int.truncate(server_tick)
     let mut unique_tag = Some(tag)
     let mut at = cursor
-    for i in 0u64 .. CLIENT_BASELINE_SLOTS {
-        let tick = c.entities[e].ticks[i]
-        if int.truncate(tick) == tag && c.entities[e].valid[i] {
+    if mask != 0u32 {
+        let t0: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 0u64)
+        let v_tick: Simd[u32, 4] = simd.splat(server_tick)
+        let eh0: u32 = int.truncate(simd.bitmask(simd.eq(t0, v_tick))) & mask
+        if eh0 != 0u32 {
             unique_tag = None
-            if tick == server_tick {
-                at = i
-                break
+            at = int.widen(int.trailing_zeros(eh0) & 3u32)
+        } else {
+            let v_ff: Simd[u32, 4] = simd.splat(255u32)
+            let v_tag: Simd[u32, 4] = simd.splat(int.widen(tag))
+            let th0: u32 = int.truncate(simd.bitmask(simd.eq(t0 & v_ff, v_tag))) & mask
+            if (mask >> 4u32) == 0u32 {
+                if th0 != 0u32 {
+                    unique_tag = None
+                }
+            } else {
+                let (
+                    found_at,
+                    tag_seen,
+                ) = scan_commit_tail(c, e, mask, server_tick, tag, cursor, th0 != 0u32)
+                at = found_at
+                if tag_seen {
+                    unique_tag = None
+                }
             }
         }
     }
     if at == cursor {
-        c.entities[e].cursor = int.truncate((cursor + 1u64) % CLIENT_BASELINE_SLOTS)
+        c.entities[e].cursor = int.truncate((cursor + 1u64) & 31u64)
+        c.entities[e].ticks[at] = server_tick
+        c.entities[e].valid[at] = true
+        let at_u32: u32 = int.truncate(at)
+        c.entities[e].valid_mask = mask | (1u32 << at_u32)
     }
-    c.entities[e].ticks[at] = server_tick
-    c.entities[e].valid[at] = true
     c.entities[e].states[at] = state
     if !c.entities[e].in_scope || !types.tick_after(c.entities[e].latest_tick, server_tick) {
         c.entities[e].latest_tick = server_tick
@@ -615,7 +855,44 @@ pub fn commit_client_entity(
     } else {
         c.entities[e].unique_latest_tag = None
     }
-    clear_nack(mut c, entity_id)
+    c.nack_pending[e] = 0u8
+}
+
+fn mask_to_valid_flags(keep: u32) -> Inline[bool, 32] noalloc {
+    [
+        (keep & 0x0000_0001u32) != 0u32,
+        (keep & 0x0000_0002u32) != 0u32,
+        (keep & 0x0000_0004u32) != 0u32,
+        (keep & 0x0000_0008u32) != 0u32,
+        (keep & 0x0000_0010u32) != 0u32,
+        (keep & 0x0000_0020u32) != 0u32,
+        (keep & 0x0000_0040u32) != 0u32,
+        (keep & 0x0000_0080u32) != 0u32,
+        (keep & 0x0000_0100u32) != 0u32,
+        (keep & 0x0000_0200u32) != 0u32,
+        (keep & 0x0000_0400u32) != 0u32,
+        (keep & 0x0000_0800u32) != 0u32,
+        (keep & 0x0000_1000u32) != 0u32,
+        (keep & 0x0000_2000u32) != 0u32,
+        (keep & 0x0000_4000u32) != 0u32,
+        (keep & 0x0000_8000u32) != 0u32,
+        (keep & 0x0001_0000u32) != 0u32,
+        (keep & 0x0002_0000u32) != 0u32,
+        (keep & 0x0004_0000u32) != 0u32,
+        (keep & 0x0008_0000u32) != 0u32,
+        (keep & 0x0010_0000u32) != 0u32,
+        (keep & 0x0020_0000u32) != 0u32,
+        (keep & 0x0040_0000u32) != 0u32,
+        (keep & 0x0080_0000u32) != 0u32,
+        (keep & 0x0100_0000u32) != 0u32,
+        (keep & 0x0200_0000u32) != 0u32,
+        (keep & 0x0400_0000u32) != 0u32,
+        (keep & 0x0800_0000u32) != 0u32,
+        (keep & 0x1000_0000u32) != 0u32,
+        (keep & 0x2000_0000u32) != 0u32,
+        (keep & 0x4000_0000u32) != 0u32,
+        (keep & 0x8000_0000u32) != 0u32,
+    ]
 }
 
 /// Apply a `DELTA_REMOVE` sent at `server_tick`: drop the entity's states from that tick or
@@ -626,16 +903,80 @@ pub fn remove_client_entity(mut c: ClientBaselines, entity_id: u16, server_tick:
     if e >= c.max_entities {
         return
     }
-    c.entities[e].unique_latest_tag = None
-    for i in 0u64 .. CLIENT_BASELINE_SLOTS {
-        if !types.tick_after(c.entities[e].ticks[i], server_tick) {
-            c.entities[e].valid[i] = false
+    let mask = c.entities[e].valid_mask
+    if mask == 0u32 {
+        if !c.entities[e].in_scope {
+            c.nack_pending[e] = 0u8
+            return
         }
+        c.entities[e].unique_latest_tag = None
+        if !types.tick_after(c.entities[e].latest_tick, server_tick) {
+            c.entities[e].in_scope = false
+            c.entities[e].latest_tick = 0u32
+            c.entities[e].latest_state = types.empty_entity_state()
+            c.nack_pending[e] = 0u8
+        }
+        return
+    }
+    c.entities[e].unique_latest_tag = None
+    let base: Simd[u32, 4] = simd.splat(int.wrapping_add(server_tick, 1u32))
+    let lim: Simd[u32, 4] = simd.splat(0x7fff_ffffu32)
+    let t0: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 0u64)
+    let mut keep32: u32 = int.truncate(simd.bitmask(simd.lt(simd.wrapping_sub(t0, base), lim)))
+    if (mask >> 4u32) != 0u32 {
+        let t1: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 4u64)
+        keep32 = keep32
+            | (int.truncate(simd.bitmask(simd.lt(simd.wrapping_sub(t1, base), lim))) << 4u32)
+        if (mask >> 8u32) != 0u32 {
+            let t2: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 8u64)
+            let t3: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 12u64)
+            keep32 = keep32
+                | (int.truncate(simd.bitmask(simd.lt(simd.wrapping_sub(t2, base), lim))) << 8u32)
+                | (int.truncate(simd.bitmask(simd.lt(simd.wrapping_sub(t3, base), lim))) << 12u32)
+            if (mask >> 16u32) != 0u32 {
+                let t4: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 16u64)
+                let t5: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 20u64)
+                let t6: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 24u64)
+                let t7: Simd[u32, 4] = inline.lanes(c.entities[e].ticks, 28u64)
+                keep32 = keep32
+                    | (
+                        int.truncate(simd.bitmask(simd.lt(simd.wrapping_sub(t4, base), lim)))
+                            << 16u32
+                    )
+                    | (
+                        int.truncate(simd.bitmask(simd.lt(simd.wrapping_sub(t5, base), lim)))
+                            << 20u32
+                    )
+                    | (
+                        int.truncate(simd.bitmask(simd.lt(simd.wrapping_sub(t6, base), lim)))
+                            << 24u32
+                    )
+                    | (
+                        int.truncate(simd.bitmask(simd.lt(simd.wrapping_sub(t7, base), lim)))
+                            << 28u32
+                    )
+            }
+        }
+    }
+    let keep = keep32 & mask
+    let drop = mask & ~keep
+    if drop != 0u32 {
+        if keep == 0u32 {
+            c.entities[e].valid = [false; 32]
+        } else if (drop & (drop - 1u32)) == 0u32 {
+            c.entities[e].valid[int.widen(int.trailing_zeros(drop) & 31u32)] = false
+        } else if (keep & (keep - 1u32)) == 0u32 {
+            c.entities[e].valid = [false; 32]
+            c.entities[e].valid[int.widen(int.trailing_zeros(keep) & 31u32)] = true
+        } else {
+            c.entities[e].valid = mask_to_valid_flags(keep)
+        }
+        c.entities[e].valid_mask = keep
     }
     if !c.entities[e].in_scope || !types.tick_after(c.entities[e].latest_tick, server_tick) {
         c.entities[e].in_scope = false
         c.entities[e].latest_tick = 0u32
         c.entities[e].latest_state = types.empty_entity_state()
-        clear_nack(mut c, entity_id)
+        c.nack_pending[e] = 0u8
     }
 }

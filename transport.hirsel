@@ -640,11 +640,12 @@ pub fn server_seal_snapshot_with_trailer(
         return Error(InvalidValue)
     }
     let plain_len = list.len(srv.scratch.plain)
-    if pending.trailer_bytes > list.capacity(srv.scratch.plain) - plain_len {
+    if pending.trailer_bytes == 1u64 {
+        if !list.push_within(mut srv.scratch.plain, trailer[0]) {
+            return Error(CapacityRefused)
+        }
+    } else if pending.trailer_bytes != 0u64 && !list.append_within(mut srv.scratch.plain, trailer) {
         return Error(CapacityRefused)
-    }
-    for byte in trailer {
-        assert(list.push_within(mut srv.scratch.plain, byte))
     }
     let sealed = wire.seal_packet(
         mut sealer,
@@ -803,6 +804,130 @@ pub fn client_seal_input(
     )
 }
 
+fn apply_decoded_entity(
+    mut cli: NetClient,
+    server_tick: u32,
+    fields: types.SnapshotEntityRecord,
+    mask: u64,
+) noalloc {
+    let (rec, base_ok) = wire.resolve_entity_record(fields, mask, cli.baselines)
+    let ei: u64 = int.widen(rec.entity_id)
+    if rec.delta_mode == types.DELTA_REMOVE {
+        baseline.remove_client_entity(mut cli.baselines, rec.entity_id, server_tick)
+        let mut rb = cli.remotes[ei]
+        predict.retire_remote_samples(mut rb, server_tick)
+        cli.remotes[ei] = rb
+    } else if predict.remote_tick_retired(cli.remotes[ei], server_tick) {
+        return
+    } else if base_ok {
+        baseline.commit_client_entity(mut cli.baselines, server_tick, rec.entity_id, rec.state)
+        let mut rb = cli.remotes[ei]
+        if rec.delta_mode == types.DELTA_FULL_STATE {
+            predict.note_remote_life(mut rb, server_tick, rec.life)
+        }
+        predict.push_remote_sample(
+            mut rb,
+            server_tick,
+            rec.state,
+            rec.delta_mode == types.DELTA_DUEL_FROM_ACKED,
+        )
+        cli.remotes[ei] = rb
+    } else {
+        baseline.set_nack(mut cli.baselines, rec.entity_id)
+        cli.nack_triggers += 1u64
+    }
+}
+
+fn apply_controls_and_fragment(
+    mut cli: NetClient,
+    controls: Inline[types.ControlEvent, 15],
+    ch0_count: u64,
+    fragment: Option[types.BlockFragment],
+) noalloc {
+    for i in 0u64 .. ch0_count {
+        let slot = (cli.control_head + cli.control_len) % cli.config.control_ring_capacity
+        cli.control_ring[slot] = controls[i]
+        cli.control_len += 1u64
+    }
+    if let Some(frag) = fragment {
+        if wire.ingest_block_fragment(mut cli.reassembler, frag) {
+            cli.ch1_completed += 1u64
+        }
+    }
+}
+
+fn decode_and_apply_entities_8(
+    mut cli: NetClient,
+    mut r: bitpack.Reader,
+    server_tick: u32,
+    controls: Inline[types.ControlEvent, 15],
+    ch0_count: u64,
+    fragment: Option[types.BlockFragment],
+    ent_count: u64,
+) -> Result[(), types.WireError] noalloc {
+    let mut entities: Inline[
+        (types.SnapshotEntityRecord, u64),
+        8,
+    ] = [(types.empty_snapshot_entity_record(), 0u64); 8]
+    for i in 0u64 .. ent_count {
+        entities[i] = wire.read_entity_fields(mut r, cli.baselines.max_entities)?
+    }
+    apply_controls_and_fragment(mut cli, controls, ch0_count, fragment)
+    for i in 0u64 .. ent_count {
+        let (fields, mask) = entities[i]
+        apply_decoded_entity(mut cli, server_tick, fields, mask)
+    }
+    Ok(())
+}
+
+fn decode_and_apply_entities_32(
+    mut cli: NetClient,
+    mut r: bitpack.Reader,
+    server_tick: u32,
+    controls: Inline[types.ControlEvent, 15],
+    ch0_count: u64,
+    fragment: Option[types.BlockFragment],
+    ent_count: u64,
+) -> Result[(), types.WireError] noalloc {
+    let mut entities: Inline[
+        (types.SnapshotEntityRecord, u64),
+        32,
+    ] = [(types.empty_snapshot_entity_record(), 0u64); 32]
+    for i in 0u64 .. ent_count {
+        entities[i] = wire.read_entity_fields(mut r, cli.baselines.max_entities)?
+    }
+    apply_controls_and_fragment(mut cli, controls, ch0_count, fragment)
+    for i in 0u64 .. ent_count {
+        let (fields, mask) = entities[i]
+        apply_decoded_entity(mut cli, server_tick, fields, mask)
+    }
+    Ok(())
+}
+
+fn decode_and_apply_entities_255(
+    mut cli: NetClient,
+    mut r: bitpack.Reader,
+    server_tick: u32,
+    controls: Inline[types.ControlEvent, 15],
+    ch0_count: u64,
+    fragment: Option[types.BlockFragment],
+    ent_count: u64,
+) -> Result[(), types.WireError] noalloc {
+    let mut entities: Inline[
+        (types.SnapshotEntityRecord, u64),
+        255,
+    ] = [(types.empty_snapshot_entity_record(), 0u64); 255]
+    for i in 0u64 .. ent_count {
+        entities[i] = wire.read_entity_fields(mut r, cli.baselines.max_entities)?
+    }
+    apply_controls_and_fragment(mut cli, controls, ch0_count, fragment)
+    for i in 0u64 .. ent_count {
+        let (fields, mask) = entities[i]
+        apply_decoded_entity(mut cli, server_tick, fields, mask)
+    }
+    Ok(())
+}
+
 /// Apply one opened snapshot payload. Each Ch 0 control event goes to the client's control
 /// ring for `client_next_control_event`. When the ring lacks room for this payload's events the
 /// call refuses with `CapacityRefused` and applies nothing; drain the ring and call again with
@@ -837,63 +962,38 @@ pub fn client_handle_snapshot_payload(
         None
     }
     let ent_count: u64 = int.widen(snap_hdr.entity_count)
-    let mut entities: Inline[
-        (types.SnapshotEntityRecord, u64),
-        255,
-    ] = [(types.empty_snapshot_entity_record(), 0u64); 255]
-    for i in 0u64 .. ent_count {
-        entities[i] = wire.read_entity_fields(mut r, cli.baselines.max_entities)?
-    }
-
-    for i in 0u64 .. ch0_count {
-        let slot = (cli.control_head + cli.control_len) % cli.config.control_ring_capacity
-        cli.control_ring[slot] = controls[i]
-        cli.control_len += 1u64
-    }
-    if let Some(frag) = fragment {
-        if wire.ingest_block_fragment(mut cli.reassembler, frag) {
-            cli.ch1_completed += 1u64
-        }
-    }
-    // A delta can name a baseline installed by an earlier record for the same id.
-    for i in 0u64 .. ent_count {
-        let (fields, mask) = entities[i]
-        let (rec, base_ok) = wire.resolve_entity_record(fields, mask, cli.baselines)
-        let ei: u64 = int.widen(rec.entity_id)
-        if rec.delta_mode == types.DELTA_REMOVE {
-            baseline.remove_client_entity(mut cli.baselines, rec.entity_id, snap_hdr.server_tick)
-            let mut rb = cli.remotes[ei]
-            predict.retire_remote_samples(mut rb, snap_hdr.server_tick)
-            cli.remotes[ei] = rb
-        } else if predict.remote_tick_retired(cli.remotes[ei], snap_hdr.server_tick) {
-            // A reordered record from an earlier lifetime (before an applied removal or a newer
-            // lifetime's full state): neither commit it as a baseline nor ask the server to
-            // resend it.
-            continue
-        } else if base_ok {
-            baseline.commit_client_entity(
-                mut cli.baselines,
-                snap_hdr.server_tick,
-                rec.entity_id,
-                rec.state,
-            )
-            let mut rb = cli.remotes[ei]
-            if rec.delta_mode == types.DELTA_FULL_STATE {
-                // A new life generation starts a new lifetime, whether or not a removal
-                // arrived first; a resync of the held one keeps the samples.
-                predict.note_remote_life(mut rb, snap_hdr.server_tick, rec.life)
-            }
-            predict.push_remote_sample(
-                mut rb,
-                snap_hdr.server_tick,
-                rec.state,
-                rec.delta_mode == types.DELTA_DUEL_FROM_ACKED,
-            )
-            cli.remotes[ei] = rb
-        } else {
-            baseline.set_nack(mut cli.baselines, rec.entity_id)
-            cli.nack_triggers += 1u64
-        }
+    if ent_count == 0u64 {
+        apply_controls_and_fragment(mut cli, controls, ch0_count, fragment)
+    } else if ent_count <= 8u64 {
+        decode_and_apply_entities_8(
+            mut cli,
+            mut r,
+            snap_hdr.server_tick,
+            controls,
+            ch0_count,
+            fragment,
+            ent_count,
+        )?
+    } else if ent_count <= 32u64 {
+        decode_and_apply_entities_32(
+            mut cli,
+            mut r,
+            snap_hdr.server_tick,
+            controls,
+            ch0_count,
+            fragment,
+            ent_count,
+        )?
+    } else {
+        decode_and_apply_entities_255(
+            mut cli,
+            mut r,
+            snap_hdr.server_tick,
+            controls,
+            ch0_count,
+            fragment,
+            ent_count,
+        )?
     }
     // Acknowledge only a payload that decoded whole: the server takes its states as baselines.
     wire.record_received_seq(mut cli.ack_tracker, pkt_seq, now_ns)
