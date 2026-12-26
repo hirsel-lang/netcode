@@ -1,0 +1,61 @@
+fn check_segment(fw: FlatVoxelWorld, a: (i32, i32, i32), b: (i32, i32, i32)) {
+    let (x, y, z) = a
+    let (u, v, w) = b
+    assert(ray_segment_clear_a1(fw, x, y, z, u, v, w) == l0_segment_clear(fw, x, y, z, u, v, w))
+    assert(ray_segment_clear_a1(fw, u, v, w, x, y, z) == l0_segment_clear(fw, u, v, w, x, y, z))
+}
+
+@test
+fn law_ray_skips_match_l0_samples() -> Result[(), ()] {
+    let mut rng = std.rand.new(8731u64, 17u64)
+    let mut world = voxel.world_new()
+    for x in [-3i32, -1i32, 0i32, 2i32] {
+        for y in -1i32 ..= 0i32 {
+            for z in -1i32 ..= 0i32 {
+                let mut c = voxel.chunk_mixed_empty()
+                for _ in 0u64 .. 128u64 {
+                    let i = std.rand.below(mut rng, 32u64)
+                    let j = std.rand.below(mut rng, 32u64)
+                    let k = std.rand.below(mut rng, 32u64)
+                    let _ = voxel.chunk_set_voxel_mixed(mut c, i, j, k, 1u8)
+                }
+                for i in 0u64 .. 4u64 {
+                    for j in 0u64 .. 4u64 {
+                        for k in 0u64 .. 4u64 {
+                            let _ = voxel.chunk_set_voxel_mixed(mut c, i, j, k, 1u8)
+                        }
+                    }
+                }
+                voxel.recompute_chunk_mips(mut c)
+                let _ = voxel.world_set_chunk(mut world, voxel.ChunkCoord(x, y, z), take c)
+            }
+        }
+    }
+    let fw = flatten_voxel_world(world)
+    for i in 0u64 .. 4096u64 {
+        let x: i32 = int.narrow(std.rand.below(mut rng, 257u64))
+        let y: i32 = int.narrow(std.rand.below(mut rng, 81u64))
+        let z: i32 = int.narrow(std.rand.below(mut rng, 81u64))
+        let u: i32 = int.narrow(std.rand.below(mut rng, 257u64))
+        let v: i32 = int.narrow(std.rand.below(mut rng, 81u64))
+        let w: i32 = int.narrow(std.rand.below(mut rng, 81u64))
+        let a = (x - 128i32, y - 40i32, z - 40i32)
+        check_segment(fw, a, (u - 128i32, v - 40i32, w - 40i32))
+        let d = u - 128i32
+        let (ax, ay, az) = a
+        let b = match i % 4u64 {
+            0u64 => (ax + d, ay, az),
+            1u64 => (ax, ay + d, az),
+            2u64 => (ax, ay, az + d),
+            _ => (ax + d, ay - d, az + d)
+        }
+        check_segment(fw, a, b)
+    }
+    for face in [-96i32, -32i32, 0i32, 64i32] {
+        for offset in -1i32 ..= 4i32 {
+            check_segment(fw, (face - 33i32, 0i32, 0i32), (face + offset, 0i32, 0i32))
+            check_segment(fw, (face - 32i32, -16i32, offset), (face + 32i32, 15i32, offset))
+        }
+    }
+    Ok(())
+}

@@ -5826,3 +5826,55 @@ fn law_version_matches_manifest(package: Dir) -> Result[(), String] waits {
     }
     Ok(())
 }
+
+@test
+fn law_removal_candidates_match_held_outside_scope() -> Result[(), ()] {
+    let cfg = test_config_254()
+    let slice = types.ViewerSlice(start: 62u64, end: 66u64)
+    let mut sched = result.unwrap(priority.new_priority_scheduler(cfg, slice))
+    let mut b = result.unwrap(baseline.new_server_baselines(cfg, slice))
+    let mut vis = fow.new_vis_matrix(cfg.max_entities, false)
+    let mut rng = std.rand.new(147u64, 9u64)
+    for tick in 1u32 ..= 48u32 {
+        let n = if tick % 7u32 == 0u32 {
+            63u64
+        } else {
+            cfg.max_entities
+        }
+        let mut ks = make_bot_kinematics(n, n, tick)
+        for e in 0u64 .. n {
+            ks[e].active = std.rand.below(mut rng, 4u64) != 0u64
+        }
+        for v in slice.start .. slice.end {
+            let viewer: u16 = int.narrow(v)
+            let count = std.rand.below(mut rng, cfg.max_entities + 1u64)
+            for e in 0u64 .. cfg.max_entities {
+                let id: u16 = int.narrow(e)
+                let pi = baseline.pair_index(cfg.max_entities, v - slice.start, id)
+                b.held[pi] = int.truncate(std.rand.below(mut rng, 2u64))
+                fow.vis_set(mut vis, viewer, id, std.rand.below(mut rng, 2u64) == 1u64)
+            }
+            let _ = priority.schedule_viewer_tick_with_held(
+                mut sched,
+                viewer,
+                tick,
+                ks,
+                vis.bits,
+                true,
+                count,
+                b.held,
+            )
+            let mut found = 0u64
+            for e in 0u64 .. cfg.max_entities {
+                let id: u16 = int.narrow(e)
+                if baseline.client_may_hold(b, viewer, id)
+                    && !priority.entity_in_scope(sched, viewer, id) {
+                    assert(found < sched.removal_count && sched.scratch_removals[found] == id)
+                    found += 1u64
+                }
+            }
+            assert(found == sched.removal_count)
+        }
+    }
+    Ok(())
+}

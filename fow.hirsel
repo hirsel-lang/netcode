@@ -778,8 +778,29 @@ pub fn test_pair_bitlane_bundle(
     live != 0u64
 }
 
-/// Fast hierarchical single-ray segment test caching chunk slot + L1 4^3 brick OR/AND state,
-/// descending to direct L0 column reads only inside mixed bricks.
+// A slab spans at most 2^21 fixed-point units and |delta| <= 2^16. Rounding
+// the reciprocal up adds less than 1/|delta| to any quotient below, so its
+// integer part is exact even when the sample lands on a face.
+fn slab_reciprocal(delta: i64) -> i64 noalloc {
+    if delta == 0i64 {
+        return 0i64
+    }
+    ((1i64 << 37i64) - 1i64) / int.abs(delta) + 1i64
+}
+
+fn slab_exit(p: i64, delta: i64, reciprocal: i64, mask: i64) -> i64 noalloc {
+    if delta == 0i64 {
+        return 32i64
+    }
+    let distance = if delta < 0i64 {
+        p & mask
+    } else {
+        ~p & mask
+    }
+    ((distance * reciprocal) >> 37i64) + 1i64
+}
+
+/// Test interior samples, skipping to the first sample outside each empty slab.
 fn ray_segment_clear_a1(
     fw: FlatVoxelWorld,
     x0: i32,
@@ -796,7 +817,6 @@ fn ray_segment_clear_a1(
     if s64 <= 1i64 {
         return true
     }
-    let steps: u64 = int.truncate(s64)
     let dx_fp: i64 = (dx64 << 16i64) / s64
     let dy_fp: i64 = (dy64 << 16i64) / s64
     let dz_fp: i64 = (dz64 << 16i64) / s64
@@ -806,20 +826,25 @@ fn ray_segment_clear_a1(
     let mut px: i64 = (x0_64 << 16i64) + 32768i64
     let mut py: i64 = (y0_64 << 16i64) + 32768i64
     let mut pz: i64 = (z0_64 << 16i64) + 32768i64
-    let mut cur_cx = -1000000i32
-    let mut cur_cy = -1000000i32
-    let mut cur_cz = -1000000i32
+    let rx = slab_reciprocal(dx_fp)
+    let ry = slab_reciprocal(dy_fp)
+    let rz = slab_reciprocal(dz_fp)
+    let mut cur_cx = 2147483647i32
+    let mut cur_cy = 2147483647i32
+    let mut cur_cz = 2147483647i32
     let mut cur_slot = -1i32
     let mut cur_l0_base: u64 = 0u64
     let mut cur_l1_base: u64 = 0u64
-    let mut cur_bx = -1000000i32
-    let mut cur_by = -1000000i32
-    let mut cur_bz = -1000000i32
-    let mut cur_empty = true
-    for _ in 1u64 .. steps {
-        px += dx_fp
-        py += dy_fp
-        pz += dz_fp
+    let mut cur_bx = 2147483647i32
+    let mut cur_by = 2147483647i32
+    let mut cur_bz = 2147483647i32
+    let mut step = 1i64
+    let mut skip = 1i64
+    while step < s64 {
+        px += dx_fp * skip
+        py += dy_fp * skip
+        pz += dz_fp * skip
+        skip = 1i64
         let vx: i32 = int.truncate(px >> 16i64)
         let vy: i32 = int.truncate(py >> 16i64)
         let vz: i32 = int.truncate(pz >> 16i64)
@@ -844,28 +869,34 @@ fn ray_segment_clear_a1(
                     cur_l1_base = su * 8u64
                 }
             }
-            if cur_slot < 0i32 {
-                cur_empty = true
+            let mut mask = (32i64 << 16i64) - 1i64
+            if cur_slot >= 0i32 {
+                let bbit = (nonneg_i32_to_u64(by & 7i32) << 3u64) | nonneg_i32_to_u64(bx & 7i32)
+                let bidx = cur_l1_base + nonneg_i32_to_u64(bz & 7i32)
+                if ((fw.and_l1[bidx] >> bbit) & 1u64) != 0u64 {
+                    return false
+                }
+                mask = if ((fw.occ_l1[bidx] >> bbit) & 1u64) == 0u64 {
+                    (4i64 << 16i64) - 1i64
+                } else {
+                    0i64
+                }
+            }
+            if mask != 0i64 {
+                skip = order.min(
+                    slab_exit(px, dx_fp, rx, mask),
+                    order.min(slab_exit(py, dy_fp, ry, mask), slab_exit(pz, dz_fp, rz, mask)),
+                )
+                step += skip
                 continue
             }
-            let bbit: u64 = (nonneg_i32_to_u64(by & 7i32) << 3u64) | nonneg_i32_to_u64(bx & 7i32)
-            let bidx = cur_l1_base + nonneg_i32_to_u64(bz & 7i32)
-            if ((fw.occ_l1[bidx] >> bbit) & 1u64) == 0u64 {
-                cur_empty = true
-                continue
-            }
-            if ((fw.and_l1[bidx] >> bbit) & 1u64) != 0u64 {
-                return false
-            }
-            cur_empty = false
         }
-        if !cur_empty {
-            let col = (nonneg_i32_to_u64(vy & 31i32) << 5u64) | nonneg_i32_to_u64(vx & 31i32)
-            let lz: u32 = int.truncate(vz & 31i32)
-            if ((fw.occ_l0[cur_l0_base + col] >> lz) & 1u32) != 0u32 {
-                return false
-            }
+        let col = (nonneg_i32_to_u64(vy & 31i32) << 5u64) | nonneg_i32_to_u64(vx & 31i32)
+        let lz: u32 = int.truncate(vz & 31i32)
+        if ((fw.occ_l0[cur_l0_base + col] >> lz) & 1u32) != 0u32 {
+            return false
         }
+        step += 1i64
     }
     true
 }

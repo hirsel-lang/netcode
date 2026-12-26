@@ -390,15 +390,11 @@ fn emit_removals(
 ) -> Result[(), types.WireError] {
     let bits = wire.removal_record_bits(srv.config.max_entities)
     let none = types.empty_entity_state()
-    for e in 0u64 .. srv.config.max_entities {
+    for i in 0u64 .. srv.scheduler.removal_count {
         if chosen >= srv.baselines.max_per_pkt || bitpack.bits_written(w) + bits > max_plain_bits {
             break
         }
-        let eid: u16 = int.truncate(e)
-        if !baseline.client_may_hold(srv.baselines, client_id, eid)
-            || priority.entity_in_scope(srv.scheduler, client_id, eid) {
-            continue
-        }
+        let eid = srv.scheduler.scratch_removals[i]
         wire.write_entity_record(
             mut w,
             srv.config.max_entities,
@@ -540,7 +536,7 @@ pub fn server_build_snapshot_plain_with_trailer(
     let (
         sel_len,
         duel_len,
-    ) = priority.schedule_viewer_tick(
+    ) = priority.schedule_viewer_tick_with_held(
         mut srv.scheduler,
         client_id,
         srv.server_tick,
@@ -548,6 +544,7 @@ pub fn server_build_snapshot_plain_with_trailer(
         vis_matrix,
         use_fow,
         entity_count,
+        srv.baselines.held,
     )
     let pending_ch0: u64 = int.widen(srv.peers[local].ch0_count)
     let ch0_count = order.min(pending_ch0, srv.config.ch0_budget_bytes / 16u64)

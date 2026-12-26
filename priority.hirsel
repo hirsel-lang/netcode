@@ -158,6 +158,8 @@ pub type PriorityScheduler: send {
     scratch_selected: List[RankedEntity],
     scratch_aged: List[u64],
     scratch_duel_marks: List[u8],
+    scratch_removals: List[u16],
+    removal_count: u64,
     /// How many leading `scratch_selected` entries the last `schedule_viewer_tick` took from
     /// the aged tier.
     aged_selected: u64
@@ -210,6 +212,8 @@ pub fn new_priority_scheduler(
     list.fill(mut scratch_aged, n, 0u64)
     let mut scratch_duel_marks: List[u8] = list.with_capacity(n)
     list.fill(mut scratch_duel_marks, n, 0u8)
+    let mut scratch_removals: List[u16] = list.with_capacity(n)
+    list.fill(mut scratch_removals, n, 0u16)
     Ok(PriorityScheduler(
         max_entities: n,
         duel_set_max: dmax,
@@ -225,6 +229,8 @@ pub fn new_priority_scheduler(
         scratch_selected: take scratch_selected,
         scratch_aged: take scratch_aged,
         scratch_duel_marks: take scratch_duel_marks,
+        scratch_removals: take scratch_removals,
+        removal_count: 0u64,
         aged_selected: 0u64,
     ))
 }
@@ -498,7 +504,12 @@ pub fn vis_matrix_get(
 }
 
 /// Take pair `pi` out of scope: it leaves the duel set and its accumulator restarts.
-fn leave_scope(mut sched: PriorityScheduler, pi: u64) noalloc {
+fn leave_scope(mut sched: PriorityScheduler, held: List[u8], base: u64, e: u64) noalloc {
+    let pi = base + e
+    if pi < list.len(held) && held[pi] != 0u8 {
+        sched.scratch_removals[sched.removal_count] = int.truncate(e)
+        sched.removal_count += 1u64
+    }
     if let Some(found) = columns.get(sched.slots, pi) {
         let mut slot = found
         if (slot.flags & (types.SLOT_IN_SCOPE | types.SLOT_IN_DUEL)) != 0u8
@@ -527,23 +538,46 @@ pub fn schedule_viewer_tick(
     use_fow: bool,
     entity_count: u64,
 ) -> (u64, u64) {
+    schedule_viewer_tick_with_held(
+        mut sched,
+        viewer,
+        server_tick,
+        kinematics,
+        vis_matrix,
+        use_fow,
+        entity_count,
+        list.new(),
+    )
+}
+
+/// Collect this viewer's held, out-of-scope IDs in ascending order during the slot pass.
+/// A lost removal remains eligible until the baseline records its acknowledgment.
+pkg fn schedule_viewer_tick_with_held(
+    mut sched: PriorityScheduler,
+    viewer: u16,
+    server_tick: u32,
+    kinematics: List[EntityKinematics],
+    vis_matrix: List[u64],
+    use_fow: bool,
+    entity_count: u64,
+    held: List[u8],
+) -> (u64, u64) {
+    sched.removal_count = 0u64
     let v_idx: u64 = int.widen(viewer)
     sched.aged_selected = 0u64
     let local = match types.slice_local(sched.viewers, viewer) {
         Some(l) => l,
         None => return (0u64, 0u64)
     }
+    let base = local * sched.max_entities
     if v_idx >= list.len(kinematics) {
         for e in 0u64 .. sched.max_entities {
-            leave_scope(mut sched, local * sched.max_entities + e)
+            leave_scope(mut sched, held, base, e)
         }
         return (0u64, 0u64)
     }
     let v_kin = kinematics[v_idx]
     let n = order.min(entity_count, order.min(sched.max_entities, list.len(kinematics)))
-    for e in n .. sched.max_entities {
-        leave_scope(mut sched, local * sched.max_entities + e)
-    }
     // Stage each scoped entity's motion and boosts while finding the top enemies.
     // The slot pass compacts ranks into this same list, never ahead of its read cursor.
     let dmax = sched.duel_set_max
@@ -618,16 +652,13 @@ pub fn schedule_viewer_tick(
     let mut accum_len: u64 = 0
     let mut aged_len: u64 = 0
     for e in 0u64 .. n {
-        if e == v_idx {
+        let staged = sched.scratch_accum[e]
+        if e == v_idx || staged == 0u64 {
+            leave_scope(mut sched, held, base, e)
             continue
         }
         let e16: u16 = int.truncate(e)
-        let pi = baseline.pair_index(sched.max_entities, local, e16)
-        let staged = sched.scratch_accum[e]
-        if staged == 0u64 {
-            leave_scope(mut sched, pi)
-            continue
-        }
+        let pi = base + e
         let mut slot = match columns.get(sched.slots, pi) {
             Some(s) => s,
             None => empty_viewer_entity_slot()
@@ -687,6 +718,9 @@ pub fn schedule_viewer_tick(
             sched.scratch_accum[accum_len] = rank_key(slot.accum_prio, e16, false)
             accum_len += 1u64
         }
+    }
+    for e in n .. sched.max_entities {
+        leave_scope(mut sched, held, base, e)
     }
     // Aged tier (oldest first), then the duel set, then the
     // top accumulator entities.

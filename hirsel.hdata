@@ -58,6 +58,7 @@ pkg_v1.Workspace(
         tests: Some(Tests(
             sources: [
                 ("laws.hirsel", "laws"),
+                ("fow_laws.hirsel", "fow"),
                 ("datagram_laws.hirsel", "laws"),
                 ("impaired_link_laws.hirsel", "laws"),
                 ("adversarial_fuzz_laws.hirsel", "laws"),
