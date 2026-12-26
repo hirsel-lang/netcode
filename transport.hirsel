@@ -829,39 +829,39 @@ pub fn client_handle_snapshot_payload(
     if ch0_count > cli.config.control_ring_capacity - cli.control_len {
         return Error(CapacityRefused)
     }
-    // Pass 1 (zero-allocation): validate every Ch 0 event, Ch 1 fragment, and entity record
-    // before mutating any client state, so a truncated or malformed tail leaves state intact.
-    for _ in 0u64 .. ch0_count {
-        let _ = wire.read_control_event(mut r)?
+    // The wire counts are four and eight bits. No client state changes until the last read.
+    let mut controls: Inline[types.ControlEvent, 15] = [types.empty_control_event(); 15]
+    for i in 0u64 .. ch0_count {
+        controls[i] = wire.read_control_event(mut r)?
     }
-    if has_ch1 {
-        let _ = wire.read_block_fragment(mut r)?
+    let fragment = if has_ch1 {
+        Some(wire.read_block_fragment(mut r)?)
+    } else {
+        None
     }
     let ent_count: u64 = int.widen(snap_hdr.entity_count)
-    for _ in 0u64 .. ent_count {
-        let _ = wire.read_entity_record(mut r, cli.baselines)?
+    let mut entities: Inline[
+        (types.SnapshotEntityRecord, u64),
+        255,
+    ] = [(types.empty_snapshot_entity_record(), 0u64); 255]
+    for i in 0u64 .. ent_count {
+        entities[i] = wire.read_entity_fields(mut r, cli.baselines.max_entities)?
     }
-    // Pass 2: payload is structurally valid; decode again and apply atomically.
-    let mut r2 = bitpack.reader(plain)
-    let _ = wire.read_ack_header(mut r2, pkt_seq)?
-    let _ = wire.read_snapshot_header(mut r2)?
-    let _ = wire.read_own_player_state(mut r2)?
-    let _ = wire.read_sym(mut r2, bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64))?
-    let _ = wire.read_sym(mut r2, bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64))?
-    for _ in 0u64 .. ch0_count {
-        let ev = wire.read_control_event(mut r2)?
+
+    for i in 0u64 .. ch0_count {
         let slot = (cli.control_head + cli.control_len) % cli.config.control_ring_capacity
-        cli.control_ring[slot] = ev
+        cli.control_ring[slot] = controls[i]
         cli.control_len += 1u64
     }
-    if has_ch1 {
-        let frag = wire.read_block_fragment(mut r2)?
+    if let Some(frag) = fragment {
         if wire.ingest_block_fragment(mut cli.reassembler, frag) {
             cli.ch1_completed += 1u64
         }
     }
-    for _ in 0u64 .. ent_count {
-        let (rec, base_ok) = wire.read_entity_record(mut r2, cli.baselines)?
+    // A delta can name a baseline installed by an earlier record for the same id.
+    for i in 0u64 .. ent_count {
+        let (fields, mask) = entities[i]
+        let (rec, base_ok) = wire.resolve_entity_record(fields, mask, cli.baselines)
         let ei: u64 = int.widen(rec.entity_id)
         if rec.delta_mode == types.DELTA_REMOVE {
             baseline.remove_client_entity(mut cli.baselines, rec.entity_id, snap_hdr.server_tick)

@@ -1037,12 +1037,14 @@ pub fn removal_record_bits(max_entities: u64) -> u64 noalloc {
     id_bits + mode_bits
 }
 
-pub fn read_entity_record(
+/// Read the transmitted fields only. For a relative position the three coordinates still
+/// hold signed offsets until all records have passed validation.
+pkg fn read_entity_fields(
     mut r: bitpack.Reader,
-    baselines: baseline.ClientBaselines,
-) -> Result[(types.SnapshotEntityRecord, bool), types.WireError] noalloc {
-    let eid64 = read_sym(mut r, m_entity_id(baselines.max_entities))?
-    if eid64 >= baselines.max_entities {
+    max_entities: u64,
+) -> Result[(types.SnapshotEntityRecord, u64), types.WireError] noalloc {
+    let eid64 = read_sym(mut r, m_entity_id(max_entities))?
+    if eid64 >= max_entities {
         return Error(InvalidValue)
     }
     let entity_id: u16 = int.truncate(eid64)
@@ -1056,7 +1058,7 @@ pub fn read_entity_record(
                 life: 0u8,
                 state: types.empty_entity_state(),
             ),
-            true,
+            0u64,
         ))
     }
     if delta_mode == types.DELTA_FULL_STATE {
@@ -1084,23 +1086,16 @@ pub fn read_entity_record(
         }
         return Ok((
             types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8, life, state: st),
-            true,
+            0u64,
         ))
     }
     let base_tick_tag: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_BASE_TICK_TAG))?)
-    let (found, base) = match baseline.find_client_baseline(baselines, entity_id, base_tick_tag) {
-        Some(b) => (true, b),
-        None => (false, types.empty_entity_state())
-    }
-    let mut st = base
+    let mut st = types.empty_entity_state()
     let mask = read_sym(mut r, m_u7(types.MODEL_ENTITY_MASK))?
     if (mask & 1u64) != 0u64 {
-        let dx = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
-        let dy = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
-        let dz = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
-        st.pos_x_mm = int.wrapping_add(base.pos_x_mm, dx)
-        st.pos_y_mm = int.wrapping_add(base.pos_y_mm, dy)
-        st.pos_z_mm = int.wrapping_add(base.pos_z_mm, dz)
+        st.pos_x_mm = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
+        st.pos_y_mm = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
+        st.pos_z_mm = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
     } else if (mask & 2u64) != 0u64 {
         st.pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
         st.pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
@@ -1128,8 +1123,59 @@ pub fn read_entity_record(
     }
     Ok((
         types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag, life: 0u8, state: st),
-        found,
+        mask,
     ))
+}
+
+pkg fn resolve_entity_record(
+    fields: types.SnapshotEntityRecord,
+    mask: u64,
+    baselines: baseline.ClientBaselines,
+) -> (types.SnapshotEntityRecord, bool) noalloc {
+    if fields.delta_mode == types.DELTA_REMOVE || fields.delta_mode == types.DELTA_FULL_STATE {
+        return (fields, true)
+    }
+    let Some(
+        base,
+    ) = baseline.find_client_baseline(baselines, fields.entity_id, fields.base_tick_tag) else {
+        return (fields, false)
+    }
+    let mut rec = fields
+    if (mask & 1u64) != 0u64 {
+        rec.state.pos_x_mm = int.wrapping_add(base.pos_x_mm, fields.state.pos_x_mm)
+        rec.state.pos_y_mm = int.wrapping_add(base.pos_y_mm, fields.state.pos_y_mm)
+        rec.state.pos_z_mm = int.wrapping_add(base.pos_z_mm, fields.state.pos_z_mm)
+    } else if (mask & 2u64) == 0u64 {
+        rec.state.pos_x_mm = base.pos_x_mm
+        rec.state.pos_y_mm = base.pos_y_mm
+        rec.state.pos_z_mm = base.pos_z_mm
+    }
+    if (mask & 4u64) == 0u64 {
+        rec.state.vel_x_cms = base.vel_x_cms
+        rec.state.vel_y_cms = base.vel_y_cms
+        rec.state.vel_z_cms = base.vel_z_cms
+    }
+    if (mask & 8u64) == 0u64 {
+        rec.state.yaw_pitch = base.yaw_pitch
+    }
+    if (mask & 16u64) == 0u64 {
+        rec.state.anim_stance_health = base.anim_stance_health
+    }
+    if (mask & 32u64) == 0u64 {
+        rec.state.vehicle_seat = base.vehicle_seat
+    }
+    if (mask & 64u64) == 0u64 {
+        rec.state.event_seq_type = base.event_seq_type
+    }
+    (rec, true)
+}
+
+pub fn read_entity_record(
+    mut r: bitpack.Reader,
+    baselines: baseline.ClientBaselines,
+) -> Result[(types.SnapshotEntityRecord, bool), types.WireError] noalloc {
+    let (fields, mask) = read_entity_fields(mut r, baselines.max_entities)?
+    Ok(resolve_entity_record(fields, mask, baselines))
 }
 
 pub fn write_control_event(
