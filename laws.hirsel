@@ -3939,35 +3939,7 @@ type RefRank {
     rank: priority.RankedEntity,
 }
 
-/// All entities are co-located and stationary. The first four enemies win the
-/// tied duel scores. Build one full order from the slots before scheduling.
-fn reference_ranks(sched: priority.PriorityScheduler, tick: u32, duels: u64) -> List[RefRank] {
-    let mut ranks: List[RefRank] = list.with_capacity(sched.max_entities)
-    for i in 1u64 .. sched.max_entities {
-        let slot = option.unwrap(columns.get(sched.slots, i))
-        let age = tick - slot.last_sent_tick
-        let duel = i <= duels
-        let (tier, score) = if age >= sched.max_age_ticks {
-            (0u8, age)
-        } else if duel {
-            (1u8, priority.duel_rank_score(0.0f32, 1.0f32, true, false))
-        } else {
-            let delta = priority.compute_delta_priority(
-                0.0f32,
-                1.0f32,
-                0.0f32,
-                age,
-                false,
-                false,
-                false,
-                false,
-                false,
-            )
-            (2u8, int.saturating_add(slot.accum_prio, delta))
-        }
-        let rank = priority.RankedEntity(score, entity_id: int.narrow(i), is_duel: duel)
-        list.push(mut ranks, RefRank(tier, rank))
-    }
+fn sort_reference_ranks(mut ranks: List[RefRank]) {
     list.sort(
         mut ranks,
         fn(a: RefRank, b: RefRank) -> Order {
@@ -3980,7 +3952,143 @@ fn reference_ranks(sched: priority.PriorityScheduler, tick: u32, duels: u64) -> 
             }
         },
     )
-    take ranks
+}
+
+/// Sort all duel candidates, then independently recompute the full priority order
+/// from the pre-tick slots. Check even the accumulators beyond the packet cutoff.
+fn check_rank_prefix(
+    mut sched: priority.PriorityScheduler,
+    ks: List[priority.EntityKinematics],
+    vis: fow.VisMatrix,
+    use_fow: bool,
+    viewer: u16,
+    tick: u32,
+    count: u64,
+) {
+    let v: u64 = int.widen(viewer)
+    let eye = ks[v]
+    let row = (v - sched.viewers.start) * sched.max_entities
+    let mut duels: List[RefRank] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let k = ks[i]
+        let id: u16 = int.narrow(i)
+        if !k.active || k.team == eye.team {
+            continue
+        }
+        let visible = !use_fow || fow.vis_get(vis, viewer, id)
+        if visible || k.fired_or_damaged {
+            let mutual = visible && (!use_fow || fow.vis_get(vis, id, viewer))
+            let (dist, aim, _) = priority.viewer_to_entity_geom(eye, k)
+            let score = priority.duel_rank_score(dist, aim, mutual, k.fired_or_damaged)
+            let rank = priority.RankedEntity(score, entity_id: id, is_duel: true)
+            list.push(mut duels, RefRank(tier: 1u8, rank))
+        }
+    }
+    sort_reference_ranks(mut duels)
+    let duel_count = order.min(list.len(duels), sched.duel_set_max)
+    let mut scores: List[u32] = list.with_capacity(sched.max_entities)
+    list.fill(mut scores, sched.max_entities, 0u32)
+    for i in 0u64 .. duel_count {
+        let rank = duels[i].rank
+        scores[int.widen(rank.entity_id)] = rank.score
+    }
+    let mut ranks: List[RefRank] = list.with_capacity(count)
+    let mut accum: List[u32] = list.with_capacity(sched.max_entities)
+    list.fill(mut accum, sched.max_entities, 0u32)
+    for i in 0u64 .. count {
+        let k = ks[i]
+        let id: u16 = int.narrow(i)
+        let vehicle = k.vehicle_id != 0u16 && k.vehicle_id == eye.vehicle_id
+        let squad = k.team == eye.team && k.squad != 0u8 && k.squad == eye.squad
+        let visible = !use_fow
+            || k.team == eye.team
+            || vehicle
+            || k.fired_or_damaged
+            || fow.vis_get(vis, viewer, id)
+        if i == v || !k.active || !visible {
+            continue
+        }
+        let slot = option.unwrap(columns.get(sched.slots, row + i))
+        let entering = (slot.flags & types.SLOT_IN_SCOPE) == 0u8
+        let age = if slot.last_sent_valid != 0u8 {
+            tick - slot.last_sent_tick
+        } else if entering {
+            16u32
+        } else {
+            order.max(16u32, tick - slot.last_sent_tick)
+        }
+        let duel = scores[i] != 0u32
+        if duel {
+            accum[i] = 1000000u32
+        } else {
+            let (dist, aim, speed) = priority.viewer_to_entity_geom(eye, k)
+            let delta = priority.compute_delta_priority(
+                dist,
+                aim,
+                speed,
+                age,
+                squad,
+                vehicle,
+                k.fired_or_damaged,
+                k.vehicle_changed,
+                entering,
+            )
+            accum[i] = int.saturating_add(slot.accum_prio, delta)
+        }
+        let (tier, score) = if age >= sched.max_age_ticks {
+            (0u8, age)
+        } else if duel {
+            (1u8, scores[i])
+        } else {
+            (2u8, accum[i])
+        }
+        let rank = priority.RankedEntity(score, entity_id: id, is_duel: duel)
+        list.push(mut ranks, RefRank(tier, rank))
+    }
+    sort_reference_ranks(mut ranks)
+    let (n, d) = result.unwrap(
+        bound bytes 0 {
+            priority.schedule_viewer_tick(mut sched, viewer, tick, ks, vis.bits, use_fow, count)
+        },
+    )
+    assert(n == order.min(sched.max_per_pkt, list.len(ranks)) && d == duel_count)
+    assert(priority.duel_set_len(sched, viewer) == d)
+    for i in 0u64 .. d {
+        assert(priority.duel_set_entry(sched, viewer, i) == duels[i].rank.entity_id)
+        assert(sched.scratch_duel[i] == duels[i].rank)
+    }
+    for i in 0u64 .. sched.max_entities {
+        let slot = option.unwrap(columns.get(sched.slots, row + i))
+        assert(slot.accum_prio == accum[i])
+        assert(((slot.flags & types.SLOT_IN_SCOPE) != 0u8) == (accum[i] != 0u32))
+        assert(((slot.flags & types.SLOT_IN_DUEL) != 0u8) == (scores[i] != 0u32))
+        if accum[i] != 0u32 {
+            assert((slot.flags & types.SLOT_VISIBLE) != 0u8)
+        }
+    }
+    let mut aged = 0u64
+    for i in 0u64 .. list.len(ranks) {
+        let entry = ranks[i]
+        let id: u64 = int.widen(entry.rank.entity_id)
+        let mark = if !entry.rank.is_duel {
+            0u8
+        } else if entry.tier == 0u8 {
+            2u8
+        } else {
+            1u8
+        }
+        assert(sched.scratch_duel_marks[id] == mark)
+        if i < n {
+            assert(sched.scratch_selected[i] == entry.rank)
+            if entry.tier == 0u8 {
+                aged += 1u64
+            }
+            if i % 3u64 == 0u64 {
+                priority.mark_entity_sent(mut sched, viewer, entry.rank.entity_id, tick)
+            }
+        }
+    }
+    assert(sched.aged_selected == aged)
 }
 
 /// Exercise every cut through a full accumulator, mixed tiers, a full aged
@@ -3996,7 +4104,7 @@ fn law_snapshot_rank_every_prefix_matches_full_order() -> Result[(), ()] {
     member.active = true
     let mut ks: List[priority.EntityKinematics] = list.with_capacity(cfg.max_entities)
     list.fill(mut ks, cfg.max_entities, member)
-    let vis: List[u64] = list.new()
+    let vis = fow.new_vis_matrix(cfg.max_entities, false)
     let max_cap = sched.max_per_pkt
     for cap in 0u64 ..= max_cap {
         sched.max_per_pkt = cap
@@ -4006,6 +4114,9 @@ fn law_snapshot_rank_every_prefix_matches_full_order() -> Result[(), ()] {
             slot.last_sent_valid = 1u8
             slot.flags = types.SLOT_IN_SCOPE
             slot.accum_prio = int.narrow((i * 13u64) % 23u64 * 10000u64)
+            if i % 53u64 == 0u64 {
+                slot.accum_prio = 0xffff_fff0u32
+            }
             let _ = columns.set(mut sched.slots, i, slot)
         }
         for tick in [100u32, 120u32, 151u32, 152u32] {
@@ -4017,50 +4128,57 @@ fn law_snapshot_rank_every_prefix_matches_full_order() -> Result[(), ()] {
                     0u8
                 }
             }
-            let duels = if enemies {
-                cfg.duel_set_max
-            } else {
-                0u64
-            }
-            let expected = reference_ranks(sched, tick, duels)
-            let (n, d) = result.unwrap(
-                bound bytes 0 {
-                    priority.schedule_viewer_tick(
-                        mut sched,
-                        0u16,
-                        tick,
-                        ks,
-                        vis,
-                        false,
-                        cfg.max_entities,
-                    )
-                },
-            )
-            assert(n == order.min(cap, list.len(expected)) && d == duels)
-            let mut aged = 0u64
-            for i in 0u64 .. list.len(expected) {
-                let entry = expected[i]
-                let id: u64 = int.widen(entry.rank.entity_id)
-                let mark = if !entry.rank.is_duel {
-                    0u8
-                } else if entry.tier == 0u8 {
-                    2u8
-                } else {
-                    1u8
-                }
-                assert(sched.scratch_duel_marks[id] == mark)
-                if i < n {
-                    assert(sched.scratch_selected[i] == entry.rank)
-                    if entry.tier == 0u8 {
-                        aged += 1u64
-                    }
-                    if i % 3u64 == 0u64 {
-                        priority.mark_entity_sent(mut sched, 0u16, entry.rank.entity_id, tick)
-                    }
-                }
-            }
-            assert(sched.aged_selected == aged)
+            check_rank_prefix(mut sched, ks, vis, false, 0u16, tick, cfg.max_entities)
         }
+    }
+
+    // Reuse scratch across moving viewers, asymmetric visibility, and a shrinking then
+    // expanding active range. Sharing a vehicle grants scope but never a duel by itself.
+    let mut live = test_config_254()
+    let players = live.max_entities
+    live.max_entities = 326u64
+    live.tick_hz = 120u32
+    let mut moving = result
+        .unwrap(priority.new_priority_scheduler(live, types.ViewerSlice(start: 0u64, end: players)))
+    let mut matrix = fow.new_vis_matrix(live.max_entities, false)
+    for tick in [1u32, 2u32, 35u32, 36u32] {
+        let count = if tick == 2u32 {
+            players
+        } else {
+            live.max_entities
+        }
+        let mut bots = make_bot_kinematics(live.max_entities, count, tick)
+        let t: u64 = int.widen(tick)
+        for i in 0u64 .. count {
+            let phase = i + t
+            bots[i].vehicle_id = int.narrow(phase % 7u64)
+            bots[i].vehicle_changed = phase % 11u64 == 0u64
+            bots[i].fired_or_damaged = phase % 5u64 == 0u64
+            bots[i].active = i < players || phase % 3u64 == 0u64
+            let angle: f32 = float.from_int(phase)
+            let (s, c) = std.float.sin_cos_f32(angle * 0.1f32)
+            bots[i].look_x = c
+            bots[i].look_z = s
+            bots[i].vel_y = s * 12.0f32
+            for j in 0u64 .. count {
+                fow.vis_set(
+                    mut matrix,
+                    int.narrow(i),
+                    int.narrow(j),
+                    (phase + j * 3u64) % 7u64 < 4u64,
+                )
+            }
+        }
+        for i in 0u64 .. players {
+            check_rank_prefix(mut moving, bots, matrix, true, int.narrow(i), tick, count)
+        }
+    }
+    live.duel_set_max = 0u64
+    let mut no_duels = result
+        .unwrap(priority.new_priority_scheduler(live, types.ViewerSlice(start: 63u64, end: 65u64)))
+    let bots = make_bot_kinematics(live.max_entities, players, 1u32)
+    for viewer in [63u16, 64u16] {
+        check_rank_prefix(mut no_duels, bots, matrix, true, viewer, 1u32, players)
     }
     Ok(())
 }
