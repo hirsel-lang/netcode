@@ -318,40 +318,11 @@ pub fn server_handle_input_payload(
     input.ingest_bundle(mut srv.peers[local].input_ring, srv.server_tick, bundle)
 }
 
-/// Cut `w` back to its first `to_bit` bits. Returns the new writer and the bit offset its own
-/// `bits_written` count starts from.
-fn rewind_writer(take w: bitpack.Writer, to_bit: u64) -> (bitpack.Writer, u64) {
-    let mut buf = bitpack.finish(take w)
-    let whole = to_bit >> 3u64
-    let part: u32 = int.truncate(to_bit & 7u64)
-    let tail: u8 = if part > 0u32 {
-        buf[whole]
-    } else {
-        0u8
-    }
-    list.truncate(mut buf, whole)
-    let mut w2 = bitpack.writer_on(take buf)
-    if part > 0u32 {
-        let keep: u32 = int.widen(tail)
-        let mask: u32 = (1u32 << part) - 1u32
-        let _ = bitpack.write_bits(mut w2, keep & mask, part)
-    }
-    (take w2, whole * 8u64)
-}
-
-/// Running entity-record state of one snapshot body: `base_bits` is the bit offset the
-/// writer's own count starts from after a rollback, `chosen` the records written so far.
-type EntityCursor {
-    base_bits: u64,
-    chosen: u64
-}
-
-/// Encode state-record candidates `from..to` of the scheduler's selection greedily in order:
-/// each is written once in place and rolled back when it overflows `max_plain_bits`.
+/// Greedily emit the selected range in order. Oversized records leave room for later candidates.
 fn emit_state_records(
     mut srv: NetServer,
     mut w: bitpack.Writer,
-    mut cur: EntityCursor,
+    mut chosen: u64,
     client_id: u16,
     seq: u32,
     from: u64,
@@ -360,8 +331,8 @@ fn emit_state_records(
 ) -> Result[(), types.WireError] {
     let min_bits = wire.min_entity_record_bits(srv.config.max_entities)
     for i in from .. to {
-        let used = cur.base_bits + bitpack.bits_written(w)
-        if cur.chosen >= srv.baselines.max_per_pkt || used + min_bits > max_plain_bits {
+        let remaining = max_plain_bits - bitpack.bits_written(w)
+        if chosen >= srv.baselines.max_per_pkt || remaining < min_bits {
             break
         }
         let cand = srv.scheduler.scratch_selected[i]
@@ -380,8 +351,12 @@ fn emit_state_records(
         } else {
             types.DELTA_FROM_ACKED
         }
-        let life = baseline.record_life(srv.baselines, client_id, eid)
-        wire.write_entity_record(
+        let life = if is_full {
+            baseline.record_life(srv.baselines, client_id, eid)
+        } else {
+            0u8
+        }
+        let written = wire.write_entity_record_if_fits(
             mut w,
             srv.config.max_entities,
             eid,
@@ -390,18 +365,14 @@ fn emit_state_records(
             life,
             cur_state,
             base_st,
+            remaining,
         )?
-        if cur.base_bits + bitpack.bits_written(w) > max_plain_bits {
-            let blank = bitpack.writer()
-            let full = replace(mut w, take blank)
-            let (take back, nb) = rewind_writer(take full, used)
-            w = take back
-            cur.base_bits = nb
+        if !written {
             continue
         }
         baseline.record_sent_entity(mut srv.baselines, client_id, seq, eid)
         priority.mark_entity_sent(mut srv.scheduler, client_id, eid, srv.server_tick)
-        cur.chosen += 1u64
+        chosen += 1u64
     }
     Ok(())
 }
@@ -412,7 +383,7 @@ fn emit_state_records(
 fn emit_removals(
     mut srv: NetServer,
     mut w: bitpack.Writer,
-    mut cur: EntityCursor,
+    mut chosen: u64,
     client_id: u16,
     seq: u32,
     max_plain_bits: u64,
@@ -420,8 +391,7 @@ fn emit_removals(
     let bits = wire.removal_record_bits(srv.config.max_entities)
     let none = types.empty_entity_state()
     for e in 0u64 .. srv.config.max_entities {
-        if cur.chosen >= srv.baselines.max_per_pkt
-            || cur.base_bits + bitpack.bits_written(w) + bits > max_plain_bits {
+        if chosen >= srv.baselines.max_per_pkt || bitpack.bits_written(w) + bits > max_plain_bits {
             break
         }
         let eid: u16 = int.truncate(e)
@@ -440,14 +410,13 @@ fn emit_removals(
             none,
         )?
         baseline.record_sent_removal(mut srv.baselines, client_id, seq, eid)
-        cur.chosen += 1u64
+        chosen += 1u64
     }
     Ok(())
 }
 
 /// Write the snapshot body for slice-local viewer `local` into `w`: the aged tier of the
-/// scheduler's selection, then pending removals, then the rest of the selection, each state
-/// record encoded once in place and rolled back when it overflows `max_plain_bits`.
+/// scheduler's selection, then pending removals, then the rest of the selection.
 /// Returns `(record_count, header_end_bit)`.
 fn emit_snapshot(
     mut srv: NetServer,
@@ -500,11 +469,11 @@ fn emit_snapshot(
     }
     baseline.begin_sent_manifest(mut srv.baselines, client_id, seq, srv.server_tick)
     let aged = order.min(srv.scheduler.aged_selected, sel_len)
-    let mut cur = EntityCursor(base_bits: 0u64, chosen: 0u64)
-    emit_state_records(mut srv, mut w, mut cur, client_id, seq, 0u64, aged, max_plain_bits)?
-    emit_removals(mut srv, mut w, mut cur, client_id, seq, max_plain_bits)?
-    emit_state_records(mut srv, mut w, mut cur, client_id, seq, aged, sel_len, max_plain_bits)?
-    Ok((cur.chosen, header_end_bit))
+    let mut chosen = 0u64
+    emit_state_records(mut srv, mut w, mut chosen, client_id, seq, 0u64, aged, max_plain_bits)?
+    emit_removals(mut srv, mut w, mut chosen, client_id, seq, max_plain_bits)?
+    emit_state_records(mut srv, mut w, mut chosen, client_id, seq, aged, sel_len, max_plain_bits)?
+    Ok((chosen, header_end_bit))
 }
 
 /// Build one plaintext snapshot payload for `client_id` within `cfg.max_datagram_bytes`

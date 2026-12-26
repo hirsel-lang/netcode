@@ -851,61 +851,88 @@ pub fn write_entity_record(
     cur: types.NetEntityState,
     base: types.NetEntityState,
 ) -> Result[(), types.WireError] {
+    let _ = write_entity_record_if_fits(
+        mut w,
+        max_entities,
+        entity_id,
+        delta_mode,
+        base_tick_tag,
+        life,
+        cur,
+        base,
+        int.U64_MAX,
+    )?
+    Ok(())
+}
+
+/// Count the fixed-width fields while selecting them. A skipped record leaves the writer untouched.
+pkg fn write_entity_record_if_fits(
+    mut w: bitpack.Writer,
+    max_entities: u64,
+    entity_id: u16,
+    delta_mode: u8,
+    base_tick_tag: u8,
+    life: u8,
+    cur: types.NetEntityState,
+    base: types.NetEntityState,
+    remaining_bits: u64,
+) -> Result[bool, types.WireError] {
     let eid64: u64 = int.widen(entity_id)
     if eid64 >= max_entities || delta_mode > 3u8 {
         return Error(InvalidValue)
     }
-    write_sym(mut w, eid64, m_entity_id(max_entities))?
-    write_sym(mut w, int.widen(delta_mode), m_u2(types.MODEL_DELTA_MODE))?
+    let id_model = m_entity_id(max_entities)
+    let id_bits: u64 = int.widen(bitpack.model_width(id_model))
+    let header_bits = id_bits + 2u64
     if delta_mode == types.DELTA_REMOVE {
-        return Ok(())
+        if header_bits > remaining_bits {
+            return Ok(false)
+        }
+        write_sym(mut w, eid64, id_model)?
+        write_sym(mut w, int.widen(delta_mode), m_u2(types.MODEL_DELTA_MODE))?
+        return Ok(true)
     }
     if delta_mode == types.DELTA_FULL_STATE {
+        let mut bits = header_bits + 8u64 + 96u64 + 3u64 + 32u64
+        let mut flags = 0u64
+        if cur.vel_x_cms != 0i16 || cur.vel_y_cms != 0i16 || cur.vel_z_cms != 0i16 {
+            flags = flags | 1u64
+            bits += 48u64
+        }
+        if cur.vehicle_seat != 0u16 {
+            flags = flags | 2u64
+            bits += 16u64
+        }
+        if cur.event_seq_type != 0u16 {
+            flags = flags | 4u64
+            bits += 16u64
+        }
+        if bits > remaining_bits {
+            return Ok(false)
+        }
+        write_sym(mut w, eid64, id_model)?
+        write_sym(mut w, int.widen(delta_mode), m_u2(types.MODEL_DELTA_MODE))?
         write_sym(mut w, int.widen(life), m_u8(types.MODEL_LIFE_GEN))?
         write_sym_i32(mut w, cur.pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
         write_sym_i32(mut w, cur.pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
         write_sym_i32(mut w, cur.pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        let has_vel = cur.vel_x_cms != 0i16 || cur.vel_y_cms != 0i16 || cur.vel_z_cms != 0i16
-        let has_veh = cur.vehicle_seat != 0u16
-        let has_evt = cur.event_seq_type != 0u16
-        let flags: u64 = (
-            if has_vel {
-                1u64
-            } else {
-                0u64
-            }
-        )
-            | (
-                if has_veh {
-                    2u64
-                } else {
-                    0u64
-                }
-            )
-            | (
-                if has_evt {
-                    4u64
-                } else {
-                    0u64
-                }
-            )
         write_sym(mut w, flags, m_u3(types.MODEL_ENTITY_MASK))?
-        if has_vel {
+        if (flags & 1u64) != 0u64 {
             write_sym_i32(mut w, int.widen(cur.vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
             write_sym_i32(mut w, int.widen(cur.vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
             write_sym_i32(mut w, int.widen(cur.vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
         }
         write_sym(mut w, int.widen(cur.yaw_pitch), m_u16(types.MODEL_YAW_PITCH_PACKED))?
         write_sym(mut w, int.widen(cur.anim_stance_health), m_u16(types.MODEL_ANIM_STANCE_HEALTH))?
-        if has_veh {
+        if (flags & 2u64) != 0u64 {
             write_sym(mut w, int.widen(cur.vehicle_seat), m_u16(types.MODEL_VEHICLE_SEAT))?
         }
-        if has_evt {
+        if (flags & 4u64) != 0u64 {
             write_sym(mut w, int.widen(cur.event_seq_type), m_u16(types.MODEL_EVENT_SEQ_TYPE))?
         }
-        return Ok(())
+        return Ok(true)
     }
-    write_sym(mut w, int.widen(base_tick_tag), m_u8(types.MODEL_BASE_TICK_TAG))?
+    let mut bits = header_bits + 8u64 + 7u64
     let cx64: i64 = int.widen(cur.pos_x_mm)
     let bx64: i64 = int.widen(base.pos_x_mm)
     let cy64: i64 = int.widen(cur.pos_y_mm)
@@ -924,29 +951,45 @@ pub fn write_entity_record(
         && dz <= 32767i64
     let mut mask: u64 = 0u64
     if pos_changed {
+        if bits + 48u64 > remaining_bits {
+            return Ok(false)
+        }
         if pos_small {
             mask = mask | 1u64
+            bits += 48u64
         } else {
             mask = mask | 2u64
+            bits += 96u64
         }
     }
     if cur.vel_x_cms != base.vel_x_cms
         || cur.vel_y_cms != base.vel_y_cms
         || cur.vel_z_cms != base.vel_z_cms {
         mask = mask | 4u64
+        bits += 48u64
     }
     if cur.yaw_pitch != base.yaw_pitch {
         mask = mask | 8u64
+        bits += 16u64
     }
     if cur.anim_stance_health != base.anim_stance_health {
         mask = mask | 16u64
+        bits += 16u64
     }
     if cur.vehicle_seat != base.vehicle_seat {
         mask = mask | 32u64
+        bits += 16u64
     }
     if cur.event_seq_type != base.event_seq_type {
         mask = mask | 64u64
+        bits += 16u64
     }
+    if bits > remaining_bits {
+        return Ok(false)
+    }
+    write_sym(mut w, eid64, id_model)?
+    write_sym(mut w, int.widen(delta_mode), m_u2(types.MODEL_DELTA_MODE))?
+    write_sym(mut w, int.widen(base_tick_tag), m_u8(types.MODEL_BASE_TICK_TAG))?
     write_sym(mut w, mask, m_u7(types.MODEL_ENTITY_MASK))?
     if (mask & 1u64) != 0u64 {
         write_sym_i32(mut w, int.truncate(dx), 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
@@ -974,7 +1017,7 @@ pub fn write_entity_record(
     if (mask & 64u64) != 0u64 {
         write_sym(mut w, int.widen(cur.event_seq_type), m_u16(types.MODEL_EVENT_SEQ_TYPE))?
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Fewest bits any non-removal entity record takes: id, mode, base tag, and an empty change
