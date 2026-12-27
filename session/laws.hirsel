@@ -132,7 +132,10 @@ fn law_imported_packet_keys_refuse_policy_length_and_reissue() -> Result[(), ()]
         ) {
             Error(Denied) => {},
             Error(Invalid) => {},
-            _ => fail("bad packet key import returned a pair")
+            Ok(..)
+                | Error(
+                    Denied | Invalid | Issued | Spent | Capacity(..),
+                ) => fail("bad packet key import returned a pair")
         }
     }
     let send = traffic_secret(tx, "traffic_import(send)")
@@ -141,7 +144,7 @@ fn law_imported_packet_keys_refuse_policy_length_and_reissue() -> Result[(), ()]
         .unwrap(keys.import_packet_keys(take send, traffic_secret(rx, "traffic_import(receive)")))
     match keys.import_packet_keys(take alias, traffic_secret(rx, "traffic_import(receive)")) {
         Error(Spent) => Ok(()),
-        _ => Error(())
+        Ok(..) | Error(Denied | Invalid | Issued | Spent | Capacity(..)) => Error(())
     }
 }
 
@@ -184,7 +187,10 @@ fn law_fuzz_imported_packet_keys_policy_length_tamper_and_wrap() -> Result[(), (
         ) {
             Error(Invalid) => {},
             Error(Denied) => {},
-            _ => fail("invalid send secret length accepted")
+            Ok(..)
+                | Error(
+                    Denied | Invalid | Issued | Spent | Capacity(..),
+                ) => fail("invalid send secret length accepted")
         }
         match keys.import_packet_keys(
             traffic_secret(good_tx, "traffic_import(send)"),
@@ -192,7 +198,10 @@ fn law_fuzz_imported_packet_keys_policy_length_tamper_and_wrap() -> Result[(), (
         ) {
             Error(Invalid) => {},
             Error(Denied) => {},
-            _ => fail("invalid receive secret length accepted")
+            Ok(..)
+                | Error(
+                    Denied | Invalid | Issued | Spent | Capacity(..),
+                ) => fail("invalid receive secret length accepted")
         }
     }
 
@@ -204,7 +213,10 @@ fn law_fuzz_imported_packet_keys_policy_length_tamper_and_wrap() -> Result[(), (
         ) {
             Error(Denied) => {},
             Error(Invalid) => {},
-            _ => fail("wrong send policy label accepted")
+            Ok(..)
+                | Error(
+                    Denied | Invalid | Issued | Spent | Capacity(..),
+                ) => fail("wrong send policy label accepted")
         }
     }
     for bad_use in ["mac", "traffic_import(send)"] {
@@ -214,7 +226,10 @@ fn law_fuzz_imported_packet_keys_policy_length_tamper_and_wrap() -> Result[(), (
         ) {
             Error(Denied) => {},
             Error(Invalid) => {},
-            _ => fail("wrong receive policy label accepted")
+            Ok(..)
+                | Error(
+                    Denied | Invalid | Issued | Spent | Capacity(..),
+                ) => fail("wrong receive policy label accepted")
         }
     }
     // Malformed / unknown use strings must be rejected by secret.seal itself.
@@ -241,7 +256,10 @@ fn law_fuzz_imported_packet_keys_policy_length_tamper_and_wrap() -> Result[(), (
         take recv_alias,
     ) {
         Error(Spent) => {},
-        _ => fail("reissued spent receive secret was not refused")
+        Ok(..)
+            | Error(
+                Denied | Invalid | Issued | Spent | Capacity(..),
+            ) => fail("reissued spent receive secret was not refused")
     }
 
     // 4. Multi-session isolation, direction confusion, u32::MAX sequence wraparound, out-of-order

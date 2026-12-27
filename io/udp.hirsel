@@ -67,8 +67,11 @@ pub fn udp_send_batch(
     }
     match host.udp_send(mut sock, b.data, tx_scratch, until) {
         Ok(k) => Ok(Moved(k)),
-        Error(TimedOut) => Ok(Blocked),
-        Error(err) => Error(err),
+        Error(err) => if let TimedOut = err {
+            Ok(Blocked)
+        } else {
+            Error(err)
+        },
     }
 }
 
@@ -94,8 +97,11 @@ pub fn udp_recv_batch(
     }
     let got = match host.udp_recv(mut sock, mut b.data, mut pkt_scratch, until) {
         Ok(k) => k,
-        Error(TimedOut) => return Ok(Blocked),
-        Error(err) => return Error(err),
+        Error(err) => return if let TimedOut = err {
+            Ok(Blocked)
+        } else {
+            Error(err)
+        },
     }
     let now = host.mono_ns(clock)
     let mut n = 0u64

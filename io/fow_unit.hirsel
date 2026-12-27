@@ -134,6 +134,6 @@ pub fn stop_fow_unit(take h: FowUnitHandle) -> u64 waits {
     let _ = take tx
     match task.join(take ut) {
         Ok(n) => n,
-        _ => 0u64
+        Error(..) => 0u64
     }
 }
