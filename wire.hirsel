@@ -4,7 +4,13 @@ fn map_bp_err(e: bitpack.Error) -> types.WireError noalloc {
     match e {
         Truncated => Truncated,
         Overflow => Overflow,
-        _ => InvalidValue
+        bitpack.NonZeroPadding
+            | bitpack.OutOfRange
+            | bitpack.InvalidRange
+            | bitpack.NonFinite
+            | bitpack.InvalidResolution
+            | bitpack.InvalidBitCount
+            | bitpack.ZeroQuaternion => InvalidValue
     }
 }
 

@@ -137,7 +137,7 @@ fn law_datagram_queue_matches_list_model() -> Result[(), ()] {
                 Blocked => n == 0 && !m.shut,
                 Closed(Cancelled) => n == 0 && m.shut,
                 Closed(Local) => n == 0 && m.shut,
-                Closed(_) => false,
+                Closed(datagram.Peer(..) | datagram.Path(..) | datagram.Transport) => false,
             }
             ok = ok && expected_ok
         } else if op < 92 {

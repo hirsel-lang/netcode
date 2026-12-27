@@ -714,7 +714,19 @@ fn law_fuzz_untrusted_wire_parsers_and_canonical_roundtrip() -> Result[(), ()] {
                 assert(fuzz_srv.peers[0].packets_recv_total == before_recv)
                 assert(fuzz_ack_tracker_eq(fuzz_srv.peers[0].ack_tracker, before_ack))
             },
-            _ => {}
+            Ok(..)
+                | Error(
+                    types.Truncated
+                        | types.Overflow
+                        | types.InvalidValue
+                        | types.InvalidPacketType
+                        | types.ReplayRejected
+                        | types.AuthFailed
+                        | types.Oversize
+                        | types.BadCookie
+                        | types.LookaheadRejected
+                        | types.CapacityRefused,
+                ) => {}
         }
     }
 
@@ -952,7 +964,10 @@ fn law_fuzz_datagram_batch_queue_and_packed_adversarial() -> Result[(), ()] {
                     offered_oversize += 1u64
                 },
                 Error(Shut(_)) => {},
-                _ => fail("unexpected refusal from non-zero-slot queue")
+                Ok(..)
+                    | Error(
+                        datagram.Oversize(..) | datagram.Full | datagram.Shut(..),
+                    ) => fail("unexpected refusal from non-zero-slot queue")
             }
         } else if op < 55u64 {
             // Random or adversarially crafted packed stream (huge u32 lengths, partial headers, valid mixes).

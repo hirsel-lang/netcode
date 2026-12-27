@@ -381,7 +381,19 @@ fn law_codec_byte_exact_roundtrip() -> Result[(), ()] {
         mut opened,
     ) {
         Error(ReplayRejected) => true,
-        _ => false
+        Ok(..)
+            | Error(
+                types.Truncated
+                    | types.Overflow
+                    | types.InvalidValue
+                    | types.InvalidPacketType
+                    | types.ReplayRejected
+                    | types.AuthFailed
+                    | types.Oversize
+                    | types.BadCookie
+                    | types.LookaheadRejected
+                    | types.CapacityRefused,
+            ) => false
     }
     assert(dup_rejected)
     let hdr2 = types.PacketOuterHeader(pkt_type: types.PKT_INPUT, conn_id: 9u16, pkt_seq: 101u32)
@@ -405,7 +417,19 @@ fn law_codec_byte_exact_roundtrip() -> Result[(), ()] {
         mut opened,
     ) {
         Error(AuthFailed) => true,
-        _ => false
+        Ok(..)
+            | Error(
+                types.Truncated
+                    | types.Overflow
+                    | types.InvalidValue
+                    | types.InvalidPacketType
+                    | types.ReplayRejected
+                    | types.AuthFailed
+                    | types.Oversize
+                    | types.BadCookie
+                    | types.LookaheadRejected
+                    | types.CapacityRefused,
+            ) => false
     }
     assert(tamper_rejected && wire.replay_check(rp, 101u64))
     let peer = Addr(ip: net.LOCALHOST_V4, port: 44123u16)
@@ -1890,7 +1914,7 @@ fn law_zero_alloc_hot_loop() -> Result[(), ()] {
     let _ = take s_open_r
     match zero_alloc_ok {
         Ok(true) => Ok(()),
-        _ => Error(())
+        Ok(..) | Error(..) => Error(())
     }
 }
 
@@ -2718,12 +2742,12 @@ fn server_alloc_bytes(cfg: types.NetConfig, s: types.ViewerSlice) -> u64 {
                     }
                 ) {
                     Ok(Ok(_)) => true,
-                    _ => false
+                    Ok(Ok(..) | Error(..)) | Error(..) => false
                 }
             },
         ) {
             Ok(Ok(b)) => b,
-            _ => false
+            Ok(Ok(..) | Error(..)) | Error(..) => false
         }
         if fits {
             high = mid
@@ -3016,7 +3040,17 @@ fn law_control_events_drained_once_in_order() -> Result[(), ()] {
                         no_reconcile,
                     ))
                 },
-                Error(_) => return Error(())
+                Error(
+                    types.Truncated
+                        | types.Overflow
+                        | types.InvalidValue
+                        | types.InvalidPacketType
+                        | types.ReplayRejected
+                        | types.AuthFailed
+                        | types.Oversize
+                        | types.BadCookie
+                        | types.LookaheadRejected,
+                ) => return Error(())
             }
         }
     }
@@ -3293,7 +3327,19 @@ fn law_yojimbo_authenticated_wrap() -> Result[(), ()] {
         mut plain,
     ) {
         Error(ReplayRejected) => Ok(()),
-        _ => Error(()),
+        Ok(..)
+            | Error(
+                types.Truncated
+                    | types.Overflow
+                    | types.InvalidValue
+                    | types.InvalidPacketType
+                    | types.ReplayRejected
+                    | types.AuthFailed
+                    | types.Oversize
+                    | types.BadCookie
+                    | types.LookaheadRejected
+                    | types.CapacityRefused,
+            ) => Error(()),
     }
 }
 
@@ -3915,7 +3961,19 @@ fn ggpo_delayed_checkpoint(seed: u64) {
                     mut plain,
                 ) {
                     Error(ReplayRejected) => (),
-                    _ => fail("duplicate checkpoint passed packet replay protection"),
+                    Ok(..)
+                        | Error(
+                            types.Truncated
+                                | types.Overflow
+                                | types.InvalidValue
+                                | types.InvalidPacketType
+                                | types.ReplayRejected
+                                | types.AuthFailed
+                                | types.Oversize
+                                | types.BadCookie
+                                | types.LookaheadRejected
+                                | types.CapacityRefused,
+                        ) => fail("duplicate checkpoint passed packet replay protection"),
                 }
             }
         }
