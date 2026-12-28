@@ -88,24 +88,49 @@ Aged candidates go first, then pending removals, the highest `focus_set_max`
 optional focus scores, and accumulated priorities. Higher scores win with ties
 broken by ascending entity ID. The server measures each payload before writing
 it and can fill the remaining space with smaller later candidates. Only written
-records enter the sent manifest. A packet holds at most 255 records. Size the
+records enter the sent history. A packet holds at most 255 records. Size the
 downlink and `max_age_ticks` for the number and maximum size of visible records.
 
-Each viewer retains 64 sent manifests. A manifest stores only its entity IDs,
-removal marks and 32-bit state-slot references. State values live in a bounded
-per-entity pool of 64 slots with reference counts. Equal values share the
-newest slot, while A-B-A values keep distinct referenced slots until their
-ACKs retire. If a malformed burst exhausts one entity's pool, the oldest
-unacknowledged manifest is evicted with the same loss semantics as ring
-overwrite. Normal packets cannot exhaust it because unchanged values share the newest slot. A stream with more than eight distinct unacknowledged values evicts its oldest packet and treats that packet as lost.
+The server remembers the last 64 packets of each viewer until they are acknowledged.
+All viewers of one server share one pool of entity values. Each sent record is a 4-byte
+reference to a value, or a removal, so a packet takes memory only for the records it
+carried. A new value is compared by `==` with the entity's most recently used values and
+shares an equal one. `E` must therefore implement `key`. Viewers with equal projections share
+one copy. A viewer never gets a value that differs from its own projection. An ACK releases its
+packet and every older record that no later ACK could use.
 
-For `V` viewers, `N = cfg.max_entities`, `K = 8` pool slots per entity, `R = 64`,
-`P = max_entities_per_packet` and `e = sizeof(E)`, the sent-history storage is
-`V*N*K*(e + 2) + V*N*4 + V*R*P*(2 + 1 + 4)` bytes, excluding list headers and
-the acknowledged per-entity arrays. The first term is state values and
-reference counts, the second is newest-slot indices, and the last is IDs,
-removal marks and packet slot references. `E` is required to implement `key` so
-sharing uses structural equality without a game-supplied equality callback.
+The pool's capacity is fixed at creation. For `V` viewers, `N = max_entities`,
+`P = min(255, N)` records per packet and `G = min(projections_per_entity, V)` it is
+
+    values = min(N * 192 * G, V * (64 * P + N))
+
+Set `projections_per_entity` to the most different values of one entity that the viewers are
+sent in one tick: 1 when all see the same, 2 when an entity's owner or team sees more. Within
+that setting, and with one snapshot per viewer and tick, no history is ever lost, even when
+every entity changes every tick and ACKs arrive 64 packets late. No reference is useful for
+longer than 192 ticks, and each tick adds at most `G` values per entity. The second
+term is one value for every possible reference, so `projections_per_entity = V` covers viewers
+that all differ.
+
+When viewers differ more than the setting allows and the pool fills, the server first releases
+baselines older than 192 ticks and records no ACK can use. It then forgets the values of the
+oldest sent tick of any viewer, and repeats that until there is room. A viewer that lags or has
+its own projections adds at most one value per entity and tick, so it shortens the common
+history but cannot take it over. Values of the current tick and acknowledged baselines are
+never evicted. If nothing older is left, the new value is not kept. A lost value acts like a
+lost packet: the client still applies the record, and its ACK installs no baseline.
+`srv.baselines.evicted_values` counts them and `srv.baselines.held_values` is the number now
+held. A rising count means the setting is too low.
+
+With `e = sizeof(E)` the server reserves these bytes for history:
+
+    values * (e + 8)                 values, reference counts and owners
+    V * 64 * (20 + 128 * ceil(P / 31))   packet headers and records
+    V * (21 * N + 8)                 acknowledged baselines and lifetimes
+    4 * N * D                        recent values, D = G, or min(G, 8) at the second term
+
+The first line and the records are touched only as they are first used, so resident memory
+follows the most history ever held at once, not the reservation.
 
 A 32-packet ACK window promotes acknowledged values to delta bases. The client
 keeps up to 32 tick references per entity. Delta payloads carry a bit length so

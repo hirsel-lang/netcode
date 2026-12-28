@@ -112,7 +112,11 @@ pub type NetConfig: key + send + cross {
     /// Server-side Ch 1 fragment queue capacity per viewer.
     ch1_queue_capacity: u64,
     /// Client-side ring capacity for decoded Ch 0 control events awaiting the caller.
-    control_ring_capacity: u64
+    control_ring_capacity: u64,
+    /// Server-side: the most different values of one entity that the viewers of one server are
+    /// sent in one tick. 1 when all see the same, 2 when an entity's owner or team sees more of
+    /// it. Sizes the shared history (`baseline.value_capacity`); past it old history is lost.
+    projections_per_entity: u64
 }
 
 /// Whether tick `a` comes after tick `b`, for ticks less than half the u32 range apart.

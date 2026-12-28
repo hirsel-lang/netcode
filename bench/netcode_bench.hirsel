@@ -31,6 +31,7 @@ fn config() -> netcode.types.NetConfig {
         max_age_ticks: 30u32,
         ch1_queue_capacity: 8u64,
         control_ring_capacity: 16u64,
+        projections_per_entity: 2,
     )
 }
 

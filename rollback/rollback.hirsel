@@ -69,9 +69,7 @@ pub opaque type Checkpoint[S, I, D, E]: send {
 pub opaque type History[S, I, D, E] {
     tape: Checkpoint[S, I, D, E],
     step: Step[S, I, D, E],
-    changes_scratch: List[Change[E]],
-    replay_outputs: List[Option[Output[S, E]]],
-    replay_batch: Option[Batch[I, D]]
+    changes_scratch: List[Change[E]]
 }
 
 /// The initial state covers every member of the group through tick, inclusive.
@@ -116,20 +114,13 @@ pub fn resume[S, I, D, E](
     take saved: Checkpoint[S, I, D, E],
     step: Step[S, I, D, E],
 ) -> History[S, I, D, E] {
-    let mut changes_scratch: List[Change[E]] = list.with_capacity(saved.changes_capacity)
-    let mut replay_outputs: List[Option[Output[S, E]]] = list.with_capacity(saved.window)
-    let mut i: u64 = 0
-    while i < saved.window {
-        list.push(mut replay_outputs, None)
-        i += 1
-    }
-    History(
-        tape: take saved,
-        step,
-        changes_scratch: take changes_scratch,
-        replay_outputs: take replay_outputs,
-        replay_batch: None,
-    )
+    let mut tape = take saved
+    // A copied checkpoint has room only for the ticks it holds.
+    let missing = tape.window - deque.len(tape.batches)
+    deque.reserve(mut tape.batches, missing)
+    deque.reserve(mut tape.outputs, missing)
+    let changes_scratch: List[Change[E]] = list.with_capacity(tape.changes_capacity)
+    History(tape: take tape, step, changes_scratch: take changes_scratch)
 }
 
 pub fn run[S, I, D, E](h: History[S, I, D, E]) -> Run noalloc {
@@ -152,13 +143,6 @@ fn output_at[S, I, D, E](h: History[S, I, D, E], i: u64) -> View[Output[S, E]] i
         fail("missing rollback output")
     }
     view output
-}
-
-fn replay_batch[S, I, D, E](h: History[S, I, D, E]) -> View[Batch[I, D]] in h noalloc {
-    match h.replay_batch {
-        Some(batch) => view batch,
-        None => fail("missing replay batch"),
-    }
 }
 
 fn prior[S, I, D, E](h: History[S, I, D, E], count: u64) -> View[S] in h noalloc {
@@ -309,8 +293,7 @@ fn diff[E: inert + key](
     old: List[Effect[E]],
     next: List[Effect[E]],
     final: bool,
-) -> Result[(), Refusal] {
-    validate_effects(next, 18446744073709551615u64)?
+) {
     for effect in old {
         let mut same = false
         for candidate in next {
@@ -341,103 +324,80 @@ fn diff[E: inert + key](
             }
         }
     }
-    Ok(())
 }
 
-fn staged_output[S, I, D, E](h: History[S, I, D, E], i: u64) -> View[Output[S, E]] in h noalloc {
-    let Some(slot) = list.get(h.replay_outputs, i) else {
-        fail("missing replay output")
-    }
-    match slot {
-        Some(output) => view output,
-        None => fail("replay output not staged"),
-    }
-}
-
-fn clear_replay[S, I, D, E](mut h: History[S, I, D, E], n: u64) {
-    let mut i: u64 = 0
-    while i < n {
-        let _ = list.set(mut h.replay_outputs, i, None)
-        i += 1
-    }
-    h.replay_batch = None
+/// The recomputed suffix and what it changes.
+type Patch[S, E] {
+    outputs: List[Output[S, E]],
+    changes: List[Change[E]]
 }
 
 fn rebuild[S: inert, I: inert, D: inert, E: inert + key](
-    mut h: History[S, I, D, E],
+    h: History[S, I, D, E],
     start: u64,
-    authoritative: bool,
-    budget: Budget,
-) -> Result[(), Refusal] {
+    batch: Batch[I, D],
+    authoritative: Option[Output[S, E]],
+) -> Result[Patch[S, E], Refusal] {
+    let supplied: u64 = match authoritative {
+        Some(_) => 1,
+        None => 0
+    }
     let n = deque.len(h.tape.batches) - start
-    let step_budget = Budget(max_steps: budget.max_steps / n, max_bytes: budget.max_bytes / n)
-    list.clear(mut h.changes_scratch)
-    if authoritative {
-        let through = replay_batch(h).tick - 1
-        confirmations(mut h.changes_scratch, h, through)
+    // Past the supplied output, entry `j - supplied` is the output of tick `start + j`.
+    let mut outputs: List[Output[S, E]] = list.with_capacity(n - supplied)
+    let mut changes: List[Change[E]] = list.new()
+    if let Some(snapshot) = authoritative {
+        confirmations(mut changes, h, batch.tick - 1)
+        validate_effects(snapshot.effects, h.tape.max_effects_per_tick)?
+        let old = output_at(h, start)
+        diff(mut changes, h.tape.run.group, batch.tick, old.effects, snapshot.effects, true)
     }
-    for j in 0 .. n {
-        let old = output_at(h, start + j)
-        let old_tick = batch_at(h, start + j).tick
-        if j == 0 && authoritative {
-            let next = staged_output(h, 0)
-            validate_effects(next.effects, h.tape.max_effects_per_tick)?
-            diff(
-                mut h.changes_scratch,
-                h.tape.run.group,
-                old_tick,
-                old.effects,
-                next.effects,
-                true,
-            )?
-        } else {
-            let output: Output[S, E] = if j == 0 {
-                step_limited(step_budget, view h, prior(h, start), replay_batch(h))?
-            } else {
-                step_limited(
-                    step_budget,
-                    view h,
-                    staged_output(h, j - 1).state,
-                    batch_at(h, start + j),
-                )?
+    for j in supplied .. n {
+        let output = if j == 0 {
+            h.step(h.tape.run, prior(h, start), batch)
+        } else if j == supplied {
+            let Some(snapshot) = authoritative else {
+                fail("missing authoritative output")
             }
-            validate_effects(output.effects, h.tape.max_effects_per_tick)?
-            diff(
-                mut h.changes_scratch,
-                h.tape.run.group,
-                old_tick,
-                old.effects,
-                output.effects,
-                false,
-            )?
-            let _ = list.set(mut h.replay_outputs, j, Some(take output))
+            h.step(h.tape.run, snapshot.state, batch_at(h, start + j))
+        } else {
+            h.step(h.tape.run, outputs[j - supplied - 1].state, batch_at(h, start + j))
         }
+        validate_effects(output.effects, h.tape.max_effects_per_tick)?
+        let old = output_at(h, start + j)
+        let tick = batch_at(h, start + j).tick
+        diff(mut changes, h.tape.run.group, tick, old.effects, output.effects, false)
+        list.push(mut outputs, take output)
     }
-    Ok(())
+    Ok(Patch(outputs: take outputs, changes: take changes))
 }
 
-fn step_limited[S: inert, I: inert, D: inert, E: inert](
-    budget: Budget,
-    h: View[History[S, I, D, E]],
-    before: View[S],
-    batch: View[Batch[I, D]],
-) -> Result[Output[S, E], Refusal] {
+fn failure(causes: Causes) -> Refusal {
+    for c in causes {
+        if let Capacity(_) = c.kind {
+            return ByteLimit
+        }
+        return StepFailed
+    }
+    StepFailed
+}
+
+/// One budget covers all of `work`.
+fn limited[T](budget: Budget, work: scoped[view] fn() -> Result[T, Refusal]) -> Result[T, Refusal] {
     let attempt = bound bytes budget.max_bytes {
         isolate(
-            scoped fn() -> Result[Result[Output[S, E], OutOfTime], Capacity] {
-                let made: Result[Output[S, E], OutOfTime] = bound steps budget.max_steps {
-                    h.step(h.tape.run, before, batch)
+            scoped fn() -> Result[Result[T, Refusal], OutOfTime] {
+                bound steps budget.max_steps {
+                    work()
                 }
-                Ok(take made)
             },
         )
     }
     match take attempt {
         Error(_) | Ok(Error(_)) => Error(ByteLimit),
-        Ok(Ok(Error(_))) => Error(StepFailed),
-        Ok(Ok(Ok(Error(_)))) => Error(ByteLimit),
-        Ok(Ok(Ok(Ok(Error(_))))) => Error(StepLimit),
-        Ok(Ok(Ok(Ok(Ok(take output))))) => Ok(take output),
+        Ok(Ok(Error(causes))) => Error(failure(causes)),
+        Ok(Ok(Ok(Error(_)))) => Error(StepLimit),
+        Ok(Ok(Ok(Ok(take result)))) => take result,
     }
 }
 
@@ -457,27 +417,29 @@ fn repair[S: inert, I: inert, D: inert, E: inert + key](
         return Error(Finalized)
     }
     let start = batch.tick - h.tape.base - 1
-    let n = deque.len(h.tape.batches) - start
-    clear_replay(mut h, n)
-    h.replay_batch = Some(take batch)
-    let has_authoritative = option.is_some(authoritative)
-    if let Some(take output) = authoritative {
-        let _ = list.set(mut h.replay_outputs, 0, Some(take output))
+    let Patch(
+        outputs: take outputs,
+        changes: take changes,
+    ) = limited(
+        budget,
+        scoped fn() -> Result[Patch[S, E], Refusal] {
+            rebuild(h, start, batch, authoritative)
+        },
+    )?
+    list.clear(mut h.changes_scratch)
+    for take change in take changes {
+        list.push(mut h.changes_scratch, take change)
     }
-    rebuild(mut h, start, has_authoritative, budget)?
-    let replacement_tick = replay_batch(h).tick
-    let replacement = option.unwrap(replace(mut h.replay_batch, None))
-    let _ = deque.set(mut h.tape.batches, start, take replacement)
-    let mut i: u64 = 0
-    while i < n {
-        let Some(take output) = list.set(mut h.replay_outputs, i, None) else {
-            fail("missing committed replay output")
-        }
-        let _ = deque.set(mut h.tape.outputs, start + i, take output)
+    let mut i = start
+    if let Some(take output) = authoritative {
+        h.tape.confirmed = batch.tick
+        let _ = deque.set(mut h.tape.outputs, i, take output)
         i += 1
     }
-    if has_authoritative {
-        h.tape.confirmed = replacement_tick
+    let _ = deque.set(mut h.tape.batches, start, take batch)
+    for take output in take outputs {
+        let _ = deque.set(mut h.tape.outputs, i, take output)
+        i += 1
     }
     Ok(view h.changes_scratch)
 }

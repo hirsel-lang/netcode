@@ -1,0 +1,783 @@
+// The server's sent history against a model that keeps every sent state in full.
+type HistoryCase {
+    seed: u64,
+    viewers: u64,
+    entities: u64,
+    ticks: u64,
+    // Viewers fall into this many groups; each group sees its own values and hidden entities.
+    groups: u64,
+    // Highest ACK delay in ticks. Each viewer draws its own.
+    delay: u64,
+    loss_percent: u64,
+    blackout: u64,
+    // 0: every value changes every tick, 1: A-B-A, 2: values rarely change, 3: mixed.
+    motion: u64,
+    // Values in the pool, or 0 for the size the configuration gives.
+    pool: u64,
+    sharing: u64,
+    datagram: u64
+}
+
+fn draw_history_case(mut s: std.prop.Source) -> HistoryCase {
+    // One case in four sends more records per packet than one chunk of the history holds.
+    let wide = std.prop.weighted(mut s, 1, 4)
+    let viewers = std.prop.draw(
+        mut s,
+        std.prop.u64_in(
+            1,
+            if wide {
+                2
+            } else {
+                4
+            },
+        ),
+    )
+    let small = std.prop.weighted(mut s, 1, 2)
+    HistoryCase(
+        seed: std.prop.draw(mut s, std.prop.u64_in(0, 0xffff_ffff)),
+        viewers,
+        entities: if wide {
+            std.prop.draw(mut s, std.prop.u64_in(viewers + 30, 70))
+        } else {
+            std.prop.draw(mut s, std.prop.u64_in(viewers, 6))
+        },
+        ticks: if wide {
+            std.prop.draw(mut s, std.prop.u64_in(1, 90))
+        } else {
+            std.prop.draw(mut s, std.prop.u64_in(1, 260))
+        },
+        groups: std.prop.draw(mut s, std.prop.u64_in(1, viewers)),
+        delay: std.prop.draw(mut s, std.prop.u64_in(0, 70)),
+        loss_percent: std.prop.draw(mut s, std.prop.u64_in(0, 60)),
+        blackout: std.prop.draw(mut s, std.prop.u64_in(0, 100)),
+        motion: std.prop.draw(mut s, std.prop.u64_in(0, 3)),
+        pool: if small {
+            std.prop.draw(mut s, std.prop.u64_in(1, 60))
+        } else {
+            0
+        },
+        sharing: std.prop.draw(mut s, std.prop.u64_in(1, 3)),
+        datagram: if std.prop.weighted(mut s, 1, 4) {
+            130
+        } else {
+            1200
+        },
+    )
+}
+
+fn show_history_case(c: HistoryCase, mut out: String) {
+    string.push(
+        mut out, "seed \(c.seed) viewers \(c.viewers) entities \(c.entities) ticks \(c.ticks) groups \(c.groups) delay \(c.delay) loss \(c.loss_percent) blackout \(c.blackout) motion \(c.motion) pool \(c.pool) sharing \(c.sharing) datagram \(c.datagram)",
+    )
+}
+
+/// What `group` sees of `entity` at `tick`. Different entities and groups can share a value.
+fn seen_value(c: HistoryCase, group: u64, entity: u64, tick: u64) -> Option[i32] {
+    if (tick / 9 + entity * 3 + group) % 7 == 0 {
+        return None
+    }
+    let kind = if c.motion == 3 {
+        entity % 3
+    } else {
+        c.motion
+    }
+    let public_part = if kind == 0 {
+        (tick & 0xffff) * 5 + entity
+    } else if kind == 1 {
+        [10u64, 20u64, 10u64][tick % 3]
+    } else {
+        (tick & 0xffff) / 40
+    }
+    // Every other entity looks the same to all groups.
+    let private_part = if entity % 2 == 0 {
+        group * 100000
+    } else {
+        0
+    }
+    Some(int.narrow(public_part + private_part))
+}
+
+/// Writes the baseline it was given beside the value, and nothing at all for a repeat.
+fn echo_bits(value: i32, base: Option[i32]) -> u64 {
+    match base {
+        None => 32,
+        Some(b) => if b == value {
+            0
+        } else {
+            64
+        }
+    }
+}
+
+fn write_echo(mut w: bitpack.Writer, value: i32, base: Option[i32]) -> Result[(), types.WireError] {
+    if base == Some(value) {
+        return Ok(())
+    }
+    bitpack.write_u32(mut w, int.truncate(value))
+    if let Some(b) = base {
+        bitpack.write_u32(mut w, int.truncate(b))
+    }
+    Ok(())
+}
+
+fn echo_codec() -> generic.Codec[u16, u8, i32] {
+    let mut codec = test_codec()
+    codec.entity_bits = echo_bits
+    codec.write_entity = write_echo
+    codec
+}
+
+/// One record as sent: a removal, or the value, its tag and its baseline.
+type EchoRecord {
+    entity: u64,
+    state: Option[EchoState]
+}
+
+type EchoState: key {
+    tag: u8,
+    // `None` for a full state, and `Some(None)` for a repeat of the baseline.
+    base: Option[Option[i32]],
+    value: Option[i32]
+}
+
+fn read_echo(plain: Bytes, seq: u32, entities: u64) -> List[EchoRecord] {
+    let mut r = bitpack.reader(plain)
+    let _ = result.unwrap(wire.read_ack_header(mut r, seq))
+    let hdr = result.unwrap(wire.read_snapshot_header(mut r))
+    let _ = result.unwrap(generic.decode_owner_state(mut r, read_owner))
+    let count_model = bitpack.model(int.widen(types.MODEL_CH_COUNT), 15u64)
+    assert(wire.read_sym(mut r, count_model) == Ok(0u64))
+    let flag_model = bitpack.model(int.widen(types.MODEL_BOOL_FLAG), 1u64)
+    assert(wire.read_sym(mut r, flag_model) == Ok(0u64))
+    let id_model = bitpack.model(int.widen(types.MODEL_ENTITY_ID), entities - 1)
+    let mode_model = bitpack.model(int.widen(types.MODEL_DELTA_MODE), 3u64)
+    let mut records: List[EchoRecord] = list.new()
+    for _ in 0u8 .. hdr.entity_count {
+        let entity = result.unwrap(wire.read_sym(mut r, id_model))
+        let mode: u8 = int.truncate(result.unwrap(wire.read_sym(mut r, mode_model)))
+        if mode == types.DELTA_REMOVE {
+            list.push(mut records, EchoRecord(entity, state: None))
+            continue
+        }
+        let tag = result.unwrap(bitpack.read_u8(mut r))
+        let state = if mode == types.DELTA_FULL_STATE {
+            let value: i32 = int.truncate(result.unwrap(bitpack.read_u32(mut r)))
+            EchoState(tag, base: None, value: Some(value))
+        } else if result.unwrap(bitpack.read_bits(mut r, 7)) == 0u32 {
+            EchoState(tag, base: Some(None), value: None)
+        } else {
+            let value: i32 = int.truncate(result.unwrap(bitpack.read_u32(mut r)))
+            let base: i32 = int.truncate(result.unwrap(bitpack.read_u32(mut r)))
+            EchoState(tag, base: Some(Some(base)), value: Some(value))
+        }
+        list.push(mut records, EchoRecord(entity, state: Some(state)))
+    }
+    take records
+}
+
+/// A sent value. `id` names the pool entry it shares, and is never reused.
+type FullValue: key {
+    value: i32,
+    id: u64
+}
+
+type FullRecord: key {
+    entity: u64,
+    // `None` for a removal.
+    sent: Option[FullValue]
+}
+
+type FullPacket {
+    seq: u32,
+    tick: u32,
+    records: List[FullRecord]
+}
+
+type FullPair: key {
+    base: Option[(u32, FullValue)],
+    state_tick: u32,
+    removal_tick: Option[u32],
+    held: bool,
+    resync: bool,
+    life: u8
+}
+
+/// Every packet that awaits an ACK, with each sent state in full.
+type FullHistory {
+    // By viewer, oldest first.
+    packets: List[List[FullPacket]],
+    pairs: List[List[FullPair]],
+    // By copy: how many records and baselines hold it.
+    uses: List[u64],
+    copies: u64,
+    // By entity, the copies a new value is compared with, last used first.
+    recent: List[List[FullValue]],
+    sharing: u64,
+    // `None` never evicts.
+    room: Option[u64],
+    evicted: u64,
+    purged: Option[u32],
+    drained: Option[u32]
+}
+
+fn age(now: u32, tick: u32) -> u32 {
+    int.wrapping_sub(now, tick)
+}
+
+fn after(a: u32, b: u32) -> bool {
+    a != b && int.wrapping_sub(a, b) < 0x8000_0000u32
+}
+
+fn full_history(c: HistoryCase, room: Option[u64], sharing: u64) -> FullHistory {
+    let mut m = FullHistory(
+        packets: list.new(),
+        pairs: list.new(),
+        uses: list.new(),
+        copies: 0,
+        recent: list.new(),
+        sharing,
+        room,
+        evicted: 0,
+        purged: None,
+        drained: None,
+    )
+    for _ in 0 .. c.viewers {
+        list.push(mut m.packets, list.new())
+        let mut row: List[FullPair] = list.new()
+        for _ in 0 .. c.entities {
+            list.push(
+                mut row,
+                FullPair(
+                    base: None,
+                    state_tick: 0,
+                    removal_tick: None,
+                    held: false,
+                    resync: false,
+                    life: 0,
+                ),
+            )
+        }
+        list.push(mut m.pairs, take row)
+    }
+    for _ in 0 .. c.entities {
+        list.push(mut m.recent, list.new())
+    }
+    take m
+}
+
+fn full_drop(mut m: FullHistory, id: u64) {
+    m.uses[id] -= 1
+    if m.uses[id] == 0 {
+        m.copies -= 1
+    }
+}
+
+fn full_dead(p: FullPair, tick: u32) -> bool {
+    if let Some(removed) = p.removal_tick {
+        if !after(tick, removed) {
+            return true
+        }
+    }
+    match p.base {
+        Some((acked, _)) => !after(tick, acked),
+        None => false
+    }
+}
+
+/// Drop the records of packet `i` that no ACK can use, or with `forget` all of its values.
+fn full_trim(mut m: FullHistory, v: u64, i: u64, now: u32, forget: bool) {
+    let tick = m.packets[v][i].tick
+    let records = replace(mut m.packets[v][i].records, list.new())
+    for r in records {
+        let pair = m.pairs[v][r.entity]
+        if let Some(sent) = r.sent {
+            let dead = age(now, tick) >= 64 || full_dead(pair, tick)
+            if dead || forget {
+                full_drop(mut m, sent.id)
+                if !dead {
+                    m.evicted += 1
+                }
+                continue
+            }
+        } else if age(now, tick) >= 64 || !pair.held || !after(tick, pair.state_tick) {
+            continue
+        }
+        list.push(mut m.packets[v][i].records, r)
+    }
+}
+
+fn full_forget_empty(mut m: FullHistory, v: u64) {
+    let packets = replace(mut m.packets[v], list.new())
+    for take p in packets {
+        if list.len(p.records) > 0 {
+            list.push(mut m.packets[v], take p)
+        }
+    }
+}
+
+fn full_is_full(m: FullHistory) -> bool {
+    match m.room {
+        Some(room) => m.copies >= room,
+        None => false
+    }
+}
+
+fn full_make_room(mut m: FullHistory, now: u32) {
+    let viewers = list.len(m.packets)
+    if full_is_full(m) && m.purged != Some(now) {
+        m.purged = Some(now)
+        for v in 0 .. viewers {
+            for e in 0 .. list.len(m.pairs[v]) {
+                if let Some((tick, sent)) = m.pairs[v][e].base {
+                    if age(now, tick) >= 192 {
+                        full_drop(mut m, sent.id)
+                        m.pairs[v][e].base = None
+                    }
+                }
+            }
+            for i in 0 .. list.len(m.packets[v]) {
+                if m.packets[v][i].tick != now {
+                    full_trim(mut m, v, i, now, false)
+                }
+            }
+        }
+    }
+    while full_is_full(m) && m.drained != Some(now) {
+        let mut oldest = 0u32
+        for v in 0 .. viewers {
+            for p in m.packets[v] {
+                for r in p.records {
+                    if r.sent != None {
+                        oldest = order.max(oldest, age(now, p.tick))
+                    }
+                }
+            }
+        }
+        if oldest == 0 {
+            m.drained = Some(now)
+            break
+        }
+        for v in 0 .. viewers {
+            for i in 0 .. list.len(m.packets[v]) {
+                if age(now, m.packets[v][i].tick) == oldest {
+                    full_trim(mut m, v, i, now, true)
+                }
+            }
+        }
+    }
+}
+
+fn full_drop_stale(mut m: FullHistory, e: u64) {
+    let recent = replace(mut m.recent[e], list.new())
+    for r in recent {
+        if m.uses[r.id] > 0 {
+            list.push(mut m.recent[e], r)
+        }
+    }
+}
+
+fn full_keep(mut m: FullHistory, e: u64, value: i32, now: u32) -> Option[FullValue] {
+    full_drop_stale(mut m, e)
+    let mut kept: Option[FullValue] = None
+    for r in m.recent[e] {
+        if kept == None && r.value == value {
+            kept = Some(r)
+        }
+    }
+    if kept == None {
+        full_make_room(mut m, now)
+        if full_is_full(m) {
+            return None
+        }
+        full_drop_stale(mut m, e)
+        kept = Some(FullValue(value, id: list.len(m.uses)))
+        list.push(mut m.uses, 0)
+        m.copies += 1
+    }
+    let used = option.unwrap(kept)
+    m.uses[used.id] += 1
+    let old = replace(mut m.recent[e], list.new())
+    list.push(mut m.recent[e], used)
+    for r in old {
+        if r != used && list.len(m.recent[e]) < m.sharing {
+            list.push(mut m.recent[e], r)
+        }
+    }
+    Some(used)
+}
+
+fn full_send(
+    mut m: FullHistory,
+    v: u64,
+    seq: u32,
+    tick: u32,
+    records: List[EchoRecord],
+    c: HistoryCase,
+    now: u64,
+) {
+    let before = replace(mut m.packets[v], list.new())
+    for take p in before {
+        if int.wrapping_sub(seq, p.seq) >= 64 {
+            for r in p.records {
+                if let Some(sent) = r.sent {
+                    full_drop(mut m, sent.id)
+                }
+            }
+        } else {
+            list.push(mut m.packets[v], take p)
+        }
+    }
+    list.push(mut m.packets[v], FullPacket(seq, tick, records: list.new()))
+    let last = list.len(m.packets[v]) - 1
+    for r in records {
+        let e = r.entity
+        let mut pair = m.pairs[v][e]
+        if option.is_none(r.state) {
+            if let Some((_, sent)) = pair.base {
+                full_drop(mut m, sent.id)
+            }
+            pair.base = None
+            pair.resync = false
+            pair.removal_tick = Some(tick)
+            m.pairs[v][e] = pair
+            list.push(mut m.packets[v][last].records, FullRecord(entity: e, sent: None))
+            continue
+        }
+        pair.life = full_life(pair)
+        pair.held = true
+        pair.state_tick = tick
+        m.pairs[v][e] = pair
+        let value = option.unwrap(seen_value(c, v % c.groups, e, now))
+        if let Some(sent) = full_keep(mut m, e, value, tick) {
+            list.push(mut m.packets[v][last].records, FullRecord(entity: e, sent: Some(sent)))
+        } else {
+            m.evicted += 1
+        }
+    }
+}
+
+fn full_life(p: FullPair) -> u8 {
+    let ended = match p.removal_tick {
+        Some(removed) => !after(p.state_tick, removed),
+        None => false
+    }
+    if !p.held || ended {
+        int.wrapping_add(p.life, 1u8)
+    } else {
+        p.life
+    }
+}
+
+fn full_ack(mut m: FullHistory, v: u64, now: u32, ack: u32, bits: u32) {
+    let mut newest: Option[u32] = None
+    for back in 0u32 .. 32u32 {
+        if (bits >> back) & 1 == 0 {
+            continue
+        }
+        let seq = int.wrapping_sub(ack, back)
+        let mut found: Option[FullPacket] = None
+        let packets = replace(mut m.packets[v], list.new())
+        for take p in packets {
+            if p.seq == seq {
+                found = Some(take p)
+            } else {
+                list.push(mut m.packets[v], take p)
+            }
+        }
+        let Some(take p) = take found else {
+            continue
+        }
+        if newest == None {
+            newest = Some(seq)
+        }
+        let late = age(now, p.tick) >= 64
+        for r in p.records {
+            let pair = m.pairs[v][r.entity]
+            let Some(sent) = r.sent else {
+                if !late && after(p.tick, pair.state_tick) {
+                    m.pairs[v][r.entity].held = false
+                }
+                continue
+            }
+            if late || full_dead(pair, p.tick) {
+                full_drop(mut m, sent.id)
+                continue
+            }
+            if let Some((_, old)) = pair.base {
+                full_drop(mut m, old.id)
+            }
+            m.pairs[v][r.entity].base = Some((p.tick, sent))
+            m.pairs[v][r.entity].resync = false
+        }
+    }
+    let Some(seq) = newest else {
+        return
+    }
+    for i in 0 .. list.len(m.packets[v]) {
+        if after(seq, m.packets[v][i].seq) {
+            full_trim(mut m, v, i, now, false)
+        }
+    }
+    full_forget_empty(mut m, v)
+}
+
+fn full_reset(mut m: FullHistory, v: u64) {
+    for p in replace(mut m.packets[v], list.new()) {
+        for r in p.records {
+            if let Some(sent) = r.sent {
+                full_drop(mut m, sent.id)
+            }
+        }
+    }
+    for e in 0 .. list.len(m.pairs[v]) {
+        if let Some((_, sent)) = m.pairs[v][e].base {
+            full_drop(mut m, sent.id)
+        }
+        let life = m.pairs[v][e].life
+        m.pairs[v][
+            e
+        ] = FullPair(
+            base: None,
+            state_tick: 0,
+            removal_tick: None,
+            held: false,
+            resync: false,
+            life,
+        )
+    }
+}
+
+/// The baseline tick and value `v`'s next record of `e` is a delta from, if any.
+fn full_base(m: FullHistory, v: u64, e: u64, now: u32) -> Option[(u32, i32)] {
+    let pair = m.pairs[v][e]
+    let (tick, sent) = pair.base?
+    if pair.resync || age(now, tick) >= 192 {
+        None
+    } else {
+        Some((tick, sent.value))
+    }
+}
+
+fn chance(mut rng: std.rand.Pcg, percent: u64) -> bool {
+    std.rand.below(mut rng, 100) < percent
+}
+
+type LateAck {
+    at: u64,
+    viewer: u64,
+    ack: u32,
+    bits: u32
+}
+
+fn play_history(c: HistoryCase) -> Result[(), String] {
+    let mut cfg = test_config_254()
+    cfg.max_entities = c.entities
+    cfg.max_datagram_bytes = c.datagram
+    cfg.burst_cap_bytes = 4800
+    cfg.downlink_bps = 10000000
+    cfg.projections_per_entity = c.groups
+    let slice = types.ViewerSlice(start: 0, end: c.viewers)
+    let mut srv = result.unwrap(transport.new_net_server(cfg, slice, 1, 2, echo_codec()))
+    // The configured size must never evict, so the model has no limit there.
+    let mut model = full_history(c, None, srv.baselines.sharing)
+    if c.pool > 0 {
+        srv
+            .baselines = result
+            .unwrap(baseline.server_baselines_sized(cfg, slice, 0i32, c.pool, c.sharing))
+        model = full_history(c, Some(c.pool), c.sharing)
+    }
+    let mut rng = std.rand.new(c.seed, 71)
+    let mut delays: List[u64] = list.new()
+    // By viewer, whether each packet arrived.
+    let mut arrived: List[List[bool]] = list.new()
+    for v in 0 .. c.viewers {
+        transport.activate_peer(mut srv, int.narrow(v), int.narrow(v + 1), removal_addr())
+        list.push(mut delays, std.rand.below(mut rng, c.delay + 1))
+        list.push(mut arrived, list.new())
+    }
+    let mut first_seq: List[u64] = list.new()
+    for p in srv.peers {
+        list.push(mut first_seq, p.next_send_seq)
+    }
+    let mut late: List[LateAck] = list.new()
+    let dark = 40 + std.rand.below(mut rng, 40)
+    // Some runs cross the wrap of the 32-bit tick.
+    let mut now = if chance(mut rng, 25) {
+        0xffff_ff00u64
+    } else {
+        1u64
+    }
+    for step in 1u64 ..= c.ticks {
+        now += if chance(mut rng, 1) {
+            1 + std.rand.below(mut rng, 90)
+        } else {
+            1
+        }
+        let tick: u32 = int.truncate(now)
+        srv.server_tick = tick
+        let waiting = replace(mut late, list.new())
+        for a in waiting {
+            if a.at > step {
+                list.push(mut late, a)
+                continue
+            }
+            let _ = baseline.process_ack_window(
+                mut srv.baselines,
+                int.narrow(a.viewer),
+                tick,
+                a.ack,
+                a.bits,
+            )
+            full_ack(mut model, a.viewer, tick, a.ack, a.bits)
+        }
+        for v in 0 .. c.viewers {
+            let viewer: u16 = int.narrow(v)
+            if chance(mut rng, 3) {
+                let e = std.rand.below(mut rng, c.entities)
+                let mut ids = [0u16; 16]
+                ids[0] = int.narrow(e)
+                baseline.apply_nack_ids(mut srv.baselines, viewer, 1u8, ids)
+                model.pairs[v][e].resync = true
+            }
+            if std.rand.below(mut rng, 300) == 0 {
+                assert(transport.server_checkpoint(mut srv, viewer))
+                full_reset(mut model, v)
+            }
+            // Most ticks send one packet; a few send none or two.
+            let roll = std.rand.below(mut rng, 20)
+            let packets = if roll == 0 {
+                0u64
+            } else if roll == 1 {
+                2u64
+            } else {
+                1u64
+            }
+            for _ in 0 .. packets {
+                let (
+                    seq,
+                    len,
+                    count,
+                ) = result
+                    .unwrap(transport.server_build_snapshot_plain(
+                    mut srv,
+                    viewer,
+                    step * 1000000000,
+                    generic.owner_state(tick, 0u8),
+                    scoped fn(_: u16, id: u16) -> Option[generic.Projection[i32]] {
+                        let value = seen_value(c, v % c.groups, int.widen(id), now)?
+                        Some(generic.Projection(payload: value, priority: 1, focus: None))
+                    },
+                ))
+                assert(len > 0)
+                let records = read_echo(srv.scratch.plain, seq, c.entities)
+                assert(list.len(records) == count)
+                for r in records {
+                    let base = full_base(model, v, r.entity, tick)
+                    let value = seen_value(c, v % c.groups, r.entity, now)
+                    let Some(sent) = r.state else {
+                        assert(value == None && model.pairs[v][r.entity].held)
+                        continue
+                    }
+                    let want = if let Some((base_tick, base_value)) = base {
+                        let tag: u8 = int.truncate(base_tick & 255)
+                        if Some(base_value) == value {
+                            EchoState(tag, base: Some(None), value: None)
+                        } else {
+                            EchoState(tag, base: Some(Some(base_value)), value)
+                        }
+                    } else {
+                        EchoState(tag: full_life(model.pairs[v][r.entity]), base: None, value)
+                    }
+                    if sent != want {
+                        return Error(
+                            "step \(step) viewer \(v) entity \(r.entity): wrong baseline sent",
+                        )
+                    }
+                }
+                full_send(mut model, v, seq, tick, records, c, now)
+                let dropped = chance(mut rng, c.loss_percent)
+                    || (step >= dark && step < dark + c.blackout)
+                list.push(mut arrived[v], !dropped)
+                if dropped {
+                    continue
+                }
+                let sent = list.len(arrived[v])
+                let mut bits = 0u32
+                for back in 0u32 .. 32u32 {
+                    let b: u64 = int.widen(back)
+                    if b < sent && arrived[v][sent - 1 - b] {
+                        bits |= 1u32 << back
+                    }
+                }
+                // Jitter reorders ACKs and a few arrive twice.
+                let copies = if chance(mut rng, 10) {
+                    2u64
+                } else {
+                    1u64
+                }
+                for _ in 0 .. copies {
+                    if !chance(mut rng, c.loss_percent) {
+                        let at = step + 1 + delays[v] + std.rand.below(mut rng, 5)
+                        list.push(mut late, LateAck(at, viewer: v, ack: seq, bits))
+                    }
+                }
+            }
+        }
+        for v in 0 .. c.viewers {
+            for e in 0 .. c.entities {
+                let viewer: u16 = int.narrow(v)
+                let entity: u16 = int.narrow(e)
+                let (is_full, tag, value) = baseline.select_baseline(srv.baselines, viewer, entity)
+                let expired = baseline.baseline_expired(srv.baselines, viewer, entity, tick)
+                let got = if is_full || expired {
+                    None
+                } else {
+                    Some((tag, value))
+                }
+                let want = match full_base(model, v, e, tick) {
+                    Some((base_tick, base_value)) => {
+                        let low: u8 = int.truncate(base_tick & 255)
+                        Some((low, base_value))
+                    },
+                    None => None
+                }
+                if got != want {
+                    return Error("step \(step) viewer \(v) entity \(e): wrong acknowledged state")
+                }
+                if baseline.client_may_hold(srv.baselines, viewer, entity)
+                    != model.pairs[v][e].held {
+                    return Error("step \(step) viewer \(v) entity \(e): wrong held mark")
+                }
+            }
+        }
+        if srv.baselines.held_values != model.copies {
+            return Error(
+                "step \(step): holds \(srv.baselines.held_values) values, not \(model.copies)",
+            )
+        }
+        if srv.baselines.evicted_values != model.evicted {
+            return Error(
+                "step \(step): evicted \(srv.baselines.evicted_values), not \(model.evicted)",
+            )
+        }
+    }
+    for v in 0 .. c.viewers {
+        baseline.reset_viewer_baselines(mut srv.baselines, int.narrow(v))
+    }
+    if srv.baselines.held_values != 0 {
+        return Error("a reset server still holds \(srv.baselines.held_values) values")
+    }
+    Ok(())
+}
+
+/// Every record on the wire names the baseline, tag and life generation of a model that keeps
+/// each sent state in full, through late, lost, reordered and repeated ACKs. With the size the
+/// configuration gives nothing is ever evicted; a smaller pool follows the documented order.
+@test
+fn law_sent_history_matches_full_state_model() -> Result[(), ()] {
+    let mut config = std.prop.config()
+    config.cases = 400
+    config.case_steps = 4000000000
+    config.case_bytes = 67108864
+    std.prop.check(config, std.prop.make(draw_history_case, show_history_case), play_history)
+}

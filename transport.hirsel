@@ -528,7 +528,7 @@ fn emit_snapshot[I: plain + send + cross, O: plain + send + cross, E: plain + se
     emit_state_records(mut srv, mut w, mut chosen, client_id, 0u64, aged, max_plain_bits)?
     emit_removals(mut srv, mut w, mut chosen, max_plain_bits)?
     emit_state_records(mut srv, mut w, mut chosen, client_id, aged, sel_len, max_plain_bits)?
-    baseline.begin_sent_manifest(mut srv.baselines, client_id, seq, srv.server_tick)
+    baseline.begin_sent_packet(mut srv.baselines, client_id, seq, srv.server_tick)
     for i in 0 .. chosen {
         let (eid, removed) = srv.staged[i]
         if removed {

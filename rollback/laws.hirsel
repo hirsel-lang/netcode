@@ -264,3 +264,100 @@ fn bounded_history_edges_callback_and_atomic_refusal() -> Result[(), ()] {
     }
     Ok(())
 }
+
+// Loops `decisions[0]` times and keeps `inputs[0]` words.
+fn uneven(run: rollback.Run, before: View[Pair], batch: View[Batch]) -> Outcome {
+    let mut sum = before.energy[0]
+    let mut i = 0u64
+    while i < batch.decisions[0] {
+        sum = int.wrapping_mul(sum, 31) + i % 7
+        i += 1
+    }
+    let mut energy: List[u64] = list.with_capacity(batch.inputs[0])
+    list.fill(mut energy, batch.inputs[0], sum)
+    rollback.Output(state: Pair(take energy), effects: [])
+}
+
+fn uneven_replay(heavy: List[u64], steps: u64, words: u64) -> Option[rollback.Refusal] {
+    let mut h: History = result.unwrap(rollback.start(settings(5), 4, 1, 0, initial(), uneven))
+    for t in 1u64 ..= 4 {
+        let mut batch: Batch = rollback.Batch(tick: t, inputs: [1], decisions: [1])
+        for tick in heavy {
+            if tick == t {
+                batch = rollback.Batch(tick: t, inputs: [words], decisions: [steps])
+            }
+        }
+        let _ = result.unwrap(rollback.advance(mut h, take batch))
+    }
+    let late: Batch = rollback.Batch(tick: 1, inputs: [1], decisions: [2])
+    let allowed = rollback.Budget(max_steps: 15000, max_bytes: 15000)
+    match rollback.correct(mut h, take late, allowed) {
+        Ok(_) => None,
+        Error(refusal) => Some(refusal)
+    }
+}
+
+/// The caller's budget covers the replay as a whole: one tick may use most of it, and ticks
+/// that fit one by one are refused once their sum does not.
+@test
+fn budget_covers_the_whole_replay() -> Result[(), ()] {
+    assert(uneven_replay([3], 10000, 1) == None)
+    assert(uneven_replay([2, 3], 10000, 1) == Some(StepLimit))
+    // 1,250 words are 10,000 bytes.
+    assert(uneven_replay([3], 1, 1250) == None)
+    assert(uneven_replay([2, 3], 1, 1250) == Some(ByteLimit))
+    Ok(())
+}
+
+fn frugal(run: rollback.Run, before: View[u64], batch: View[Batch]) -> rollback.Output[u64, u64] {
+    rollback.Output(state: before + batch.tick, effects: [])
+}
+
+fn advance_unallocated(mut h: rollback.History[u64, u64, u64, u64]) {
+    let batch: Batch = rollback.Batch(tick: rollback.tick(h) + 1, inputs: [], decisions: [])
+    let advanced = bound bytes 0 {
+        is_accepted(rollback.advance(mut h, take batch))
+    }
+    assert(result.unwrap(advanced))
+}
+
+fn is_accepted[T, E](r: Result[T, E]) -> bool {
+    match r {
+        Ok(_) => true,
+        Error(_) => false
+    }
+}
+
+/// A history allocates its ring once, also after a resume from a copied checkpoint: below, at
+/// and past a full window neither advancing, confirming nor looking back takes a byte.
+@test
+fn history_never_grows() -> Result[(), ()] {
+    let mut h = result.unwrap(rollback.start(settings(5), 6, 1, 0, 0u64, frugal))
+    advance_unallocated(mut h)
+    advance_unallocated(mut h)
+    let mut resumed = rollback.resume(rollback.checkpoint(h), frugal)
+    for _ in 0u64 .. 9 {
+        advance_unallocated(mut h)
+        advance_unallocated(mut resumed)
+    }
+    assert(
+        rollback.first_divergence(
+            h,
+            resumed,
+            fn(a: u64, b: u64) -> bool {
+                a == b
+            },
+        )
+            == None,
+    )
+    let mut full = result.unwrap(rollback.start(settings(5), 3, 2, 0, initial(), interact))
+    for t in 1u64 .. 5 {
+        let _ = result.unwrap(rollback.advance(mut full, accepted(t)))
+    }
+    let quiet = bound bytes 0 {
+        rollback.with_state_at(full, 3, callback_energy) != None
+            && is_accepted(rollback.confirm(mut full, 4))
+    }
+    assert(result.unwrap(quiet))
+    Ok(())
+}

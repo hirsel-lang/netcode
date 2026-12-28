@@ -37,7 +37,7 @@ directional secrets as described in the [session guide](../session/README.md).
    server, ingest its redundant bundle and consume the command for that
    tick. [The codec](messages.hirsel) gives Netcode an input byte, a whole
    court update and a player record. Changing Right's queued move changes
-   Right's snapshot. Left's plaintext and sent history must stay identical.
+   Right's snapshot. Left's plaintext must stay identical.
    Only completed moves appear in the shared court update.
 3. [The link](flight.hirsel) cuts the first snapshot and delays the
    second until 200 ms. The tick 5 resync passes through a server-only

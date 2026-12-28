@@ -30,6 +30,7 @@ fn config() -> netcode.types.NetConfig {
         max_age_ticks: 12,
         ch1_queue_capacity: 1,
         control_ring_capacity: 1,
+        projections_per_entity: 2,
     )
 }
 
@@ -201,28 +202,15 @@ pub fn receive(mut p: Peer, data: Bytes, now: u64) -> Result[Snapshot, netcode.t
     Ok(Snapshot(tick: snap.server_tick, owner))
 }
 
-fn projected(id: u16, frame: messages.Update, plan: u8) -> (Bytes, List[messages.Player]) {
+fn projected(id: u16, frame: messages.Update, plan: u8) -> Bytes {
     let mut srv = server()
     netcode.transport.activate_peer(mut srv, id, id + 1, address(id))
     srv.server_tick = int.narrow(rally.TURN)
-    let seq = build(mut srv, id, frame, plan)
-    let mi = option.unwrap(netcode.baseline.manifest_index(srv.baselines, id, seq))
-    let count: u64 = int.widen(srv.baselines.manifests[mi].entity_count)
-    let mut states: List[messages.Player] = list.with_capacity(count)
-    for i in 0u64 .. count {
-        if !netcode.baseline.manifest_entry_is_removal(srv.baselines, mi, i) {
-            let Some(state) = netcode.baseline.manifest_entry_state(srv.baselines, mi, i) else {
-                fail("missing manifest state")
-            }
-            list.push(mut states, state)
-        }
-    }
-    (clone(srv.scratch.plain), take states)
+    let _ = build(mut srv, id, frame, plan)
+    clone(srv.scratch.plain)
 }
 
 pub fn hidden(frame: messages.Update) {
     assert(projected(0, frame, court.STRIKE) == projected(0, frame, court.RETREAT))
-    let (take a, take history_a) = projected(1, frame, court.STRIKE)
-    let (take b, take history_b) = projected(1, frame, court.RETREAT)
-    assert(a != b && history_a != history_b)
+    assert(projected(1, frame, court.STRIKE) != projected(1, frame, court.RETREAT))
 }
