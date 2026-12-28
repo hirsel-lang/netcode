@@ -17,11 +17,10 @@ const MAX_ACK_AGE_TICKS: u32 = 64
 // a newer state with the same tag; the 64-tick margin covers a reordered delta.
 const MAX_BASELINE_AGE_TICKS: u32 = 192
 
-// How many recent values of an entity a new one is compared with when the pool holds a value
-// for every possible reference, so that sharing saves memory but nothing depends on it.
-const OPTIONAL_SHARING: u64 = 8
+// Marks the `link` of a free slot, so that it equals no entity.
+const FREE: u32 = 0x8000_0000
 
-/// One value in the shared pool. `link` is its entity while `refs > 0`, else the next free slot.
+/// One value in the shared pool. `link` is its entity, or `FREE` and the next free slot.
 type Slot: key + send + cross {
     refs: u32,
     link: u32
@@ -77,7 +76,6 @@ pub type ServerBaselines[E: plain + send + cross + key]: send {
     max_entities: u64,
     max_per_pkt: u64,
     viewers: types.ViewerSlice,
-    empty: E,
     pairs: List[Pair],
     held: List[u8],
     packets: List[SentPacket],
@@ -121,23 +119,22 @@ pub fn value_capacity(cfg: types.NetConfig, viewers: types.ViewerSlice) -> u64 n
 pub fn new_server_baselines[E: plain + send + cross + key](
     cfg: types.NetConfig,
     viewers: types.ViewerSlice,
-    empty: E,
 ) -> Result[ServerBaselines[E], types.WireError] {
     types.check_slice(cfg, viewers)?
-    let projections = order.min(cfg.projections_per_entity, types.slice_len(viewers))
+    // With a value for every possible reference nothing depends on sharing, and one comparison
+    // still finds what the viewer before was sent.
     let sharing = if shared_values(cfg, viewers) < max_references(cfg, viewers) {
-        projections
+        cfg.projections_per_entity
     } else {
-        order.min(projections, OPTIONAL_SHARING)
+        1u64
     }
-    server_baselines_sized(cfg, viewers, empty, value_capacity(cfg, viewers), sharing)
+    server_baselines_sized(cfg, viewers, value_capacity(cfg, viewers), sharing)
 }
 
 /// `new_server_baselines` with an explicit pool size and number of values compared.
 pkg fn server_baselines_sized[E: plain + send + cross + key](
     cfg: types.NetConfig,
     viewers: types.ViewerSlice,
-    empty: E,
     max_values: u64,
     sharing: u64,
 ) -> Result[ServerBaselines[E], types.WireError] {
@@ -169,7 +166,6 @@ pkg fn server_baselines_sized[E: plain + send + cross + key](
         max_entities: n,
         max_per_pkt: per_pkt,
         viewers,
-        empty,
         pairs: take pairs,
         held: take held,
         packets: take packets,
@@ -248,7 +244,7 @@ fn release_value[E: plain + send + cross + key](mut b: ServerBaselines[E], slot:
     if refs > 0u32 {
         b.slots[slot].refs = refs
     } else {
-        b.slots[slot] = Slot(refs: 0, link: b.free_slot)
+        b.slots[slot] = Slot(refs: 0, link: FREE | b.free_slot)
         b.free_slot = slot
         b.held_values -= 1u64
     }
@@ -273,34 +269,17 @@ fn release_chunks[E: plain + send + cross + key](
     b.free_chunk = first
 }
 
-fn append_record[E: plain + send + cross + key](
-    mut b: ServerBaselines[E],
-    mi: u64,
-    record: u32,
-) noalloc {
-    let mut end = b.packets[mi].end
-    let count = b.packets[mi].count
-    if count == 0u16 || (end & CHUNK_LINK) == CHUNK_LINK {
-        let chunk = if b.free_chunk != NO_SLOT {
-            let reused = b.free_chunk
-            b.free_chunk = b.chunks[reused * 32u32 + CHUNK_LINK]
-            reused
-        } else {
-            let fresh: u32 = int.truncate(list.len(b.chunks) / CHUNK_WORDS)
-            // The capacity covers 64 full packets for every viewer.
-            assert(list.fill_within(mut b.chunks, CHUNK_WORDS, NO_SLOT))
-            fresh
-        }
-        if count == 0u16 {
-            b.packets[mi].first = chunk
-        } else {
-            b.chunks[end] = chunk
-        }
-        end = chunk * 32u32
+/// A free chunk's number.
+fn take_chunk[E: plain + send + cross + key](mut b: ServerBaselines[E]) -> u32 noalloc {
+    if b.free_chunk != NO_SLOT {
+        let reused = b.free_chunk
+        b.free_chunk = b.chunks[reused * 32u32 + CHUNK_LINK]
+        return reused
     }
-    b.chunks[end] = record
-    b.packets[mi].end = end + 1u32
-    b.packets[mi].count = count + 1u16
+    let fresh: u32 = int.truncate(list.len(b.chunks) / CHUNK_WORDS)
+    // The capacity covers 64 full packets for every viewer.
+    assert(list.fill_within(mut b.chunks, CHUNK_WORDS, NO_SLOT))
+    fresh
 }
 
 /// Whether no ACK can install a state sent at `tick` any more. `acked_tick` and `removal_tick`
@@ -433,80 +412,8 @@ pub fn apply_nack_ids[E: plain + send + cross + key](
     }
 }
 
-/// Start `viewer`'s packet `seq`, sent at `tick`. The packet that leaves the ring is lost.
-pub fn begin_sent_packet[E: plain + send + cross + key](
-    mut b: ServerBaselines[E],
-    viewer: u16,
-    seq: u32,
-    tick: u32,
-) noalloc {
-    let Some(local) = types.slice_local(b.viewers, viewer) else {
-        return
-    }
-    let ring = ring_slot(seq)
-    if (b.open[local] & ring_bit(ring)) != 0u64 {
-        release_packet(mut b, local, ring)
-    }
-    b.packets[local * types.RING_SIZE + ring] = sent_packet(seq, tick)
-    b.open[local] |= ring_bit(ring)
-}
-
-/// Ring index and pair of a record that `viewer`'s packet `seq` has room for.
-fn record_target[E: plain + send + cross + key](
-    b: ServerBaselines[E],
-    viewer: u16,
-    seq: u32,
-    entity: u16,
-) -> Option[(u64, u64)] noalloc {
-    let pi = find_pair(b, viewer, entity)?
-    let local = types.slice_local(b.viewers, viewer)?
-    let mi = local * types.RING_SIZE + ring_slot(seq)
-    let count: u64 = int.widen(b.packets[mi].count)
-    if !awaits_ack(b, local, seq) || count >= b.max_per_pkt {
-        return None
-    }
-    Some((mi, pi))
-}
-
-fn starts_life[E: plain + send + cross + key](b: ServerBaselines[E], pi: u64) -> bool noalloc {
-    let p = b.pairs[pi]
-    b.held[pi] == 0u8 || (p.removal_sent && !types.tick_after(p.state_tick, p.removal_tick))
-}
-
-/// The life generation `viewer`'s next state record for `entity` carries: the current one, or
-/// the next (wrapping) when that record starts a new lifetime. Reads only; `record_sent_entity`
-/// commits it.
-pub fn record_life[E: plain + send + cross + key](
-    b: ServerBaselines[E],
-    viewer: u16,
-    entity: u16,
-) -> u8 noalloc {
-    let Some(pi) = find_pair(b, viewer, entity) else {
-        return 0u8
-    }
-    if starts_life(b, pi) {
-        int.wrapping_add(b.pairs[pi].life, 1u8)
-    } else {
-        b.pairs[pi].life
-    }
-}
-
-fn holds_value[E: plain + send + cross + key](
-    b: ServerBaselines[E],
-    slot: u32,
-    entity: u16,
-) -> bool noalloc {
-    slot != NO_SLOT && b.slots[slot].refs > 0u32 && b.slots[slot].link == int.widen(entity)
-}
-
-/// Move the entry at `i` of an entity's recent values to the front and set it to `slot`.
-fn use_recent(mut recent: List[u32], first: u64, i: u64, slot: u32) noalloc {
-    let mut at = first + i
-    while at > first {
-        recent[at] = recent[at - 1u64]
-        at -= 1u64
-    }
-    recent[first] = slot
+fn starts_life(held: u8, p: Pair) -> bool noalloc {
+    held == 0u8 || (p.removal_sent && !types.tick_after(p.state_tick, p.removal_tick))
 }
 
 fn has_room[E: plain + send + cross + key](b: ServerBaselines[E]) -> bool noalloc {
@@ -583,6 +490,28 @@ cold fn make_room[E: plain + send + cross + key](mut b: ServerBaselines[E], now:
     }
 }
 
+/// Place among an entity's recent values that a new value in `slot` takes over: an entry the
+/// slot left from before, else that of a released value, else the least recently used one.
+fn stale_place[E: plain + send + cross + key](
+    b: ServerBaselines[E],
+    first: u64,
+    last: u64,
+    slot: u32,
+) -> u64 noalloc {
+    let mut place = last
+    let owner = b.slots[slot].link
+    for i in first .. last + 1u64 {
+        let other = b.recent[i]
+        if other == slot {
+            return i
+        }
+        if place == last && (other == NO_SLOT || b.slots[other].link != owner) {
+            place = i
+        }
+    }
+    place
+}
+
 /// Slot of `state`, with one reference more: a recent equal value of `entity` or a new one.
 /// `None` when the pool is full of baselines and values of this tick.
 fn keep_value[E: plain + send + cross + key](
@@ -591,97 +520,145 @@ fn keep_value[E: plain + send + cross + key](
     state: E,
     now: u32,
 ) -> Option[u32] noalloc {
-    let e64: u64 = int.widen(entity)
-    let first = e64 * b.sharing
-    for i in 0u64 .. b.sharing {
-        let slot = b.recent[first + i]
-        if holds_value(b, slot, entity) && b.pool[slot] == state {
-            b.slots[slot].refs += 1u32
-            use_recent(mut b.recent, first, i, slot)
-            return Some(slot)
-        }
-    }
-    if !has_room(b) {
-        make_room(mut b, now)
-        if !has_room(b) {
-            return None
-        }
-    }
-    let taken = Slot(refs: 1, link: int.widen(entity))
-    let slot = if b.free_slot != NO_SLOT {
-        let reused = b.free_slot
-        b.free_slot = b.slots[reused].link
-        b.pool[reused] = state
-        reused
-    } else {
-        let fresh: u32 = int.truncate(list.len(b.pool))
-        assert(list.push_within(mut b.pool, state) && list.push_within(mut b.slots, taken))
-        fresh
-    }
-    // Replace this slot's own stale entry, else any stale one, else the least recently used.
-    let mut place = b.sharing - 1u64
+    let owner: u32 = int.widen(entity)
+    let first = int.widen(entity) * b.sharing
+    let known: u32 = int.truncate(list.len(b.slots))
+    let mut found = NO_SLOT
+    let mut at = first
+    let last = first + b.sharing - 1u64
     let mut stale = false
-    for i in 0u64 .. b.sharing {
-        let other = b.recent[first + i]
-        if other == slot {
-            place = i
-            break
-        }
-        if !stale && !holds_value(b, other, entity) {
-            place = i
+    while true {
+        let slot = b.recent[at]
+        if slot < known && b.slots[slot].link == owner {
+            if b.pool[slot] == state {
+                b.slots[slot].refs += 1u32
+                found = slot
+                break
+            }
+        } else {
             stale = true
         }
+        if at == last {
+            break
+        }
+        at += 1u64
     }
-    b.slots[slot] = taken
-    b.held_values += 1u64
-    use_recent(mut b.recent, first, place, slot)
-    Some(slot)
+    if found == NO_SLOT {
+        if !has_room(b) {
+            make_room(mut b, now)
+            if !has_room(b) {
+                return None
+            }
+            stale = true
+        }
+        let taken = Slot(refs: 1, link: owner)
+        if b.free_slot != NO_SLOT {
+            found = b.free_slot
+            let next = b.slots[found].link
+            b.free_slot = if next == NO_SLOT {
+                NO_SLOT
+            } else {
+                next ^ FREE
+            }
+            b.pool[found] = state
+            b.slots[found] = taken
+        } else {
+            found = known
+            assert(list.push_within(mut b.pool, state) && list.push_within(mut b.slots, taken))
+        }
+        b.held_values += 1u64
+        if stale {
+            at = stale_place(b, first, last, found)
+        }
+    }
+    // The values used last come first, so those of this tick are always among them.
+    while at > first {
+        b.recent[at] = b.recent[at - 1u64]
+        at -= 1u64
+    }
+    b.recent[first] = found
+    Some(found)
 }
 
-/// Record a state record for `entity` in packet `seq`: from now on the client may hold it.
-pub fn record_sent_entity[E: plain + send + cross + key](
-    mut b: ServerBaselines[E],
-    viewer: u16,
-    seq: u32,
-    entity: u16,
-    state: E,
-) noalloc {
-    let Some((mi, pi)) = record_target(b, viewer, seq, entity) else {
-        return
-    }
-    if starts_life(b, pi) {
-        b.pairs[pi].life = int.wrapping_add(b.pairs[pi].life, 1u8)
-    }
-    let tick = b.packets[mi].tick
+/// The client may hold the pair's entity from now on, in a new lifetime if `starts_life`.
+fn begin_life[E: plain + send + cross + key](mut b: ServerBaselines[E], pi: u64) noalloc {
     b.held[pi] = 1u8
-    b.pairs[pi].state_tick = tick
-    if let Some(slot) = keep_value(mut b, entity, state, tick) {
-        append_record(mut b, mi, slot)
-        b.packets[mi].values += 1u16
-    } else {
-        b.evicted_values += 1u64
-    }
+    b.pairs[pi].life = int.wrapping_add(b.pairs[pi].life, 1u8)
 }
 
-/// Record a `DELTA_REMOVE` for `entity` in packet `seq` and delete the pair's acknowledged
-/// baseline, so the entity's next state record is a full state.
-pub fn record_sent_removal[E: plain + send + cross + key](
+/// Delete the pair's acknowledged baseline, so its entity's next state record is a full state.
+fn begin_removal[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
-    viewer: u16,
-    seq: u32,
-    entity: u16,
+    pi: u64,
+    tick: u32,
 ) noalloc {
-    let Some((mi, pi)) = record_target(b, viewer, seq, entity) else {
-        return
-    }
-    append_record(mut b, mi, REMOVAL | int.widen(entity))
     if b.pairs[pi].acked_slot != NO_SLOT {
         release_value(mut b, b.pairs[pi].acked_slot)
         b.pairs[pi].acked_slot = NO_SLOT
     }
     b.pairs[pi].force_full = false
     b.pairs[pi].removal_sent = true
-    b.pairs[pi].removal_tick = b.packets[mi].tick
+    b.pairs[pi].removal_tick = tick
+}
+
+/// Record `viewer`'s packet `seq`, sent at `tick`: the first `count` entries of `records`, each
+/// an entity and whether it is a `DELTA_REMOVE`. A state record sent the entity's payload in
+/// `projected`. The packet that leaves the ring is lost.
+pub fn record_sent_packet[E: plain + send + cross + key](
+    mut b: ServerBaselines[E],
+    viewer: u16,
+    seq: u32,
+    tick: u32,
+    records: List[(u16, bool)],
+    count: u64,
+    projected: List[Option[generic.Projection[E]]],
+) noalloc {
+    let Some(local) = types.slice_local(b.viewers, viewer) else {
+        return
+    }
+    let ring = ring_slot(seq)
+    if (b.open[local] & ring_bit(ring)) != 0u64 {
+        release_packet(mut b, local, ring)
+    }
+    let base = local * b.max_entities
+    let mut p = sent_packet(seq, tick)
+    for i in 0u64 .. order.min(count, b.max_per_pkt) {
+        let (entity, removed) = records[i]
+        let e64: u64 = int.widen(entity)
+        assert(e64 < b.max_entities)
+        let pi = base + e64
+        let record = if removed {
+            begin_removal(mut b, pi, tick)
+            REMOVAL | int.widen(entity)
+        } else {
+            if starts_life(b.held[pi], b.pairs[pi]) {
+                begin_life(mut b, pi)
+            }
+            b.pairs[pi].state_tick = tick
+            let Some(sent) = projected[e64] else {
+                fail("a sent state has a projection")
+            }
+            let Some(slot) = keep_value(mut b, entity, sent.payload, tick) else {
+                b.evicted_values += 1u64
+                continue
+            }
+            p.values += 1u16
+            slot
+        }
+        if p.count == 0u16 {
+            p.first = take_chunk(mut b)
+            p.end = p.first * 32u32
+        } else if (p.end & CHUNK_LINK) == CHUNK_LINK {
+            let next = take_chunk(mut b)
+            b.chunks[p.end] = next
+            p.end = next * 32u32
+        }
+        b.chunks[p.end] = record
+        p.end += 1u32
+        p.count += 1u16
+    }
+    b.packets[local * types.RING_SIZE + ring] = p
+    b.open[local] |= ring_bit(ring)
 }
 
 /// Whether the client may hold `entity` for `viewer`: a state record was sent and no later
@@ -813,37 +790,28 @@ pub fn process_ack_window[E: plain + send + cross + key](
     updated
 }
 
-/// Select baseline for `(viewer, entity)`. Returns `(is_full, base_tick_tag, baseline_state)`;
-/// a viewer outside the slice or an out-of-range entity always gets a full state.
+/// What `viewer`'s next state record for `entity` is written against at `now`: the tag and
+/// state of its acknowledged baseline, or `None` for a full state, whose tag is the life
+/// generation it carries. A baseline too old to name by its tag does not count, and a viewer
+/// outside the slice or an out-of-range entity always gets a full state.
 pub fn select_baseline[E: plain + send + cross + key](
     b: ServerBaselines[E],
     viewer: u16,
     entity: u16,
-) -> (bool, u8, E) noalloc {
+    now: u32,
+) -> (u8, Option[E]) noalloc {
     let Some(pi) = find_pair(b, viewer, entity) else {
-        return (true, 0u8, b.empty)
+        return (0u8, None)
     }
     let p = b.pairs[pi]
-    if p.acked_slot == NO_SLOT || p.force_full {
-        (true, 0u8, b.empty)
+    if p.acked_slot != NO_SLOT
+        && !p.force_full
+        && int.wrapping_sub(now, p.acked_tick) < MAX_BASELINE_AGE_TICKS {
+        (int.truncate(p.acked_tick & 255u32), Some(b.pool[p.acked_slot]))
+    } else if starts_life(b.held[pi], p) {
+        (int.wrapping_add(p.life, 1u8), None)
     } else {
-        (false, int.truncate(p.acked_tick & 255u32), b.pool[p.acked_slot])
-    }
-}
-
-/// Whether the acknowledged baseline of `(viewer, entity)` is too old to name by its tag.
-pkg fn baseline_expired[E: plain + send + cross + key](
-    b: ServerBaselines[E],
-    viewer: u16,
-    entity: u16,
-    server_tick: u32,
-) -> bool noalloc {
-    match find_pair(b, viewer, entity) {
-        Some(pi) => {
-            b.pairs[pi].acked_slot != NO_SLOT
-                && int.wrapping_sub(server_tick, b.pairs[pi].acked_tick) >= MAX_BASELINE_AGE_TICKS
-        },
-        None => false
+        (p.life, None)
     }
 }
 

@@ -121,7 +121,7 @@ pub fn new_net_server[
     cookie_k1: u64,
     codec: generic.Codec[I, O, E],
 ) -> Result[NetServer[I, O, E], types.WireError] {
-    let baselines = baseline.new_server_baselines(cfg, viewers, codec.empty_entity)?
+    let baselines = baseline.new_server_baselines::[E](cfg, viewers)?
     let scheduler = priority.new_priority_scheduler(cfg, viewers)?
     let nv = types.slice_len(viewers)
     let mut peers: List[ServerPeer[I]] = list.with_capacity(nv)
@@ -408,25 +408,13 @@ fn emit_state_records[
         let cand = srv.scheduler.scratch_selected[i]
         let eid = cand.entity_id
         let cur_state = option.unwrap(srv.projected[int.widen(eid)]).payload
-        let (unacked, base_tag, base_st) = baseline.select_baseline(srv.baselines, client_id, eid)
-        let is_full = unacked
-            || baseline.baseline_expired(srv.baselines, client_id, eid, srv.server_tick)
-        let mode: u8 = if is_full {
+        let (tag, base) = baseline.select_baseline(srv.baselines, client_id, eid, srv.server_tick)
+        let mode: u8 = if option.is_none(base) {
             types.DELTA_FULL_STATE
         } else if cand.is_focus {
             types.DELTA_FOCUS_FROM_ACKED
         } else {
             types.DELTA_FROM_ACKED
-        }
-        let tag = if is_full {
-            baseline.record_life(srv.baselines, client_id, eid)
-        } else {
-            base_tag
-        }
-        let base = if is_full {
-            None
-        } else {
-            Some(base_st)
         }
         if !wire.write_entity_record(
             mut w,
@@ -528,14 +516,18 @@ fn emit_snapshot[I: plain + send + cross, O: plain + send + cross, E: plain + se
     emit_state_records(mut srv, mut w, mut chosen, client_id, 0u64, aged, max_plain_bits)?
     emit_removals(mut srv, mut w, mut chosen, max_plain_bits)?
     emit_state_records(mut srv, mut w, mut chosen, client_id, aged, sel_len, max_plain_bits)?
-    baseline.begin_sent_packet(mut srv.baselines, client_id, seq, srv.server_tick)
+    baseline.record_sent_packet(
+        mut srv.baselines,
+        client_id,
+        seq,
+        srv.server_tick,
+        srv.staged,
+        chosen,
+        srv.projected,
+    )
     for i in 0 .. chosen {
         let (eid, removed) = srv.staged[i]
-        if removed {
-            baseline.record_sent_removal(mut srv.baselines, client_id, seq, eid)
-        } else {
-            let state = option.unwrap(srv.projected[int.widen(eid)]).payload
-            baseline.record_sent_entity(mut srv.baselines, client_id, seq, eid, state)
+        if !removed {
             priority.mark_entity_sent(mut srv.scheduler, client_id, eid, srv.server_tick)
         }
     }

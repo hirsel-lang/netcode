@@ -583,7 +583,7 @@ fn play_history(c: HistoryCase) -> Result[(), String] {
     if c.pool > 0 {
         srv
             .baselines = result
-            .unwrap(baseline.server_baselines_sized(cfg, slice, 0i32, c.pool, c.sharing))
+            .unwrap(baseline.server_baselines_sized::[i32](cfg, slice, c.pool, c.sharing))
         model = full_history(c, Some(c.pool), c.sharing)
     }
     let mut rng = std.rand.new(c.seed, 71)
@@ -727,12 +727,10 @@ fn play_history(c: HistoryCase) -> Result[(), String] {
             for e in 0 .. c.entities {
                 let viewer: u16 = int.narrow(v)
                 let entity: u16 = int.narrow(e)
-                let (is_full, tag, value) = baseline.select_baseline(srv.baselines, viewer, entity)
-                let expired = baseline.baseline_expired(srv.baselines, viewer, entity, tick)
-                let got = if is_full || expired {
-                    None
-                } else {
-                    Some((tag, value))
+                let (tag, value) = baseline.select_baseline(srv.baselines, viewer, entity, tick)
+                let got = match value {
+                    Some(v) => Some((tag, v)),
+                    None => None
                 }
                 let want = match full_base(model, v, e, tick) {
                     Some((base_tick, base_value)) => {

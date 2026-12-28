@@ -127,7 +127,7 @@ With `e = sizeof(E)` the server reserves these bytes for history:
     values * (e + 8)                 values, reference counts and owners
     V * 64 * (20 + 128 * ceil(P / 31))   packet headers and records
     V * (21 * N + 8)                 acknowledged baselines and lifetimes
-    4 * N * D                        recent values, D = G, or min(G, 8) at the second term
+    4 * N * D                        recent values, D = G, or 1 at the second term
 
 The first line and the records are touched only as they are first used, so resident memory
 follows the most history ever held at once, not the reservation.
