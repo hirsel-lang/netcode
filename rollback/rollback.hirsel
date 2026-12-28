@@ -54,6 +54,388 @@ pub type Refusal: key =
     | EffectLimit
     | StepFailed
 
+pub type FrameRefusal: key =
+    InvalidConfig
+    | InvalidFrame
+    | InvalidBlock
+    | OutOfSequence
+    | Expired
+    | Future
+
+pub type Frame: key {
+    tick: u64,
+    frame_size: u64,
+    block_size: u64,
+    blocks: List[u64],
+    digest: u64
+}
+
+pub type FrameSummary: key {
+    tick: u64,
+    frame_size: u64,
+    block_size: u64,
+    block_count: u64,
+    digest: u64
+}
+
+pub type DesyncReport: key {
+    tick: u64,
+    local_digest: u64,
+    remote_digest: u64,
+    block: Option[u64]
+}
+
+pub opaque type FrameHistory {
+    frame_size: u64,
+    block_size: u64,
+    block_count: u64,
+    window: u64,
+    base: u64,
+    len: u64,
+    head: u64,
+    slots: List[FrameSummary],
+    block_tables: List[u64]
+}
+
+const FRAME_SEED: u64 = 0xD6E8FEB86659FD93u64
+
+const BLOCK_SEED: u64 = 0x9E3779B185EBCA87u64
+
+fn block_count(frame_size: u64, block_size: u64) -> u64 noalloc {
+    let whole = frame_size / block_size
+    if frame_size % block_size == 0 {
+        whole
+    } else {
+        whole + 1
+    }
+}
+
+fn frame_seed(frame_size: u64, block_size: u64, count: u64) -> u64 noalloc {
+    int.wrapping_mul(
+        int.wrapping_add(
+            int.wrapping_mul(frame_size, 0xA24BAED4963EE407u64),
+            int.wrapping_mul(block_size, 0x9FB21C651E98DF25u64),
+        ),
+        0xC13FA9A902A6328Fu64,
+    )
+        ^ int.wrapping_mul(count, 0x91E10DA5C79E7B1Du64)
+        ^ FRAME_SEED
+}
+
+fn block_mix(index: u64, digest: u64) -> u64 noalloc {
+    let keyed = digest
+        ^ int.wrapping_mul(int.wrapping_add(index, 1u64), BLOCK_SEED)
+        ^ int.wrapping_mul(index, 0xC2B2AE3D27D4EB4Fu64)
+    int.rotate_left(keyed, int.truncate((index * 17u64 + 11u64) % 64u64))
+}
+
+fn block_digest(frame: Bytes, frame_size: u64, block_size: u64, index: u64) -> u64 noalloc {
+    let at = index * block_size
+    let end = order.min(at + block_size, frame_size)
+    std.check.xxh3(frame, at, end)
+}
+
+fn full_frame_digest(frame: Bytes, frame_size: u64, block_size: u64) -> u64 noalloc {
+    let count = block_count(frame_size, block_size)
+    let mut digest = frame_seed(frame_size, block_size, count)
+    for index in 0 .. count {
+        digest = digest ^ block_mix(index, block_digest(frame, frame_size, block_size, index))
+    }
+    digest
+}
+
+fn empty_frame(frame_size: u64, block_size: u64, count: u64) -> FrameSummary {
+    FrameSummary(
+        tick: 0,
+        frame_size,
+        block_size,
+        block_count: count,
+        digest: frame_seed(frame_size, block_size, count),
+    )
+}
+
+pub fn rehash(frame: Bytes, block_size: u64) -> u64 noalloc {
+    if block_size == 0 {
+        fail("zero rollback checksum block size")
+    }
+    full_frame_digest(frame, list.len(frame), block_size)
+}
+
+pub fn make_frame(frame: Bytes, block_size: u64, tick: u64) -> Result[Frame, FrameRefusal] {
+    if block_size == 0 {
+        return Error(InvalidConfig)
+    }
+    let frame_size = list.len(frame)
+    let count = block_count(frame_size, block_size)
+    let mut blocks: List[u64] = list.with_capacity(count)
+    for index in 0 .. count {
+        list.push(mut blocks, block_digest(frame, frame_size, block_size, index))
+    }
+    Ok(Frame(
+        tick,
+        frame_size,
+        block_size,
+        blocks: take blocks,
+        digest: full_frame_digest(frame, frame_size, block_size),
+    ))
+}
+
+pub fn frame_equal(a: Frame, b: Frame) -> bool noalloc {
+    a.frame_size == b.frame_size
+        && a.block_size == b.block_size
+        && list.len(a.blocks) == list.len(b.blocks)
+        && a.digest == b.digest
+}
+
+pub fn summary_equal(a: FrameSummary, b: FrameSummary) -> bool noalloc {
+    a.frame_size == b.frame_size
+        && a.block_size == b.block_size
+        && a.block_count == b.block_count
+        && a.digest == b.digest
+}
+
+pub fn first_diverging_block(a: Frame, b: Frame) -> Option[u64] noalloc {
+    if a.frame_size != b.frame_size || a.block_size != b.block_size {
+        return Some(0)
+    }
+    let n = order.min(list.len(a.blocks), list.len(b.blocks))
+    for i in 0 .. n {
+        if a.blocks[i] != b.blocks[i] {
+            return Some(i)
+        }
+    }
+    if list.len(a.blocks) != list.len(b.blocks) {
+        return Some(n)
+    }
+    None
+}
+
+pub fn checksum_frame(frame: Frame) -> u64 noalloc {
+    frame.digest
+}
+
+pub fn checksum_block(frame: Frame, index: u64) -> Option[u64] noalloc {
+    if index >= list.len(frame.blocks) {
+        return None
+    }
+    Some(frame.blocks[index])
+}
+
+pub fn new_frame_history(
+    frame: Bytes,
+    block_size: u64,
+    window: u64,
+    tick: u64,
+) -> Result[FrameHistory, FrameRefusal] {
+    let frame_size = list.len(frame)
+    if block_size == 0 || window == 0 {
+        return Error(InvalidConfig)
+    }
+    let count = block_count(frame_size, block_size)
+    let mut slots: List[FrameSummary] = list.with_capacity(window)
+    for _ in 0 .. window {
+        list.push(mut slots, empty_frame(frame_size, block_size, count))
+    }
+    let mut block_tables: List[u64] = list.with_capacity(window * count)
+    list.fill(mut block_tables, window * count, 0u64)
+    slots[0].tick = tick
+    slots[0].digest = full_frame_digest(frame, frame_size, block_size)
+    for index in 0 .. count {
+        block_tables[index] = block_digest(frame, frame_size, block_size, index)
+    }
+    Ok(FrameHistory(
+        frame_size,
+        block_size,
+        block_count: count,
+        window,
+        base: tick,
+        len: 1,
+        head: 0,
+        slots: take slots,
+        block_tables: take block_tables,
+    ))
+}
+
+pub fn frame_base(h: FrameHistory) -> u64 noalloc {
+    h.base
+}
+
+pub fn frame_tick(h: FrameHistory) -> u64 noalloc {
+    h.base + h.len - 1u64
+}
+
+fn frame_slot(h: FrameHistory, tick: u64) -> Option[u64] noalloc {
+    if tick < h.base || tick - h.base >= h.len {
+        return None
+    }
+    Some((h.head + tick - h.base) % h.window)
+}
+
+pub fn frame_at(h: FrameHistory, tick: u64) -> Option[View[FrameSummary]] in h noalloc {
+    let Some(slot) = frame_slot(h, tick) else {
+        return None
+    }
+    Some(view h.slots[slot])
+}
+
+pub fn checksum_at(h: FrameHistory, tick: u64) -> Option[u64] noalloc {
+    let Some(slot) = frame_slot(h, tick) else {
+        return None
+    }
+    Some(h.slots[slot].digest)
+}
+
+pub fn checksum_block_at(h: FrameHistory, tick: u64, index: u64) -> Option[u64] noalloc {
+    let Some(slot) = frame_slot(h, tick) else {
+        return None
+    }
+    if index >= h.block_count {
+        return None
+    }
+    Some(h.block_tables[slot * h.block_count + index])
+}
+
+pub fn frame_equal_at(a: FrameHistory, a_tick: u64, b: FrameHistory, b_tick: u64) -> bool noalloc {
+    let Some(x) = frame_at(a, a_tick) else {
+        return false
+    }
+    let Some(y) = frame_at(b, b_tick) else {
+        return false
+    }
+    summary_equal(x, y)
+}
+
+pub fn first_diverging_block_at(
+    a: FrameHistory,
+    a_tick: u64,
+    b: FrameHistory,
+    b_tick: u64,
+) -> Option[u64] noalloc {
+    let Some(x) = frame_at(a, a_tick) else {
+        return Some(0)
+    }
+    let Some(y) = frame_at(b, b_tick) else {
+        return Some(0)
+    }
+    if x.frame_size != y.frame_size || x.block_size != y.block_size {
+        return Some(0)
+    }
+    let n = order.min(x.block_count, y.block_count)
+    let a_slot = option.unwrap(frame_slot(a, a_tick))
+    let b_slot = option.unwrap(frame_slot(b, b_tick))
+    for i in 0 .. n {
+        if a.block_tables[a_slot * a.block_count + i]
+            != b.block_tables[b_slot * b.block_count + i] {
+            return Some(i)
+        }
+    }
+    if x.block_count != y.block_count {
+        return Some(n)
+    }
+    None
+}
+
+pub fn desync_at(
+    local: FrameHistory,
+    local_tick: u64,
+    remote: FrameHistory,
+    remote_tick: u64,
+) -> Option[DesyncReport] noalloc {
+    let Some(a) = frame_at(local, local_tick) else {
+        let remote_digest = match checksum_at(remote, remote_tick) {
+            Some(digest) => digest,
+            None => 0u64
+        }
+        return Some(DesyncReport(tick: local_tick, local_digest: 0, remote_digest, block: Some(0)))
+    }
+    let Some(b) = frame_at(remote, remote_tick) else {
+        return Some(DesyncReport(
+            tick: local_tick,
+            local_digest: a.digest,
+            remote_digest: 0,
+            block: Some(0),
+        ))
+    }
+    if summary_equal(a, b) {
+        return None
+    }
+    Some(DesyncReport(
+        tick: local_tick,
+        local_digest: a.digest,
+        remote_digest: b.digest,
+        block: first_diverging_block_at(local, local_tick, remote, remote_tick),
+    ))
+}
+
+pub fn rewind_frame(
+    mut h: FrameHistory,
+    tick: u64,
+) -> Result[View[FrameSummary], FrameRefusal] in h noalloc {
+    if tick < h.base {
+        return Error(Expired)
+    }
+    if tick - h.base >= h.len {
+        return Error(Future)
+    }
+    h.len = tick - h.base + 1u64
+    let slot = (h.head + h.len - 1u64) % h.window
+    Ok(view h.slots[slot])
+}
+
+pub fn push_frame(
+    mut h: FrameHistory,
+    tick: u64,
+    frame: Bytes,
+    dirty_blocks: View[List[u64]],
+) -> Result[View[FrameSummary], FrameRefusal] in h noalloc {
+    if list.len(frame) != h.frame_size {
+        return Error(InvalidFrame)
+    }
+    if tick != frame_tick(h) + 1u64 {
+        return Error(OutOfSequence)
+    }
+    for index in dirty_blocks {
+        if index >= h.block_count {
+            return Error(InvalidBlock)
+        }
+    }
+    let old_head = h.head
+    let old_len = h.len
+    let old_slot = (old_head + old_len - 1u64) % h.window
+    let slot = if old_len == h.window {
+        old_head
+    } else {
+        (old_head + old_len) % h.window
+    }
+    if slot != old_slot {
+        list.copy_within(
+            mut h.block_tables,
+            old_slot * h.block_count,
+            slot * h.block_count,
+            h.block_count,
+        )
+        h.slots[slot].digest = h.slots[old_slot].digest
+    }
+    h.slots[slot].tick = tick
+    for index in dirty_blocks {
+        let next = block_digest(frame, h.frame_size, h.block_size, index)
+        let at = slot * h.block_count + index
+        let previous = h.block_tables[at]
+        if previous != next {
+            h.slots[slot]
+                .digest = h.slots[slot].digest ^ block_mix(index, previous) ^ block_mix(index, next)
+            h.block_tables[at] = next
+        }
+    }
+    if old_len == h.window {
+        h.head = (old_head + 1u64) % h.window
+        h.base += 1u64
+    } else {
+        h.len = old_len + 1u64
+    }
+    Ok(view h.slots[slot])
+}
+
 pub opaque type Checkpoint[S, I, D, E]: send {
     run: Run,
     window: u64,

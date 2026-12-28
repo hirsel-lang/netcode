@@ -361,3 +361,95 @@ fn history_never_grows() -> Result[(), ()] {
     assert(result.unwrap(quiet))
     Ok(())
 }
+
+fn checksum_bytes(seed: u64, size: u64) -> Bytes {
+    let mut frame: Bytes = list.with_capacity(size)
+    list.fill(mut frame, size, 0u8)
+    for i in 0 .. size {
+        frame[i] = int.truncate((seed + i * 0x9E3779B1u64 + (i * i)) & 255u64)
+    }
+    frame
+}
+
+fn checksum_incremental_case(seed: u64) -> Result[(), String] {
+    let block_size = 32u64
+    let size = 257u64
+    let mut frame = checksum_bytes(seed, size)
+    let mut h = result.unwrap(rollback.new_frame_history(frame, block_size, 12, 0))
+    for tick in 1u64 ..= 12u64 {
+        let index = (seed + tick * 5u64) % 9u64
+        let remaining = order.min(block_size, size - index * block_size)
+        let at = index * block_size + (tick * 3u64) % remaining
+        frame[at] = frame[at] ^ int.truncate(1u64 + (tick & 7u64))
+        let dirty: List[u64] = [index]
+        let _ = result.unwrap(rollback.push_frame(mut h, tick, frame, dirty))
+        if rollback.checksum_at(h, tick) != Some(rollback.rehash(frame, block_size)) {
+            return Error(string.from("incremental digest differed from full rehash"))
+        }
+    }
+    let Some(before) = rollback.checksum_at(h, 6) else {
+        return Error(string.from("checksum ring lost a prior digest"))
+    }
+    let _ = result.unwrap(rollback.rewind_frame(mut h, 6))
+    if rollback.checksum_at(h, 6) != Some(before) || rollback.checksum_at(h, 7) != None {
+        return Error(string.from("rollback did not restore the retained digest"))
+    }
+    Ok(())
+}
+
+fn checksum_flip_case(index: u64) -> Result[(), String] {
+    let block_size = 32u64
+    let size = 257u64
+    let mut clean = checksum_bytes(73, size)
+    let mut flipped = clone(clean)
+    let remaining = order.min(block_size, size - index * block_size)
+    let at = index * block_size + (index * 11u64) % remaining
+    flipped[at] = flipped[at] ^ 1u8
+    let mut a = result.unwrap(rollback.new_frame_history(clean, block_size, 4, 0))
+    let mut b = result.unwrap(rollback.new_frame_history(flipped, block_size, 4, 0))
+    let dirty: List[u64] = [index]
+    let _ = result.unwrap(rollback.push_frame(mut a, 1, clean, dirty))
+    let _ = result.unwrap(rollback.push_frame(mut b, 1, flipped, dirty))
+    if rollback.frame_equal_at(a, 1, b, 1)
+        || rollback.first_diverging_block_at(a, 1, b, 1) != Some(index) {
+        return Error(string.from("single-bit block flip was not localized"))
+    }
+    Ok(())
+}
+
+@test
+fn checksum_incremental_digest_matches_full_rehash() -> Result[(), ()] {
+    let mut config = std.prop.config()
+    config.cases = 32
+    config.case_bytes = 8388608
+    std.prop.check(config, std.prop.u64_in(0, 1000000), checksum_incremental_case)
+}
+
+@test
+fn checksum_single_bit_flip_is_detected_and_localized() -> Result[(), ()] {
+    for index in 0u64 .. 9u64 {
+        let _ = result.unwrap(checksum_flip_case(index))
+    }
+    Ok(())
+}
+
+fn checksum_push_accepted(r: Result[View[rollback.FrameSummary], rollback.FrameRefusal]) -> bool {
+    match r {
+        Ok(_) => true,
+        Error(_) => false
+    }
+}
+
+@test
+fn checksum_dirty_update_is_noalloc() -> Result[(), ()] {
+    let block_size = 32u64
+    let mut frame = checksum_bytes(11, 257)
+    let mut h = result.unwrap(rollback.new_frame_history(frame, block_size, 4, 0))
+    frame[96] = frame[96] ^ 4u8
+    let dirty: List[u64] = [3u64]
+    let accepted = bound bytes 0 {
+        checksum_push_accepted(rollback.push_frame(mut h, 1, frame, dirty))
+    }
+    assert(result.unwrap(accepted))
+    Ok(())
+}
