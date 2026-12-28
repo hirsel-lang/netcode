@@ -1,0 +1,16 @@
+pkg_v1.Package(
+    name: "hirsel.ai/netcode_rollback",
+    version: "1.0.0",
+    min_hirsel: "0.5.1",
+    description: Some("Bounded deterministic rollback, interacting group replay and causal effects for fixed-tick simulations."),
+    topics: Some(["netcode", "multiplayer", "gamedev", "rollback"]),
+    charge: ChargeV1,
+    sources: [("rollback.hirsel", "rollback")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(
+        sources: [("laws.hirsel", "laws")],
+        root_limit: Some(536870912),
+        grants: [],
+        runs: [],
+    )),
+)

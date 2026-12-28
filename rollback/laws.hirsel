@@ -1,0 +1,228 @@
+type Pair: key {
+    energy: List[u64]
+}
+
+type History = rollback.History[Pair, u64, u64, u64]
+
+type Batch = rollback.Batch[u64, u64]
+
+type Outcome = rollback.Output[Pair, u64]
+
+type Change = rollback.Change[u64]
+
+fn initial() -> Pair {
+    Pair(energy: [2, 3])
+}
+
+fn settings(seed: u64) -> rollback.Run {
+    rollback.Run(group: 17, seed, rules_revision: 3, content_revision: 8, tick_hz: 60)
+}
+
+fn accepted(tick: u64) -> Batch {
+    rollback.Batch(tick, inputs: [tick + 1, 2 * tick], decisions: [tick, 1])
+}
+
+fn guessed(tick: u64) -> Batch {
+    rollback.Batch(tick, inputs: [0, tick], decisions: [1, tick])
+}
+
+fn interact(run: rollback.Run, before: Pair, batch: Batch) -> Outcome {
+    let mut left = before.energy[0] + run.seed % 7
+    let mut right = before.energy[1]
+    for impulse in batch.inputs {
+        left = 2 * left + impulse
+    }
+    for decision in batch.decisions {
+        right = 2 * right + decision
+    }
+    let cause: u64 = if batch.inputs[0] == 0 {
+        11
+    } else {
+        9
+    }
+    rollback.Output(
+        state: Pair(energy: [left + right, left + 2 * right]),
+        effects: [
+            rollback.Effect(cause: 7, value: run.seed),
+            rollback.Effect(cause, value: left + right),
+        ],
+    )
+}
+
+fn same(a: Pair, b: Pair) -> bool {
+    a == b
+}
+
+fn budget() -> rollback.Budget {
+    rollback.Budget(max_steps: 1000000, max_bytes: 1048576)
+}
+
+fn event(tick: u64, phase: rollback.Phase, cause: u64, value: u64) -> Change {
+    rollback.Change(group: 17, tick, phase, effect: rollback.Effect(cause, value))
+}
+
+fn at(h: History, t: u64) -> View[Pair] in h {
+    let Some(pair) = rollback.state_at(h, t) else {
+        fail("missing interacting pair")
+    }
+    view pair
+}
+
+fn energy(h: History, t: u64) -> u64 {
+    at(h, t).energy[0]
+}
+
+fn play(sample: (u64, u64)) -> Result[(), String] {
+    let (late, seed) = sample
+    let run = settings(seed)
+    let mut live: History = result.unwrap(rollback.start(run, 6, 0, initial(), interact))
+    let mut clean: History = result.unwrap(rollback.start(run, 6, 0, initial(), interact))
+    let mut uninterrupted: List[Pair] = [initial()]
+    for t in 1u64 .. 10 {
+        let batch = accepted(t)
+        let rollback.Output(state: take next, ..) = interact(run, uninterrupted[t - 1], batch)
+        list.push(mut uninterrupted, take next)
+        result.unwrap(rollback.advance(mut clean, take batch))
+        let actual = if t == late {
+            guessed(t)
+        } else {
+            accepted(t)
+        }
+        let changes = result.unwrap(rollback.advance(mut live, take actual))
+        let mut expected: List[Change] = list.new()
+        if t > 6 {
+            list.push(mut expected, event(t - 6, Reverted, 7, seed))
+            list.push(mut expected, event(t - 6, Reverted, 9, uninterrupted[t - 6].energy[0]))
+        }
+        list.push(mut expected, event(t, Predicted, 7, seed))
+        list.push(
+            mut expected,
+            event(
+                t,
+                Predicted,
+                if t == late {
+                    11
+                } else {
+                    9
+                },
+                energy(live, t),
+            ),
+        )
+        if changes != expected {
+            return Error(string.from("eviction or prediction differed"))
+        }
+    }
+    if rollback.first_divergence(live, clean, same) != Some(late) {
+        return Error(string.from("wrong divergence tick"))
+    }
+    let saved = rollback.checkpoint(live)
+    let mut resumed = rollback.resume(take saved, interact)
+    if rollback.run(resumed) != run
+        || rollback.tick(resumed) != 9
+        || option.is_some(rollback.state_at(resumed, 2))
+        || option.is_some(rollback.recorded(resumed, 3))
+        || rollback.correct(mut resumed, accepted(3), budget()) != Error(Expired)
+        || rollback.correct(mut resumed, accepted(10), budget()) != Error(Future) {
+        return Error(string.from("lost checkpoint boundaries"))
+    }
+    let mut small = budget()
+    small.max_steps = 1
+    if rollback.correct(mut resumed, accepted(late), small) != Error(StepLimit) {
+        return Error(string.from("replay ran past its step allowance"))
+    }
+    small = budget()
+    small.max_bytes = 1
+    if rollback.correct(mut resumed, accepted(late), small) != Error(ByteLimit)
+        || rollback.first_divergence(resumed, live, same) != None {
+        return Error(string.from("replay refusal changed history"))
+    }
+    let mut expected: List[Change] = list.new()
+    for t in late .. 10 {
+        list.push(
+            mut expected,
+            event(
+                t,
+                Reverted,
+                if t == late {
+                    11
+                } else {
+                    9
+                },
+                energy(live, t),
+            ),
+        )
+        list.push(mut expected, event(t, Predicted, 9, uninterrupted[t].energy[0]))
+    }
+    if rollback.correct(mut resumed, accepted(late), budget()) != Ok(take expected)
+        || rollback.correct(mut resumed, accepted(late), budget()) != Ok([])
+        || rollback.first_divergence(resumed, clean, same) != None {
+        return Error(string.from("repair changed stable effects or missed a replacement"))
+    }
+    let mut committed: List[Change] = list.new()
+    for t in 4u64 .. 10 {
+        let Some(batch) = rollback.recorded(resumed, t) else {
+            return Error(string.from("missing accepted batch"))
+        }
+        if batch != accepted(t) || !same(at(resumed, t), uninterrupted[t]) {
+            return Error(string.from("replay disagrees with uninterrupted interaction"))
+        }
+        list.push(mut committed, event(t, Confirmed, 7, seed))
+        list.push(mut committed, event(t, Confirmed, 9, uninterrupted[t].energy[0]))
+    }
+    if rollback.confirm(mut resumed, 9) != Ok(take committed) {
+        return Error(string.from("wrong committed effects"))
+    }
+    let mut final = rollback.resume(rollback.checkpoint(resumed), interact)
+    if rollback.confirm(mut final, 9) != Ok([])
+        || rollback.correct(mut final, guessed(late), budget()) != Error(Finalized)
+        || !same(rollback.state(final), uninterrupted[9]) {
+        return Error(string.from("confirmation was lost on resume"))
+    }
+    Ok(())
+}
+
+fn authoritative_group() {
+    let run = settings(33)
+    let mut h: History = result.unwrap(rollback.start(run, 3, 0, initial(), interact))
+    result.unwrap(rollback.advance(mut h, accepted(1)))
+    result.unwrap(rollback.advance(mut h, guessed(2)))
+    result.unwrap(rollback.advance(mut h, accepted(3)))
+    let mut snapshot = interact(run, at(h, 1), accepted(2))
+    snapshot.state.energy[0] += 25
+    snapshot.state.energy[1] += 40
+    let following = interact(run, snapshot.state, accepted(3))
+    let expected: List[
+        Change,
+    ] = [
+        event(1, Confirmed, 7, 33),
+        event(1, Confirmed, 9, energy(h, 1)),
+        event(2, Reverted, 11, energy(h, 2)),
+        event(2, Confirmed, 7, 33),
+        event(2, Confirmed, 9, snapshot.effects[1].value),
+        event(3, Reverted, 9, energy(h, 3)),
+        event(3, Predicted, 9, following.state.energy[0]),
+    ]
+    let mut duplicate: Outcome = clone(snapshot)
+    duplicate.effects[1].cause = 7
+    assert(rollback.reconcile(mut h, accepted(2), duplicate, budget()) == Error(DuplicateCause))
+    assert(rollback.reconcile(mut h, accepted(2), snapshot, budget()) == Ok(take expected))
+    assert(same(at(h, 2), snapshot.state) && same(rollback.state(h), following.state))
+    assert(rollback.confirm(mut h, 2) == Ok([]))
+    assert(rollback.correct(mut h, guessed(1), budget()) == Error(Finalized))
+    assert(rollback.advance(mut h, accepted(5)) == Error(OutOfSequence))
+    let next = interact(run, following.state, accepted(4))
+    assert(
+        rollback.advance(mut h, accepted(4))
+            == Ok([event(4, Predicted, 7, 33), event(4, Predicted, 9, next.state.energy[0])]),
+    )
+}
+
+@test
+fn interacting_replay_matches_uninterrupted() -> Result[(), ()] {
+    authoritative_group()
+    let mut config = std.prop.config()
+    config.cases = 32
+    config.case_bytes = 8388608
+    let cases = std.prop.pair(std.prop.u64_in(4, 9), std.prop.u64_in(0, 1000000))
+    std.prop.check(config, cases, play)
+}

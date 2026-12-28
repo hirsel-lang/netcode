@@ -1,0 +1,435 @@
+//! Fixed-tick simulation of one interacting group. Each frame retains a complete
+//! post-step state and the accepted batch that produced it.
+
+pub type Run: key + codec + send {
+    group: u64,
+    seed: u64,
+    rules_revision: u64,
+    content_revision: u64,
+    tick_hz: u64
+}
+
+pub type Batch[I, D]: key + codec + send {
+    tick: u64,
+    inputs: List[I],
+    decisions: List[D]
+}
+
+pub type Effect[E]: key + codec + send {
+    cause: u64,
+    value: E
+}
+
+pub type Output[S, E]: key + codec + send {
+    state: S,
+    effects: List[Effect[E]]
+}
+
+pub type Step[S, I, D, E] = fn(Run, S, Batch[I, D]) -> Output[S, E]
+
+pub type Budget {
+    max_steps: u64,
+    max_bytes: u64
+}
+
+pub type Phase: key + codec + send = Predicted | Confirmed | Reverted
+
+pub type Change[E]: key + codec + send {
+    group: u64,
+    tick: u64,
+    phase: Phase,
+    effect: Effect[E]
+}
+
+pub type Refusal: key =
+    InvalidConfig
+    | OutOfSequence
+    | Expired
+    | Future
+    | Finalized
+    | DuplicateCause
+    | StepLimit
+    | ByteLimit
+    | StepFailed
+
+type Frame[S, I, D, E]: send {
+    batch: Batch[I, D],
+    output: Output[S, E]
+}
+
+pub opaque type Checkpoint[S, I, D, E]: send {
+    run: Run,
+    window: u64,
+    base: u64,
+    initial: S,
+    frames: Deque[Frame[S, I, D, E]],
+    confirmed: u64
+}
+
+pub opaque type History[S, I, D, E] {
+    tape: Checkpoint[S, I, D, E],
+    step: Step[S, I, D, E]
+}
+
+/// The initial state covers every member of the group through tick, inclusive.
+pub fn start[S: inert, I: inert, D: inert, E: inert + key](
+    run: Run,
+    window: u64,
+    tick: u64,
+    take initial: S,
+    step: Step[S, I, D, E],
+) -> Result[History[S, I, D, E], Refusal] {
+    if window == 0 || run.tick_hz == 0 {
+        return Error(InvalidConfig)
+    }
+    let tape: Checkpoint[
+        S,
+        I,
+        D,
+        E,
+    ] = Checkpoint(
+        run,
+        window,
+        base: tick,
+        initial: take initial,
+        frames: deque.new(),
+        confirmed: tick,
+    )
+    Ok(resume(take tape, step))
+}
+
+pub fn checkpoint[S: inert, I: inert, D: inert, E: inert](
+    h: History[S, I, D, E],
+) -> Checkpoint[S, I, D, E] {
+    clone(h.tape)
+}
+
+pub fn resume[S, I, D, E](
+    take saved: Checkpoint[S, I, D, E],
+    step: Step[S, I, D, E],
+) -> History[S, I, D, E] {
+    History(tape: take saved, step)
+}
+
+pub fn run[S, I, D, E](h: History[S, I, D, E]) -> Run noalloc {
+    h.tape.run
+}
+
+pub fn tick[S, I, D, E](h: History[S, I, D, E]) -> u64 noalloc {
+    h.tape.base + deque.len(h.tape.frames)
+}
+
+fn frame[S, I, D, E](h: History[S, I, D, E], i: u64) -> View[Frame[S, I, D, E]] in h noalloc {
+    let Some(f) = deque.get(h.tape.frames, i) else {
+        fail("missing rollback frame")
+    }
+    view f
+}
+
+fn prior[S, I, D, E](h: History[S, I, D, E], count: u64) -> View[S] in h noalloc {
+    if count == 0 {
+        view h.tape.initial
+    } else {
+        view frame(h, count - 1).output.state
+    }
+}
+
+pub fn state[S, I, D, E](h: History[S, I, D, E]) -> View[S] in h noalloc {
+    prior(h, deque.len(h.tape.frames))
+}
+
+pub fn state_at[S, I, D, E](h: History[S, I, D, E], tick: u64) -> Option[View[S]] in h noalloc {
+    if tick < h.tape.base || tick - h.tape.base > deque.len(h.tape.frames) {
+        return None
+    }
+    Some(prior(h, tick - h.tape.base))
+}
+
+pub fn recorded[S, I, D, E](
+    h: History[S, I, D, E],
+    tick: u64,
+) -> Option[View[Batch[I, D]]] in h noalloc {
+    if tick <= h.tape.base || tick - h.tape.base > deque.len(h.tape.frames) {
+        return None
+    }
+    Some(view frame(h, tick - h.tape.base - 1).batch)
+}
+
+fn index_effects[E](effects: List[Effect[E]]) -> Result[Map[u64, u64], Refusal] {
+    let mut index: Map[u64, u64] = map.new()
+    for i in 0 .. list.len(effects) {
+        let cause = effects[i].cause
+        if let Some(_) = map.get(index, cause) {
+            return Error(DuplicateCause)
+        }
+        map.insert(mut index, cause, i)
+    }
+    Ok(take index)
+}
+
+fn emit[E: inert](
+    mut changes: List[Change[E]],
+    group: u64,
+    tick: u64,
+    phase: Phase,
+    effect: Effect[E],
+) {
+    list.push(mut changes, Change(group, tick, phase, effect: clone(effect)))
+}
+
+fn emit_frame[S, I, D, E: inert](
+    mut changes: List[Change[E]],
+    group: u64,
+    f: Frame[S, I, D, E],
+    phase: Phase,
+) {
+    for effect in f.output.effects {
+        emit(mut changes, group, f.batch.tick, phase, effect)
+    }
+}
+
+/// Append the next tick. Pending effects falling out of the window are reverted.
+pub fn advance[S, I, D, E: inert](
+    mut h: History[S, I, D, E],
+    take batch: Batch[I, D],
+) -> Result[List[Change[E]], Refusal] {
+    if batch.tick == 0 || batch.tick - 1 != tick(h) {
+        return Error(OutOfSequence)
+    }
+    let output = h.step(h.tape.run, state(h), batch)
+    let _ = index_effects(output.effects)?
+    let mut changes: List[Change[E]] = list.new()
+    let full = deque.len(h.tape.frames) == h.tape.window
+    let group = h.tape.run.group
+    if full && h.tape.base >= h.tape.confirmed {
+        emit_frame(mut changes, group, frame(h, 0), Reverted)
+    }
+    let next = Frame(batch: take batch, output: take output)
+    emit_frame(mut changes, group, next, Predicted)
+    if full {
+        let old = option.unwrap(deque.pop_front(mut h.tape.frames))
+        h.tape.base = old.batch.tick
+        let Frame(output: take evicted, ..) = take old
+        let Output(state: take anchor, ..) = take evicted
+        h.tape.initial = take anchor
+    }
+    deque.push_back(mut h.tape.frames, take next)
+    Ok(take changes)
+}
+
+fn confirmations[S, I, D, E: inert](
+    mut changes: List[Change[E]],
+    h: History[S, I, D, E],
+    through: u64,
+) {
+    let from = order.max(h.tape.base, h.tape.confirmed)
+    if through > from {
+        for i in from - h.tape.base .. through - h.tape.base {
+            emit_frame(mut changes, h.tape.run.group, frame(h, i), Confirmed)
+        }
+    }
+}
+
+/// Commit the retained prefix once. Finalized frames cannot be changed.
+pub fn confirm[S, I, D, E: inert](
+    mut h: History[S, I, D, E],
+    through: u64,
+) -> Result[List[Change[E]], Refusal] {
+    if through <= h.tape.confirmed {
+        return Ok(list.new())
+    }
+    if through <= h.tape.base {
+        return Error(Expired)
+    }
+    if through > tick(h) {
+        return Error(Future)
+    }
+    let mut changes: List[Change[E]] = list.new()
+    confirmations(mut changes, h, through)
+    h.tape.confirmed = through
+    Ok(take changes)
+}
+
+fn diff[E: inert + key](
+    mut changes: List[Change[E]],
+    group: u64,
+    tick: u64,
+    old: List[Effect[E]],
+    next: List[Effect[E]],
+    final: bool,
+) -> Result[(), Refusal] {
+    let mut pending = index_effects(next)?
+    for effect in old {
+        if let Some(i) = map.get(pending, effect.cause) {
+            if next[i].value == effect.value {
+                let _ = map.remove(mut pending, effect.cause)
+                continue
+            }
+        }
+        emit(mut changes, group, tick, Reverted, effect)
+    }
+    for effect in next {
+        if final {
+            emit(mut changes, group, tick, Confirmed, effect)
+        } else if let Some(_) = map.get(pending, effect.cause) {
+            emit(mut changes, group, tick, Predicted, effect)
+        }
+    }
+    Ok(())
+}
+
+type Patch[S, I, D, E] {
+    frames: List[Frame[S, I, D, E]],
+    changes: List[Change[E]]
+}
+
+fn rebuild[S: inert, I: inert, D: inert, E: inert + key](
+    h: History[S, I, D, E],
+    start: u64,
+    batch: Batch[I, D],
+    authoritative: Option[View[Output[S, E]]],
+) -> Result[Patch[S, I, D, E], Refusal] {
+    let n = deque.len(h.tape.frames) - start
+    let mut frames: List[Frame[S, I, D, E]] = list.with_capacity(n)
+    let mut changes: List[Change[E]] = list.new()
+    if let Some(_) = authoritative {
+        confirmations(mut changes, h, batch.tick - 1)
+    }
+    for j in 0 .. n {
+        let old = frame(h, start + j)
+        let accepted: Batch[I, D] = if j == 0 {
+            clone(batch)
+        } else {
+            clone(old.batch)
+        }
+        let output: Output[S, E] = if j == 0 {
+            match authoritative {
+                Some(snapshot) => clone(snapshot),
+                None => h.step(h.tape.run, prior(h, start), accepted),
+            }
+        } else {
+            h.step(h.tape.run, frames[j - 1].output.state, accepted)
+        }
+        diff(
+            mut changes,
+            h.tape.run.group,
+            accepted.tick,
+            old.output.effects,
+            output.effects,
+            j == 0 && option.is_some(authoritative),
+        )?
+        list.push(mut frames, Frame(batch: take accepted, output: take output))
+    }
+    Ok(Patch(frames: take frames, changes: take changes))
+}
+
+fn failure(causes: Causes) -> Refusal {
+    for c in causes {
+        if let Capacity(_) = c.kind {
+            return ByteLimit
+        }
+        return StepFailed
+    }
+    StepFailed
+}
+
+fn limited[T](budget: Budget, work: scoped[view] fn() -> Result[T, Refusal]) -> Result[T, Refusal] {
+    let attempt = bound bytes budget.max_bytes {
+        isolate(
+            scoped fn() -> Result[Result[T, Refusal], OutOfTime] {
+                bound steps budget.max_steps {
+                    work()
+                }
+            },
+        )
+    }
+    match take attempt {
+        Error(_) | Ok(Error(_)) => Error(ByteLimit),
+        Ok(Ok(Error(cs))) => Error(failure(cs)),
+        Ok(Ok(Ok(Error(_)))) => Error(StepLimit),
+        Ok(Ok(Ok(Ok(take result)))) => take result,
+    }
+}
+
+fn repair[S: inert, I: inert, D: inert, E: inert + key](
+    mut h: History[S, I, D, E],
+    batch: Batch[I, D],
+    authoritative: Option[View[Output[S, E]]],
+    budget: Budget,
+) -> Result[List[Change[E]], Refusal] {
+    if batch.tick <= h.tape.base {
+        return Error(Expired)
+    }
+    if batch.tick > tick(h) {
+        return Error(Future)
+    }
+    if batch.tick <= h.tape.confirmed {
+        return Error(Finalized)
+    }
+    let start = batch.tick - h.tape.base - 1
+    let Patch(
+        frames: take frames,
+        changes: take changes,
+    ) = limited(
+        budget,
+        scoped fn() -> Result[Patch[S, I, D, E], Refusal] {
+            rebuild(h, start, batch, authoritative)
+        },
+    )?
+    let mut i = start
+    for take f in take frames {
+        let _ = deque.set(mut h.tape.frames, i, take f)
+        i += 1
+    }
+    if let Some(_) = authoritative {
+        h.tape.confirmed = batch.tick
+    }
+    Ok(take changes)
+}
+
+/// Replace the accepted batch, then simulate that tick and every subsequent tick.
+pub fn correct[S: inert, I: inert, D: inert, E: inert + key](
+    mut h: History[S, I, D, E],
+    batch: Batch[I, D],
+    budget: Budget,
+) -> Result[List[Change[E]], Refusal] {
+    repair(mut h, batch, None, budget)
+}
+
+/// Settle through the supplied post-tick state and replay only the later ticks.
+pub fn reconcile[S: inert, I: inert, D: inert, E: inert + key](
+    mut h: History[S, I, D, E],
+    batch: Batch[I, D],
+    authoritative: Output[S, E],
+    budget: Budget,
+) -> Result[List[Change[E]], Refusal] {
+    repair(mut h, batch, Some(view authoritative), budget)
+}
+
+/// Compare simulation traces, independent of delivery or confirmation timing.
+/// Different retained ranges differ at the first tick absent from either side.
+pub fn first_divergence[S, I: key, D: key, E: key](
+    a: History[S, I, D, E],
+    b: History[S, I, D, E],
+    same: scoped fn(S, S) -> bool,
+) -> Option[u64] {
+    if a.tape.base != b.tape.base
+        || a.tape.run != b.tape.run
+        || !same(a.tape.initial, b.tape.initial) {
+        return Some(order.min(a.tape.base, b.tape.base))
+    }
+    let n = order.min(deque.len(a.tape.frames), deque.len(b.tape.frames))
+    for i in 0 .. n {
+        let x = frame(a, i)
+        let y = frame(b, i)
+        if x.batch != y.batch
+            || !same(x.output.state, y.output.state)
+            || x.output.effects != y.output.effects {
+            return Some(x.batch.tick)
+        }
+    }
+    if tick(a) != tick(b) {
+        return Some(a.tape.base + n + 1)
+    }
+    None
+}
