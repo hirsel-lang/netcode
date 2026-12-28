@@ -54,19 +54,26 @@ full-range server. A new connection calls `transport.activate_peer`.
    prediction callback receives `generic.GameInput[I]` exactly once with the
    assigned tick. The game owns prediction, input latching and validation.
    The 64-slot input ring sends up to 16 contiguous commands newest first.
-2. Open the datagram and call `transport.server_handle_input_payload`. Then call
-   `input.consume_server_tick(mut ring, server_tick, fallback)`. The scoped
-   fallback chooses what to do with the last real payload during starvation.
-   A buffered command retains the original bundle's end tick and view offset.
+2. Open the datagram and call `transport.server_handle_input_payload`. On each
+   server tick, call `transport.consume_peer_tick(mut peer, server_tick, fallback)`.
+   It consumes the command from `peer.input_ring` and records the observed queue
+   depth in `peer.queue_mon`, which `transport.server_build_snapshot_plain` packs
+   into the snapshot header so the client's clock controller can track the server
+   buffer margin instead of drifting forward. The scoped fallback chooses what to
+   do with the last real payload during starvation. A buffered command retains
+   the original bundle's end tick and view offset.
 3. Set `srv.server_tick`. Call `transport.server_build_snapshot_plain` with
    `generic.owner_state(ack_input_tick, owner)` and a scoped
    `fn(u16, u16) -> Option[generic.Projection[E]]`. Seal the result before the
    next build. See the trailer and send timestamp rules below.
 4. Open the snapshot and call `transport.client_handle_snapshot_payload`.
    Its scoped reconciliation callback receives `generic.OwnerState[O]` and
-   `input.ClientInputRing[I]`. It can replay inputs via `input.get_client_cmd`.
-   Decode errors and insufficient control capacity leave committed history,
-   ACKs and callbacks untouched. Drain accepted controls with
+   `input.ClientInputRing[I]`. Count how many commands to replay with
+   `input.unanswered_ticks(cli.client_tick, own.ack_input_tick)` (which returns
+   `0` when equal or when the server is ahead, and wraps cleanly across `u32`),
+   cap the count to your replay bound, and look up each command via
+   `input.get_client_cmd`. Decode errors and insufficient control capacity leave
+   committed history, ACKs and callbacks untouched. Drain accepted controls with
    `transport.client_next_control_event`.
 
 ## Recipient visibility and packing

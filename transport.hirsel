@@ -385,6 +385,18 @@ pub fn server_handle_input_payload[
     input.ingest_bundle(mut srv.peers[local].input_ring, srv.server_tick, bundle)
 }
 
+/// Consume `server_tick` from `peer.input_ring` and record the resulting queue depth in
+/// `peer.queue_mon` so snapshots carry accurate client clock feedback.
+pub fn consume_peer_tick[I: plain + send + cross](
+    mut peer: ServerPeer[I],
+    server_tick: u32,
+    fallback: scoped fn(I) -> I,
+) -> input.ConsumedInput[I] {
+    let used = input.consume_server_tick(mut peer.input_ring, server_tick, fallback)
+    clock.record_queue_depth(mut peer.queue_mon, used.queue_depth_ticks)
+    used
+}
+
 /// Greedily emit the selected range in order. Oversized records leave room for later candidates.
 fn emit_state_records[
     I: plain + send + cross,

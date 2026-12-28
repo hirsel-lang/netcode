@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["bench", "examples", "io", "rollback", "session", "web/fixture"],
     root_package: Some(Package(
         name: "hirsel.ai/netcode",
-        version: "2.0.0",
+        version: "2.1.0",
         min_hirsel: "0.5.1",
         description: Some(
             "Effect-free realtime multiplayer transport packets, priority-accumulated delta replication, recipient projection, lag-compensation policy, and voxel Fog of War.",

@@ -1,7 +1,7 @@
 //! Effect-free realtime multiplayer UDP transport, delta replication, and Fog of War.
 
 pub fn version() -> String {
-    "2.0.0"
+    "2.1.0"
 }
 
 /// Builds a server that owns the viewers in `viewers` (`0..max_entities` for one server that

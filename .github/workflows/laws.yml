@@ -46,6 +46,7 @@ jobs:
         hirsel.ai/netcode@2/laws/law_datagram_full_size_edges
         hirsel.ai/netcode@2/laws/law_datagram_packed_records
         hirsel.ai/netcode@2/laws/law_datagram_queue_matches_list_model
+        hirsel.ai/netcode@2/laws/law_delayed_peer_tick_bounds_queue_and_recovers_after_stall
         hirsel.ai/netcode@2/laws/law_despawn_removes_entity_on_client
         hirsel.ai/netcode@2/laws/law_external_predictor_runs_once_per_tick
         hirsel.ai/netcode@2/laws/law_fow_accuracy_and_gating

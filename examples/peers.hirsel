@@ -111,8 +111,8 @@ pub fn submit(
     ))
     assert(n > 0)
     let tick = srv.server_tick
-    let received = netcode.input.consume_server_tick(
-        mut srv.peers[i].input_ring,
+    let received = netcode.transport.consume_peer_tick(
+        mut srv.peers[i],
         tick,
         fn(_last: u8) -> u8 {
             court.HOLD

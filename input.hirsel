@@ -59,6 +59,16 @@ pub fn get_client_cmd[I: plain + send + cross](
     }
 }
 
+/// Wrapping count of client commands sent after `answered_tick`, or 0 when `sent_tick` is equal
+/// or behind `answered_tick` (the server is ahead). The caller caps the returned count.
+pub fn unanswered_ticks(sent_tick: u32, answered_tick: u32) -> u32 noalloc {
+    if types.tick_after(sent_tick, answered_tick) {
+        int.wrapping_sub(sent_tick, answered_tick)
+    } else {
+        0u32
+    }
+}
+
 /// Build an ACK-driven redundant InputBundle (newest-first: cmds[0] = end_tick, cmds[i] = end_tick - i).
 pub fn build_input_bundle[I: plain + send + cross](
     ring: ClientInputRing[I],
@@ -78,7 +88,7 @@ pub fn build_input_bundle[I: plain + send + cross](
     let end_tick = ring.latest_tick
     bundle.end_tick = end_tick
     let unacked: u64 = if ring.has_acked {
-        let diff: u64 = int.widen(int.wrapping_sub(end_tick, ring.last_acked_tick))
+        let diff: u64 = int.widen(unanswered_ticks(end_tick, ring.last_acked_tick))
         diff + 2u64
     } else {
         types.MAX_INPUT_CMD_COUNT
@@ -236,7 +246,7 @@ pub fn contiguous_depth[I: plain + send + cross](
     depth
 }
 
-pub fn consume_server_tick[I: plain + send + cross](
+pkg fn consume_server_tick[I: plain + send + cross](
     mut ring: ServerInputRing[I],
     server_tick: u32,
     fallback: scoped fn(I) -> I,

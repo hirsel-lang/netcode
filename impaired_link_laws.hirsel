@@ -130,8 +130,7 @@ fn link_run(base: u32, drift_ppm: i64, seed: u64) {
             age += 1u32
             let tick = int.wrapping_add(base, age)
             srv.server_tick = tick
-            let used = input.consume_server_tick(mut srv.peers[0].input_ring, tick, fallback)
-            clock.record_queue_depth(mut srv.peers[0].queue_mon, used.queue_depth_ticks)
+            let used = transport.consume_peer_tick(mut srv.peers[0], tick, fallback)
             if used.starved {
                 assert(!settled)
             } else {
@@ -308,7 +307,280 @@ fn law_impaired_session_matches_model() -> Result[(), ()] {
 
 @test
 fn law_impaired_session_across_tick_wrap() -> Result[(), ()] {
+    for base in ([0u32, 5000u32, 0xFFFF_FFF0u32, 0xFFFF_FFFFu32] : Inline[u32, 4]) {
+        assert(input.unanswered_ticks(base, base) == 0u32)
+        for n in 1u32 ..= 24u32 {
+            assert(input.unanswered_ticks(base, int.wrapping_add(base, n)) == 0u32)
+            assert(input.unanswered_ticks(int.wrapping_add(base, n), base) == n)
+        }
+        assert(
+            input.unanswered_ticks(int.wrapping_add(base, 0x7FFF_FFFFu32), base) == 0x7FFF_FFFFu32,
+        )
+        assert(input.unanswered_ticks(int.wrapping_add(base, 0x8000_0000u32), base) == 0u32)
+    }
     link_run(0xFFFF_FF00u32, -300i64, 9101u64)
+    Ok(())
+}
+
+/// Packet-level 30 Hz session joining at tick 123456 with fixed 14 ms delays each way (RTT 28 ms =
+/// 0.84 ticks, zero jitter).
+///
+/// Hand-worked expectations from the 14 ms / 14 ms delays at 30 Hz (33.33 ms/tick):
+/// - Target queue depth D* = 1.0 tick (4 quarter-ticks); snap margin 1.5 ticks + 0.42 tick uplink
+///   places the client L = 2..3 ticks ahead of the server, so steady-state reported depth is
+///   L - 1 = 1..2 ticks (4..8 quarter-ticks, strictly in (0, 16]).
+/// - Press/release sent within 1 tick of the edge is tagged for server_tick + L and arrives 14 ms
+///   (< 1 tick) later, so the server consumes it within L + 1 <= 5 ticks.
+/// - During a 12-tick (400 ms) client stall at n = 700..711 while holding input, buffered commands
+///   cover L <= 3 ticks and the 6-tick coast fallback keeps the press at n = 703 then drops to
+///   idle by n = 710..711 (tick - last_cmd.tick >= 7 > 6).
+/// - Before initial sync and on wakeup at n = 712 the server is ahead of the client; unanswered
+///   ticks must be 0 whenever the server is ahead and stay <= 8 throughout.
+/// Catches: omitting queue-depth recording when consuming a peer tick (wire queue depth stays 0
+/// and the +0.8% clock slew pushes the client continuously into the future); wrapping subtraction
+/// on unanswered commands when the server is ahead.
+@test
+fn law_delayed_peer_tick_bounds_queue_and_recovers_after_stall() -> Result[(), ()] {
+    let mut cfg = removal_config()
+    cfg.tick_hz = 30u32
+    let base: u32 = 123456u32
+    let tick_ns: u64 = 33333333u64
+    let delay_ms: u64 = 14u64
+    let idle: u16 = 0u16
+    let pressed: u16 = 1u16
+
+    let mut srv = full_server(cfg, 61u64, 62u64)
+    srv.server_tick = base
+    transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16, test_codec())
+    let (
+        take c_seal_r,
+        take c_open,
+        take s_seal_r,
+        take s_open,
+    ) = result.unwrap(wire.make_token_crypto_pair(b"delayed-peer-tick"))
+    let mut c_seal = take c_seal_r
+    let mut s_seal = take s_seal_r
+    let mut down = link_path(701u64)
+    let mut up = link_path(702u64)
+    let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
+
+    let mut srv_acc: u64 = 0u64
+    let mut cli_acc: u64 = 0u64
+    let mut srv_ticks: u32 = 0u32
+    let mut first_press: u32 = 0u32
+    let mut first_release: u32 = 0u32
+    let mut second_press: u32 = 0u32
+    let mut second_release: u32 = 0u32
+    let mut stall_coasted: bool = false
+    let mut stall_stopped: u32 = 0u32
+    let mut server_ahead_checks: u32 = 0u32
+    let mut max_unanswered: u32 = 0u32
+    let mut recovered_snaps: u32 = 0u32
+    let mut recovered_min_q4: i8 = 127i8
+    let mut recovered_max_q4: i8 = -128i8
+    let mut ms: u64 = 0u64
+
+    while srv_ticks < 1350u32 {
+        ms += 1u64
+        let now_ns = ms * 1000000u64
+
+        while let Some(take sealed) = link_take_due(mut up, ms) {
+            let (
+                hdr,
+                _,
+            ) = result
+                .unwrap(wire.open_packet(
+                s_open,
+                mut srv.peers[0].replay,
+                cfg.max_datagram_bytes,
+                sealed,
+                b"",
+                mut plain,
+            ))
+            let _ = transport.server_handle_input_payload(
+                mut srv,
+                0u16,
+                hdr,
+                removal_addr(),
+                now_ns,
+                plain,
+            )
+        }
+
+        srv_acc += 1000000u64
+        if srv_acc >= tick_ns {
+            srv_acc -= tick_ns
+            let n = srv_ticks
+            srv_ticks += 1u32
+            let tick = int.wrapping_add(base, srv_ticks)
+            srv.server_tick = tick
+            let stale = int.wrapping_sub(tick, srv.peers[0].input_ring.last_cmd.tick) > 6u32
+            let used = transport.consume_peer_tick(
+                mut srv.peers[0],
+                tick,
+                scoped fn(last: u16) -> u16 {
+                    if stale {
+                        idle
+                    } else {
+                        last
+                    }
+                },
+            )
+            if n > 300u32 && n < 320u32 && used.cmd.payload == pressed && first_press == 0u32 {
+                first_press = n
+            }
+            if n > 320u32 && n < 340u32 && used.cmd.payload == idle && first_release == 0u32 {
+                first_release = n
+            }
+            if n == 703u32 {
+                assert(used.cmd.payload == pressed)
+                stall_coasted = true
+            }
+            if n >= 710u32 && n < 712u32 {
+                assert(used.cmd.payload == idle)
+                stall_stopped += 1u32
+            }
+            if n > 1100u32 && n < 1120u32 && used.cmd.payload == pressed && second_press == 0u32 {
+                second_press = n
+            }
+            if n > 1120u32 && n < 1140u32 && used.cmd.payload == idle && second_release == 0u32 {
+                second_release = n
+            }
+
+            let own = generic.owner_state(tick, 0u8)
+            let (
+                seq,
+                _,
+                _,
+            ) = result
+                .unwrap(transport.server_build_snapshot_plain(
+                mut srv,
+                0u16,
+                now_ns,
+                own,
+                scoped fn(_v: u16, _id: u16) -> Option[generic.Projection[i32]] {
+                    None
+                },
+            ))
+            let (
+                _,
+                sent,
+            ) = result.unwrap(transport.server_seal_snapshot(mut srv, mut s_seal, 0u16, seq))
+            assert(transport.server_note_snapshot_sent(mut srv, sent, now_ns))
+            list.push(
+                mut down.flights,
+                Flight(due_ms: ms + delay_ms, data: clone(srv.scratch.sealed)),
+            )
+        }
+
+        let stalled = srv_ticks > 700u32 && srv_ticks <= 712u32
+        if stalled {
+            continue
+        }
+
+        while let Some(take sealed) = link_take_due(mut down, ms) {
+            let (
+                hdr,
+                _,
+            ) = result
+                .unwrap(wire.open_packet(
+                c_open,
+                mut cli.replay,
+                cfg.max_datagram_bytes,
+                sealed,
+                b"",
+                mut plain,
+            ))
+            let mut ring_unanswered: u32 = 0u32
+            let mut ack_tick: u32 = 0u32
+            let mut had_sent: bool = false
+            let (
+                snap,
+                _,
+            ) = result
+                .unwrap(transport.client_handle_snapshot_payload(
+                mut cli,
+                hdr.pkt_seq,
+                now_ns,
+                plain,
+                scoped fn(own: generic.OwnerState[u8], ring: input.ClientInputRing[u16]) {
+                    ack_tick = own.ack_input_tick
+                    had_sent = ring.has_latest
+                    if ring.has_latest {
+                        ring_unanswered = input.unanswered_ticks(
+                            ring.latest_tick,
+                            own.ack_input_tick,
+                        )
+                    }
+                },
+            ))
+            if had_sent {
+                if types.tick_after(ack_tick, cli.input_ring.latest_tick) {
+                    assert(ring_unanswered == 0u32)
+                    server_ahead_checks += 1u32
+                }
+                max_unanswered = order.max(max_unanswered, ring_unanswered)
+                let post_unanswered = input.unanswered_ticks(cli.client_tick, ack_tick)
+                if types.tick_after(ack_tick, cli.client_tick) {
+                    assert(post_unanswered == 0u32)
+                }
+                max_unanswered = order.max(max_unanswered, post_unanswered)
+            }
+            if srv_ticks > 950u32 {
+                recovered_snaps += 1u32
+                recovered_min_q4 = order.min(recovered_min_q4, snap.input_queue_q4)
+                recovered_max_q4 = order.max(recovered_max_q4, snap.input_queue_q4)
+            }
+        }
+
+        cli_acc += clock.scale_dt_ns(cli.clock_ctrl, 1000000u64)
+        if cli_acc >= tick_ns {
+            cli_acc -= tick_ns
+            let cur_n = if srv_ticks > 0u32 {
+                srv_ticks - 1u32
+            } else {
+                0u32
+            }
+            let cmd = if (cur_n >= 300u32 && cur_n < 320u32)
+                || (cur_n >= 675u32 && cur_n < 700u32)
+                || (cur_n >= 1100u32 && cur_n < 1120u32) {
+                pressed
+            } else {
+                idle
+            }
+            let (
+                seq,
+                _,
+            ) = result
+                .unwrap(transport.client_step_and_build_input(
+                mut cli,
+                now_ns,
+                cmd,
+                0u8,
+                0u8,
+                no_predict,
+            ))
+            let _ = result.unwrap(transport.client_seal_input(mut cli, mut c_seal, seq))
+            list.push(
+                mut up.flights,
+                Flight(due_ms: ms + delay_ms, data: clone(cli.scratch.sealed)),
+            )
+        }
+    }
+
+    assert(first_press > 300u32 && first_press <= 305u32)
+    assert(first_release > 320u32 && first_release <= 325u32)
+    assert(stall_coasted && stall_stopped == 2u32)
+    assert(second_press > 1100u32 && second_press <= 1105u32)
+    assert(second_release > 1120u32 && second_release <= 1125u32)
+    assert(server_ahead_checks >= 2u32)
+    assert(max_unanswered <= 8u32)
+    assert(recovered_snaps > 300u32 && recovered_min_q4 > 0i8 && recovered_max_q4 <= 16i8)
+    let _ = take c_seal
+    let _ = take c_open
+    let _ = take s_seal
+    let _ = take s_open
     Ok(())
 }
 
