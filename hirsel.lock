@@ -43,7 +43,7 @@ pkg_v1.Lock(
                 version: "1.0.5",
                 dir: "session",
             ),
-            edges: ["hirsel.ai/netcode@2"],
+            edges: ["hirsel.ai/netcode@2", "std@1"],
         )),
         ("hirsel.ai/netcode_web_fixture@0", LockRow(
             kind: Member(

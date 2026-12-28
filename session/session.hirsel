@@ -1,0 +1,274 @@
+//! All-member input barriers and planned host transfers for a fully shared simulation.
+
+pub type Authority: key + send = Shared | ServerOnly
+
+pub type Refusal: key + send =
+    InvalidConfig
+    | AuthorityDenied
+    | WrongRoom
+    | WrongEpoch
+    | UnknownPeer
+    | WrongSender
+    | Duplicate
+    | Conflict
+    | AlreadyCommitted
+    | OutsideWindow
+    | Incomplete
+    | Unavailable
+    | Exhausted
+    | Diverged
+    | InvalidSuccessor
+    | Malformed
+    | Oversize
+    | Full
+
+pub type Slot: key + codec + send {
+    room: u64,
+    epoch: u64,
+    tick: u64,
+    peer: u16
+}
+
+pub type Input: key + codec + send {
+    slot: Slot,
+    data: Bytes
+}
+
+pub type Checkpoint: key + codec + send {
+    room: u64,
+    epoch: u64,
+    tick: u64,
+    host: u16,
+    state: Inline[u8, 32],
+    history: Inline[u8, 32]
+}
+
+pub type Message: key + codec + send = Submit(Input) | Request(Slot) | Transfer(Checkpoint, u16)
+
+pub opaque type Session: key + send {
+    authority: Authority,
+    peers: List[u16],
+    head: Checkpoint,
+    window: u64,
+    slots: List[Option[Input]]
+}
+
+pub const MAX_INPUT_BYTES: u64 = 1024
+
+type Record: codec =
+    Genesis(Checkpoint, List[u16])
+    | Advance(Checkpoint, List[Input], Inline[u8, 32])
+    | ChangeHost(Checkpoint, u16)
+
+fn digest(take record: Record) -> Inline[u8, 32] {
+    let mut data: Bytes = clone(b"netcode_session/1")
+    result.unwrap(std.codec.encode(std.codec.of(), mut data, record))
+    std.sha256.hash(data)
+}
+
+/// The checkpoint tick is the last tick already applied. ServerOnly accepts no state bytes.
+pub fn start(
+    authority: Authority,
+    room: u64,
+    epoch: u64,
+    host: u16,
+    peers: List[u16],
+    tick: u64,
+    window: u64,
+    initial: Bytes,
+) -> Result[Session, Refusal] {
+    let n = list.len(peers)
+    if n == 0 || n > 256 || window == 0 || window > 64 {
+        return Error(InvalidConfig)
+    }
+    if authority == ServerOnly && list.len(initial) != 0 {
+        return Error(AuthorityDenied)
+    }
+    let mut roster = clone(peers)
+    list.sort_ordered(mut roster)
+    if let Error(_) = list.binary_search(roster, host) {
+        return Error(InvalidConfig)
+    }
+    for i in 1u64 .. n {
+        if roster[i - 1] == roster[i] {
+            return Error(InvalidConfig)
+        }
+    }
+    let mut head = Checkpoint(
+        room,
+        epoch,
+        tick,
+        host,
+        state: std.sha256.hash(initial),
+        history: [0; 32],
+    )
+    let mut slots: List[Option[Input]] = list.new()
+    if authority == Shared {
+        head.history = digest(Genesis(head, clone(roster)))
+        let size = n * window * 2
+        slots = list.with_capacity(size)
+        for _ in 0u64 .. size {
+            list.push(mut slots, None)
+        }
+    }
+    Ok(Session(authority, peers: take roster, head, window, slots: take slots))
+}
+
+pub fn checkpoint(s: Session) -> Checkpoint {
+    s.head
+}
+
+fn shared(s: Session) -> Result[(), Refusal] {
+    if s.authority == ServerOnly {
+        return Error(AuthorityDenied)
+    }
+    Ok(())
+}
+
+fn scope(s: Session, room: u64, epoch: u64) -> Result[(), Refusal] {
+    if room != s.head.room {
+        return Error(WrongRoom)
+    }
+    if epoch != s.head.epoch {
+        return Error(WrongEpoch)
+    }
+    Ok(())
+}
+
+fn member(s: Session, peer: u16) -> Result[u64, Refusal] {
+    Ok(list.binary_search(s.peers, peer) ?=> |_| UnknownPeer)
+}
+
+fn base(s: Session, tick: u64) -> u64 {
+    tick % (2 * s.window) * list.len(s.peers)
+}
+
+fn position(s: Session, slot: Slot) -> Result[u64, Refusal] {
+    scope(s, slot.room, slot.epoch)?
+    let i = member(s, slot.peer)?
+    if slot.tick > s.head.tick {
+        if slot.tick - s.head.tick > s.window {
+            return Error(OutsideWindow)
+        }
+    } else if s.head.tick - slot.tick >= s.window {
+        return Error(OutsideWindow)
+    }
+    Ok(base(s, slot.tick) + i)
+}
+
+/// Supply the identity from the authenticated channel, independently of the payload.
+pub fn submit(mut s: Session, sender: u16, input: Input) -> Result[(), Refusal] {
+    shared(s)?
+    let i = position(s, input.slot)?
+    if input.slot.peer != sender {
+        return Error(WrongSender)
+    }
+    if input.slot.tick <= s.head.tick {
+        return Error(AlreadyCommitted)
+    }
+    if list.len(input.data) > MAX_INPUT_BYTES {
+        return Error(Oversize)
+    }
+    if let Some(old) = s.slots[i] {
+        if old.data == input.data {
+            return Error(Duplicate)
+        }
+        return Error(Conflict)
+    }
+    s.slots[i] = Some(clone(input))
+    Ok(())
+}
+
+/// Request these slots from their respective owners. A silent owner stalls the next tick.
+pub fn missing(s: Session) -> Result[List[Slot], Refusal] {
+    shared(s)?
+    if s.head.tick == 0xffff_ffff_ffff_ffffu64 {
+        return Error(Exhausted)
+    }
+    let tick = s.head.tick + 1
+    let at = base(s, tick)
+    let mut out: List[Slot] = list.new()
+    for i in 0u64 .. list.len(s.peers) {
+        if let None = s.slots[at + i] {
+            list.push(mut out, Slot(room: s.head.room, epoch: s.head.epoch, tick, peer: s.peers[i]))
+        }
+    }
+    Ok(take out)
+}
+
+/// On the original sender, look up a requested input to reseal under a fresh packet sequence.
+pub fn recover(s: Session, slot: Slot) -> Result[Input, Refusal] {
+    shared(s)?
+    let i = position(s, slot)?
+    let Some(input) = s.slots[i] else {
+        return Error(Unavailable)
+    }
+    Ok(clone(input))
+}
+
+/// Complete next tick only, in ascending peer order.
+pub fn inputs(s: Session) -> Result[List[Input], Refusal] {
+    shared(s)?
+    if s.head.tick == 0xffff_ffff_ffff_ffffu64 {
+        return Error(Exhausted)
+    }
+    let at = base(s, s.head.tick + 1)
+    let mut out: List[Input] = list.with_capacity(list.len(s.peers))
+    for i in 0u64 .. list.len(s.peers) {
+        let Some(input) = s.slots[at + i] else {
+            return Error(Incomplete)
+        }
+        list.push(mut out, clone(input))
+    }
+    Ok(take out)
+}
+
+/// Supply the canonical simulation bytes after applying inputs(s) exactly once.
+pub fn commit(mut s: Session, state: Bytes) -> Result[Checkpoint, Refusal] {
+    let batch = inputs(s)?
+    let hash = std.sha256.hash(state)
+    let history = digest(Advance(s.head, take batch, hash))
+    let tick = s.head.tick + 1
+    if tick >= s.window {
+        let at = base(s, tick - s.window)
+        for i in 0u64 .. list.len(s.peers) {
+            s.slots[at + i] = None
+        }
+    }
+    s.head.tick = tick
+    s.head.state = hash
+    s.head.history = history
+    Ok(s.head)
+}
+
+/// Accept a current-host transfer only at the identical committed prefix and local state.
+pub fn handoff(
+    mut s: Session,
+    sender: u16,
+    at: Checkpoint,
+    successor: u16,
+    state: Bytes,
+) -> Result[Checkpoint, Refusal] {
+    shared(s)?
+    scope(s, at.room, at.epoch)?
+    if sender != s.head.host {
+        return Error(WrongSender)
+    }
+    if successor == sender || result.is_err(member(s, successor)) {
+        return Error(InvalidSuccessor)
+    }
+    if at != s.head || std.sha256.hash(state) != at.state {
+        return Error(Diverged)
+    }
+    if s.head.epoch == 0xffff_ffff_ffff_ffffu64 {
+        return Error(Exhausted)
+    }
+    let history = digest(ChangeHost(at, successor))
+    for i in 0u64 .. list.len(s.slots) {
+        s.slots[i] = None
+    }
+    s.head.host = successor
+    s.head.epoch += 1
+    s.head.history = history
+    Ok(s.head)
+}

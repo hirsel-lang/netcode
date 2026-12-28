@@ -2,15 +2,22 @@ pkg_v1.Package(
     name: "hirsel.ai/netcode_session",
     version: "1.0.5",
     min_hirsel: "0.5.1",
-    description: Some("Native packet key import for authenticated Netcode sessions."),
+    description: Some(
+        "Authenticated packet keys, shared input consensus, datagram relay and host handoff.",
+    ),
     topics: Some(["netcode", "crypto", "sessions", "multiplayer", "networking"]),
     charge: ChargeV1,
-    sources: [("keys.hirsel", "keys")],
+    sources: [
+        ("keys.hirsel", "keys"),
+        ("session.hirsel", "session"),
+        ("datagrams.hirsel", "session"),
+    ],
     dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("netcode", Path(package: "hirsel.ai/netcode", major: 2, path: "..", authority: [])),
     ],
     tests: Some(Tests(
-        sources: [("laws.hirsel", "laws")],
+        sources: [("laws.hirsel", "laws"), ("session_laws.hirsel", "laws")],
         root_limit: Some(536870912),
         grants: [],
         runs: [],

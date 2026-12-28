@@ -1,0 +1,63 @@
+pub type Route: key + codec + send {
+    room: u64,
+    epoch: u64,
+    source: u16,
+    target: u16
+}
+
+fn check_message(message: Message) -> Result[(), Refusal] {
+    if let Submit(input) = message {
+        if list.len(input.data) > MAX_INPUT_BYTES {
+            return Error(Oversize)
+        }
+    }
+    Ok(())
+}
+
+pub fn encode(message: Message) -> Result[Bytes, Refusal] {
+    check_message(message)?
+    let mut out: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut out, message) ?=> |_| Oversize
+    Ok(take out)
+}
+
+/// Decode one complete plaintext after opening the packet with its sender's replay window.
+pub fn decode(data: Bytes) -> Result[Message, Refusal] {
+    if list.len(data) > 1200 {
+        return Error(Oversize)
+    }
+    let message: Message = std.codec.decode(std.codec.of(), data) ?=> |_| Malformed
+    check_message(message)?
+    Ok(take message)
+}
+
+/// Bind sender and destination to their links. Forward exactly one opaque packet, unchanged.
+pub fn relay(
+    s: Session,
+    sender: u16,
+    destination: u16,
+    route: Route,
+    sealed: Bytes,
+    mut out: netcode.datagram.Batch,
+    now_ns: u64,
+    generation: u32,
+) -> Result[(), Refusal] {
+    scope(s, route.room, route.epoch)?
+    if sender != route.source || destination != route.target || sender == destination {
+        return Error(AuthorityDenied)
+    }
+    let _ = member(s, sender)?
+    let _ = member(s, destination)?
+    if s.authority == ServerOnly && sender != s.head.host && destination != s.head.host {
+        return Error(AuthorityDenied)
+    }
+    if list.len(sealed) < netcode.types.OUTER_HEADER_BYTES + netcode.types.AEAD_TAG_BYTES {
+        return Error(Malformed)
+    }
+    match netcode.datagram.push(mut out, sealed, now_ns, generation) {
+        Ok(()) => Ok(()),
+        Error(Oversize(..)) => Error(Oversize),
+        Error(Full) => Error(Full),
+        Error(Shut(_)) => Error(Full),
+    }
+}
