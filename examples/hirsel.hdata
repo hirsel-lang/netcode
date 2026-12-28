@@ -1,0 +1,52 @@
+pkg_v1.Package(
+    name: "local/kickback",
+    version: "0.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    build: Some(Build(root_limit: Some(536870912))),
+    program: Some(Program(grants: Some([Stdout, Tasks]))),
+    sources: [
+        ("court.hirsel", "court"),
+        ("flight.hirsel", "flight"),
+        ("hosted.hirsel", "hosted"),
+        ("messages.hirsel", "messages"),
+        ("peers.hirsel", "peers"),
+        ("rally.hirsel", "rally"),
+        ("main.hirsel", "main"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("netcode", Path(package: "hirsel.ai/netcode", major: 2, path: "..", authority: [])),
+        ("io", Path(package: "hirsel.ai/netcode_io", major: 2, path: "../io", authority: [Net, Clock, Tasks])),
+        ("rooms", Path(package: "hirsel.ai/netcode_session", major: 1, path: "../session", authority: [Secret])),
+        ("rb", Path(package: "hirsel.ai/netcode_rollback", major: 1, path: "../rollback", authority: [])),
+        (
+            "physics",
+            Published(
+                package: "hirsel.ai/physics",
+                major: 1,
+                root: "sha256:c16248efa23d34b423b49fc5eb42f1000b07ffde715819963eafa1c978ef654d",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/physics",
+                    rev: "80fee258e32352db426d74f1860bcc3c5af962da",
+                ),
+                authority: [],
+            ),
+        ),
+        (
+            "bitpack",
+            Published(
+                package: "hirsel.ai/bitpack",
+                major: 1,
+                root: "sha256:e6b28211153315640fa2714d25e006781507a5a3558fdad70bd1ad792d6a1ef4",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/bitpack",
+                    rev: "1f33848e7f2552d5308958957f74b801f6893886",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [],
+            ),
+        ),
+    ],
+)

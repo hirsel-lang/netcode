@@ -1,0 +1,102 @@
+pub type Update: key + codec + send + cross {
+    state: court.Court,
+    left: u8,
+    right: u8,
+}
+
+pub type Player: key + send + cross {
+    position_mm: i32,
+    queued: u8,
+}
+
+fn write_move(
+    mut w: bitpack.Writer,
+    value: u8,
+    _base: Option[u8],
+) -> Result[(), netcode.types.WireError] {
+    bitpack.write_u8(mut w, value)
+    Ok(())
+}
+
+fn read_move(mut r: bitpack.Reader, _base: Option[u8]) -> Result[u8, netcode.types.WireError] {
+    let value = bitpack.read_u8(mut r) ?=> |_| Truncated
+    if value > court.RETREAT {
+        return Error(InvalidValue)
+    }
+    Ok(value)
+}
+
+fn write_update(mut w: bitpack.Writer, value: Update) -> Result[(), netcode.types.WireError] {
+    let mut data: Bytes = list.new()
+    std.codec.encode(std.codec.of(), mut data, value) ?=> |_| Overflow
+    bitpack.write_u16(mut w, int.narrow(list.len(data)))
+    bitpack.write_bytes(mut w, data)
+    Ok(())
+}
+
+fn read_update(mut r: bitpack.Reader) -> Result[Update, netcode.types.WireError] {
+    let size = bitpack.read_u16(mut r) ?=> |_| Truncated
+    let data = bitpack.read_bytes_view(mut r, int.widen(size)) ?=> |_| Truncated
+    let update: Update = std.codec.decode(std.codec.of(), data) ?=> |_| InvalidValue
+    Ok(update)
+}
+
+fn player_bits(_value: Player, _base: Option[Player]) -> u64 {
+    40
+}
+
+fn write_player(
+    mut w: bitpack.Writer,
+    value: Player,
+    _base: Option[Player],
+) -> Result[(), netcode.types.WireError] {
+    bitpack.write_i32(mut w, value.position_mm)
+    bitpack.write_u8(mut w, value.queued)
+    Ok(())
+}
+
+fn read_player(
+    mut r: bitpack.Reader,
+    _base: Option[Player],
+) -> Result[Player, netcode.types.WireError] {
+    let position_mm = bitpack.read_i32(mut r) ?=> |_| Truncated
+    let queued = read_move(mut r, None)?
+    Ok(Player(position_mm, queued))
+}
+
+pub fn codec() -> netcode.generic.Codec[u8, Update, Player] {
+    netcode.generic.Codec(
+        empty_input: court.HOLD,
+        empty_entity: Player(position_mm: 0, queued: court.HOLD),
+        write_input: write_move,
+        read_input: read_move,
+        write_owner: write_update,
+        read_owner: read_update,
+        entity_bits: player_bits,
+        write_entity: write_player,
+        read_entity: read_player,
+    )
+}
+
+pub fn project(
+    c: court.Court,
+    plan: u8,
+    viewer: u16,
+    id: u16,
+) -> Option[netcode.generic.Projection[Player]] {
+    if id > 1 {
+        return None
+    }
+    let position_mm = if id == 0 {
+        c.left_mm
+    } else {
+        c.right_mm
+    }
+    let queued = if id == 1 && viewer == id {
+        plan
+    } else {
+        court.HOLD
+    }
+    let payload = Player(position_mm, queued)
+    Some(netcode.generic.Projection(payload, priority: 1, focus: None))
+}

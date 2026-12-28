@@ -1,0 +1,89 @@
+const MTU: u64 = 1200
+
+pub const FRESH_NS: u64 = 170000000
+
+pub const SLOW_NS: u64 = 200000000
+
+fn send(mut sock: UdpSocket, to: Addr, data: Bytes) waits {
+    let mut tx: List[UdpTx] = list.with_capacity(1)
+    assert(result.unwrap(io.udp.udp_send_one(mut sock, to, MTU, data, 0, 0, mut tx)) == 1)
+}
+
+fn receive(mut sock: UdpSocket, from: Addr, clock: Clock, deadline: u64) -> Bytes waits {
+    let mut data: Bytes = list.with_capacity(MTU)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    assert(result.unwrap(host.udp_recv(mut sock, mut data, mut packets, At(clock, deadline))) == 1)
+    let UdpPacket(peer, at, len, truncated, ..) = packets[0]
+    assert(peer == from && !truncated && at == 0 && len == list.len(data))
+    take data
+}
+
+pub fn deliver(tasks: Tasks, lost: Bytes, slow: Bytes, fresh: Bytes) -> (Bytes, Bytes) waits {
+    let (take world, clock) = std.sim.world.new(7, peers.stamp(1), 0)
+    let (
+        n,
+        take driver,
+    ) = std.sim.udp.start(
+        tasks,
+        std.sim.udp.defaults(),
+        std.sim.world.plan(7),
+        take world,
+        clock,
+        list.new(),
+        1048576,
+    )
+    let server = Addr(ip: V4(10, 0, 0, 1), port: 4000)
+    let client = Addr(ip: V4(10, 0, 0, 2), port: 4001)
+    let options = UdpOptions(
+        slots: 4,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let (take s, _) = result.unwrap(host.udp_bind(n, server, options))
+    let (take c, _) = result.unwrap(host.udp_bind(n, client, options))
+    let mut sender = take s
+    let mut receiver = take c
+
+    result.unwrap(std.sim.udp.link(n, server.ip, client.ip, Cut))
+    send(mut sender, client, lost)
+    let mut data: Bytes = list.with_capacity(MTU)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    let Error(
+        TimedOut,
+    ) = host.udp_recv(mut receiver, mut data, mut packets, At(clock, peers.stamp(2))) else {
+        fail("a snapshot crossed the cut")
+    }
+    let delayed = std.sim.udp.Impairment(
+        loss: 0,
+        delay_ns: 0,
+        jitter_ns: 0,
+        reorder: 1000000,
+        reorder_ns: SLOW_NS - peers.stamp(2),
+        duplicate: 0,
+    )
+    result.unwrap(std.sim.udp.link(n, server.ip, client.ip, Impaired(delayed)))
+    send(mut sender, client, slow)
+    let at = peers.stamp(int.narrow(rally.TURN))
+    host.sleep_until(clock, at)
+    let restored = std.sim.udp.Impairment(
+        loss: 0,
+        delay_ns: FRESH_NS - at,
+        jitter_ns: 0,
+        reorder: 0,
+        reorder_ns: 0,
+        duplicate: 0,
+    )
+    result.unwrap(std.sim.udp.link(n, server.ip, client.ip, Impaired(restored)))
+    send(mut sender, client, fresh)
+    let first = receive(mut receiver, server, clock, FRESH_NS + 1)
+    assert(first == fresh && host.mono_ns(clock) == FRESH_NS)
+    let second = receive(mut receiver, server, clock, SLOW_NS + 1)
+    assert(second == slow && host.mono_ns(clock) == SLOW_NS)
+    drop(take sender)
+    drop(take receiver)
+    result.unwrap(task.join(take driver))
+    (take first, take second)
+}

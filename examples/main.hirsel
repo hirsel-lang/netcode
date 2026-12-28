@@ -1,0 +1,105 @@
+fn submit_tick(
+    mut server: peers.Server,
+    mut left: peers.Peer,
+    mut right: peers.Peer,
+    mut prediction: rally.History,
+    before: court.Court,
+    tick: u64,
+) -> messages.Update {
+    server.server_tick = int.narrow(tick)
+    let (a, b) = rally.moves(tick)
+    let local = peers.submit(
+        mut server,
+        mut left,
+        a,
+        scoped fn(cmd: netcode.generic.GameInput[u8]) {
+            rally.advance(mut prediction, int.widen(cmd.tick), cmd.payload, court.RETREAT)
+        },
+    )
+    let remote = peers.submit(
+        mut server,
+        mut right,
+        b,
+        scoped fn(cmd: netcode.generic.GameInput[u8]) {
+            assert(int.widen(cmd.tick) == tick && cmd.payload == b)
+        },
+    )
+    messages.Update(state: court.step(before, local, remote), left: local, right: remote)
+}
+
+fn match_point(tasks: Tasks) -> court.Court waits {
+    let mut server = peers.server()
+    let mut left = peers.connect(mut server, 0)
+    let mut right = peers.connect(mut server, 1)
+    let mut prediction = rally.join(0, court.kickoff())
+    let first = submit_tick(mut server, mut left, mut right, mut prediction, court.kickoff(), 1)
+    let start = court.kickoff()
+    assert(first.state.left_mm > start.left_mm && first.state.right_mm < start.right_mm)
+    assert(first.state.velocity_mm_s > 0)
+    let lost = peers.send(mut server, mut left, first, court.STRIKE)
+    let second = submit_tick(mut server, mut left, mut right, mut prediction, first.state, 2)
+    let slow = peers.send(mut server, mut left, second, court.STRIKE)
+    let mut frame = second
+    for tick in 3u64 .. rally.TURN + 1 {
+        frame = submit_tick(mut server, mut left, mut right, mut prediction, frame.state, tick)
+    }
+    peers.hidden(frame)
+    assert(netcode.transport.server_checkpoint(mut server, 0))
+    let fresh = hosted.server_only(peers.send(mut server, mut left, frame, court.RETREAT))
+    let mut spectator = peers.connect(mut server, 2)
+    let checkpoint = peers.send(mut server, mut spectator, frame, court.RETREAT)
+    let joined = result.unwrap(peers.receive(mut spectator, checkpoint, 90000000))
+    assert(joined.tick == int.narrow(rally.TURN) && joined.owner.payload == frame)
+    let mut late = rally.join(int.widen(joined.tick), joined.owner.payload.state)
+
+    for tick in rally.TURN + 1 .. rally.HEAD + 1 {
+        frame = submit_tick(mut server, mut left, mut right, mut prediction, frame.state, tick)
+        rally.advance(mut late, tick, frame.left, frame.right)
+        rally.converged(late, tick, frame.state)
+    }
+    let (take current, take older) = flight.deliver(tasks, lost, slow, fresh)
+    let fresh_state = result.unwrap(peers.receive(mut left, current, flight.FRESH_NS))
+    assert(fresh_state.tick == joined.tick && fresh_state.owner.ack_input_tick == fresh_state.tick)
+    let update = fresh_state.owner.payload
+    rally.repair(
+        mut prediction,
+        int.widen(fresh_state.tick),
+        update.state,
+        update.left,
+        update.right,
+    )
+    let Error(InvalidValue) = peers.receive(mut left, older, flight.SLOW_NS) else {
+        fail("a packet from before the checkpoint was applied")
+    }
+    assert(left.client.last_server_tick == fresh_state.tick)
+    for tick in rally.TURN .. rally.HEAD + 1 {
+        assert(
+            option.unwrap(rb.rollback.state_at(prediction, tick))
+                == option.unwrap(rb.rollback.state_at(late, tick)),
+        )
+    }
+    rally.converged(prediction, rally.HEAD, frame.state)
+    assert(frame.state.winner == court.RIGHT)
+    let committed = result.unwrap(rb.rollback.confirm(mut prediction, rally.HEAD))
+    assert(
+        list.len(committed) == 1
+            && committed[0].phase == Confirmed
+            && committed[0].effect.value == court.RIGHT,
+    )
+    frame.state
+}
+
+pub fn main(out: Stdout, tasks: Tasks) -> Result[(), WriteError] waits {
+    let final = match_point(tasks)
+    stdout.write_line(
+        out,
+        "Kickback | UDP lost 1, delivered 5 before 2. Hidden moves gave identical opponent snapshots.",
+    )?
+    stdout.write_line(
+        out, "Replay | Left goal reverted. Server, corrected client and late join agree at tick \(rally.HEAD). Right wins at \(final.ball_mm) mm.",
+    )?
+    assert(hosted.run() == final)
+    stdout.write_line(
+        out, "Hosted | Missing input recovered. Host changed at tick \(rally.TURN). Server-only room refused peer authority.",
+    )
+}

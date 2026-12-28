@@ -1,0 +1,81 @@
+pub const TURN: u64 = 5
+
+pub const HEAD: u64 = 10
+
+pub type History = rb.rollback.History[court.Court, u8, u8, u8]
+
+pub fn moves(tick: u64) -> (u8, u8) {
+    let a = if tick == 1 {
+        court.STRIKE
+    } else {
+        court.RETREAT
+    }
+    let b = if tick <= TURN {
+        court.STRIKE
+    } else {
+        court.RETREAT
+    }
+    (a, b)
+}
+
+fn batch(tick: u64, a: u8, b: u8) -> rb.rollback.Batch[u8, u8] {
+    rb.rollback.Batch(tick, inputs: [a, b], decisions: list.new())
+}
+
+fn simulate(
+    run: rb.rollback.Run,
+    before: court.Court,
+    commands: rb.rollback.Batch[u8, u8],
+) -> rb.rollback.Output[court.Court, u8] {
+    assert(run.tick_hz == court.HZ)
+    let state = court.step(before, commands.inputs[0], commands.inputs[1])
+    let mut effects: List[rb.rollback.Effect[u8]] = list.new()
+    if state.winner != before.winner {
+        list.push(mut effects, rb.rollback.Effect(cause: 1, value: state.winner))
+    }
+    rb.rollback.Output(state, effects)
+}
+
+pub fn join(tick: u64, state: court.Court) -> History {
+    let run = rb.rollback.Run(
+        group: 1,
+        seed: 7,
+        rules_revision: 1,
+        content_revision: 1,
+        tick_hz: court.HZ,
+    )
+    result.unwrap(rb.rollback.start(run, 12, tick, state, simulate))
+}
+
+pub fn repair(mut h: History, tick: u64, state: court.Court, a: u8, b: u8) {
+    if tick != TURN || state.winner != 0 || state.velocity_mm_s >= 0 {
+        fail(
+            "No return at tick \(tick), winner \(state.winner), left \(state.left_mm), right \(state.right_mm), ball \(state.ball_mm) at \(state.velocity_mm_s) mm/s",
+        )
+    }
+    assert(rb.rollback.state(h).winner == court.LEFT)
+    let observed = batch(tick, a, b)
+    let frame: rb.rollback.Output[court.Court, u8] = rb.rollback.Output(state, effects: list.new())
+    let tiny = rb.rollback.Budget(max_steps: 1, max_bytes: 67108864)
+    let Error(StepLimit) = rb.rollback.reconcile(mut h, observed, frame, tiny) else {
+        fail("replay escaped its step limit")
+    }
+    assert(rb.rollback.tick(h) == HEAD && rb.rollback.state(h).winner == court.LEFT)
+    let limit = rb.rollback.Budget(max_steps: 50000000, max_bytes: 67108864)
+    let changes = result.unwrap(rb.rollback.reconcile(mut h, observed, frame, limit))
+    let mut undone = false
+    for change in changes {
+        if change.phase == Reverted && change.effect.value == court.LEFT {
+            undone = true
+        }
+    }
+    assert(undone && rb.rollback.tick(h) == HEAD)
+}
+
+pub fn advance(mut h: History, tick: u64, a: u8, b: u8) {
+    let _ = result.unwrap(rb.rollback.advance(mut h, batch(tick, a, b)))
+}
+
+pub fn converged(h: History, tick: u64, expected: court.Court) {
+    assert(rb.rollback.tick(h) == tick && rb.rollback.state(h) == expected)
+}

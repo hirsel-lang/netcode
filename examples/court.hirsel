@@ -1,0 +1,94 @@
+pub const HZ: u64 = 60
+
+pub const HOLD: u8 = 0
+
+pub const STRIKE: u8 = 1
+
+pub const RETREAT: u8 = 2
+
+pub const LEFT: u8 = 1
+
+pub const RIGHT: u8 = 2
+
+pub type Court: key + codec + send + cross {
+    left_mm: i32,
+    right_mm: i32,
+    ball_mm: i32,
+    velocity_mm_s: i32,
+    winner: u8,
+}
+
+pub fn kickoff() -> Court {
+    Court(left_mm: -750, right_mm: 1450, ball_mm: 0, velocity_mm_s: 0, winner: 0)
+}
+
+fn metres(mm: i32) -> f32 {
+    let x: f32 = float.from_int(mm)
+    x / 1000.0
+}
+
+fn millimetres(m: f32) -> i32 {
+    result.unwrap(float.to_int(float.round_even(m * 1000.0)))
+}
+
+fn sphere(mut world: physics.World, radius: f32, mm: i32, speed: f32) -> physics.body.BodyId {
+    let mut surface = physics.shape.default_material()
+    surface.restitution = 1.0
+    surface.friction = 0.0
+    let mut def = physics.body.default_body_def(Dynamic, physics.shape.make_sphere(radius, surface))
+    def.position = physics.math.v3(metres(mm), 0.0, 0.0)
+    def.linear_velocity = physics.math.v3(speed, 0.0, 0.0)
+    physics.create_body(mut world, def)
+}
+
+fn speed(command: u8) -> f32 {
+    if command == STRIKE {
+        6.0
+    } else if command == RETREAT {
+        -21.0
+    } else {
+        0.0
+    }
+}
+
+pub fn step(c: Court, left: u8, right: u8) -> Court {
+    if c.winner != 0 {
+        return c
+    }
+    let mut cfg = physics.default_world_config(1.0)
+    cfg.body_capacity = 3
+    cfg.contact_capacity = 4
+    cfg.character_capacity = 0
+    cfg.vehicle_capacity = 0
+    cfg.projectile_capacity = 0
+    cfg.solver.gravity = physics.math.VEC3_ZERO
+    cfg.solver.enable_sleep = false
+    cfg.solver.enable_warm_starting = false
+    let mut w = physics.new_world(cfg)
+    let a = sphere(mut w, 0.5, c.left_mm, speed(left))
+    let b = sphere(mut w, 0.5, c.right_mm, -speed(right))
+    let ball = sphere(mut w, 0.25, c.ball_mm, metres(c.velocity_mm_s))
+    let rate: f32 = float.from_int(HZ)
+    physics.step_world(mut w, 1.0 / rate)
+    let x = millimetres(physics.body.body_position(w.bodies, ball.index).x)
+    Court(
+        left_mm: millimetres(physics.body.body_position(w.bodies, a.index).x),
+        right_mm: millimetres(physics.body.body_position(w.bodies, b.index).x),
+        ball_mm: x,
+        velocity_mm_s: millimetres(physics.body.get_linear_velocity(w.bodies, ball).x),
+        winner: if x >= 1150 {
+            LEFT
+        } else if x <= -1150 {
+            RIGHT
+        } else {
+            0
+        },
+    )
+}
+
+pub fn encode(c: Court) -> Bytes {
+    let schema: std.codec.Codec[Court] = std.codec.of()
+    let mut data: Bytes = list.new()
+    result.unwrap(std.codec.encode(schema, mut data, c))
+    take data
+}

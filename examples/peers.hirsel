@@ -1,0 +1,217 @@
+pub type Server = netcode.transport.NetServer[u8, messages.Update, messages.Player]
+
+pub type Client = netcode.transport.NetClient[u8, messages.Update, messages.Player]
+
+pub type Peer {
+    id: u16,
+    client: Client,
+    up: packet.Sealer,
+    at_server: packet.Opener,
+    down: packet.Sealer,
+    at_client: packet.Opener,
+}
+
+pub type Snapshot {
+    tick: u32,
+    owner: netcode.generic.OwnerState[messages.Update],
+}
+
+fn config() -> netcode.types.NetConfig {
+    netcode.types.NetConfig(
+        max_entities: 3,
+        tick_hz: int.narrow(court.HZ),
+        max_datagram_bytes: 1200,
+        downlink_bps: 512000,
+        burst_cap_bytes: 2400,
+        ch0_budget_bytes: 192,
+        ch1_budget_bytes: 256,
+        focus_set_max: 1,
+        max_rewind_ms: 180,
+        max_age_ticks: 12,
+        ch1_queue_capacity: 1,
+        control_ring_capacity: 1,
+    )
+}
+
+fn address(id: u16) -> Addr {
+    Addr(ip: V4(10, 0, 0, 2), port: 4001 + id)
+}
+
+pub fn server() -> Server {
+    let viewers = netcode.types.ViewerSlice(start: 0, end: 3)
+    result.unwrap(netcode.transport.new_net_server(config(), viewers, 11, 12, messages.codec()))
+}
+
+pub fn connect(mut srv: Server, id: u16) -> Peer {
+    let token = "court-\(id)"
+    let (
+        take cs,
+        take co,
+        take ss,
+        take so,
+    ) = result.unwrap(netcode.wire.make_token_crypto_pair(string.as_bytes(token)))
+    netcode.transport.activate_peer(mut srv, id, id + 1, address(id))
+    Peer(
+        id,
+        client: netcode.transport.new_net_client(config(), id, id + 1, messages.codec()),
+        up: take cs,
+        at_server: take so,
+        down: take ss,
+        at_client: take co,
+    )
+}
+
+pub fn stamp(tick: u32) -> u64 {
+    int.widen(tick) * 1000000000u64 / court.HZ
+}
+
+pub fn submit(
+    mut srv: Server,
+    mut p: Peer,
+    command: u8,
+    predict: scoped fn(netcode.generic.GameInput[u8]),
+) -> u8 {
+    let now = stamp(srv.server_tick)
+    let (
+        seq,
+        _,
+    ) = result
+        .unwrap(netcode.transport.client_step_and_build_input(
+        mut p.client,
+        now,
+        command,
+        0,
+        0,
+        predict,
+    ))
+    let _ = result.unwrap(netcode.transport.client_seal_input(mut p.client, mut p.up, seq))
+    let i: u64 = int.widen(p.id)
+    let mut plain: Bytes = list.with_capacity(1200)
+    let (
+        hdr,
+        _,
+    ) = result
+        .unwrap(netcode.wire.open_packet(
+        p.at_server,
+        mut srv.peers[i].replay,
+        1200,
+        p.client.scratch.sealed,
+        b"",
+        mut plain,
+    ))
+    let n = result
+        .unwrap(netcode.transport.server_handle_input_payload(
+        mut srv,
+        p.id,
+        hdr,
+        address(p.id),
+        now,
+        plain,
+    ))
+    assert(n > 0)
+    let tick = srv.server_tick
+    let received = netcode.input.consume_server_tick(
+        mut srv.peers[i].input_ring,
+        tick,
+        fn(_last: u8) -> u8 {
+            court.HOLD
+        },
+    )
+    assert(!received.starved && received.cmd.tick == tick && received.cmd.payload == command)
+    received.cmd.payload
+}
+
+fn build(mut srv: Server, id: u16, frame: messages.Update, plan: u8) -> u32 {
+    let tick = srv.server_tick
+    let ack = if id < 2 {
+        tick
+    } else {
+        0u32
+    }
+    let own = netcode.generic.owner_state(ack, frame)
+    let (
+        seq,
+        len,
+        count,
+    ) = result
+        .unwrap(netcode.transport.server_build_snapshot_plain(
+        mut srv,
+        id,
+        stamp(tick),
+        own,
+        scoped fn(viewer: u16, entity: u16) -> Option[netcode.generic.Projection[messages.Player]] {
+            messages.project(frame.state, plan, viewer, entity)
+        },
+    ))
+    assert(len > 0 && count > 0)
+    seq
+}
+
+pub fn send(mut srv: Server, mut p: Peer, frame: messages.Update, plan: u8) -> Bytes {
+    let seq = build(mut srv, p.id, frame, plan)
+    let (
+        _,
+        sent,
+    ) = result.unwrap(netcode.transport.server_seal_snapshot(mut srv, mut p.down, p.id, seq))
+    let now = stamp(srv.server_tick)
+    let mut batch = netcode.datagram.new_batch(1, 1200)
+    result.unwrap(netcode.datagram.push(mut batch, srv.scratch.sealed, now, 1))
+    assert(netcode.transport.server_note_snapshot_sent(mut srv, sent, now))
+    let netcode.datagram.Batch(data: take data, ..) = take batch
+    take data
+}
+
+pub fn receive(mut p: Peer, data: Bytes, now: u64) -> Result[Snapshot, netcode.types.WireError] {
+    let mut plain: Bytes = list.with_capacity(1200)
+    let (
+        hdr,
+        _,
+    ) = result
+        .unwrap(netcode.wire.open_packet(
+        p.at_client,
+        mut p.client.replay,
+        1200,
+        data,
+        b"",
+        mut plain,
+    ))
+    assert(hdr.pkt_type == netcode.types.PKT_SNAPSHOT && hdr.conn_id == p.id + 1)
+    let mut accepted: Option[netcode.generic.OwnerState[messages.Update]] = None
+    let outcome = netcode.transport.client_handle_snapshot_payload(
+        mut p.client,
+        hdr.pkt_seq,
+        now,
+        plain,
+        scoped fn(
+            owner: netcode.generic.OwnerState[messages.Update],
+            _ring: netcode.input.ClientInputRing[u8],
+        ) {
+            accepted = Some(owner)
+        },
+    )
+    if let Error(why) = outcome {
+        assert(option.is_none(accepted))
+        return Error(why)
+    }
+    let (snap, _) = result.unwrap(outcome)
+    let opponent = p.client.baselines.entities[1]
+    assert(opponent.in_scope && opponent.latest_state.queued == court.HOLD)
+    let owner = option.unwrap(accepted)
+    assert(opponent.latest_state.position_mm == owner.payload.state.right_mm)
+    Ok(Snapshot(tick: snap.server_tick, owner))
+}
+
+fn projected(id: u16, frame: messages.Update, plan: u8) -> (Bytes, List[messages.Player]) {
+    let mut srv = server()
+    netcode.transport.activate_peer(mut srv, id, id + 1, address(id))
+    srv.server_tick = int.narrow(rally.TURN)
+    let _ = build(mut srv, id, frame, plan)
+    (clone(srv.scratch.plain), clone(srv.baselines.manifest_states))
+}
+
+pub fn hidden(frame: messages.Update) {
+    assert(projected(0, frame, court.STRIKE) == projected(0, frame, court.RETREAT))
+    let (take a, take history_a) = projected(1, frame, court.STRIKE)
+    let (take b, take history_b) = projected(1, frame, court.RETREAT)
+    assert(a != b && history_a != history_b)
+}
