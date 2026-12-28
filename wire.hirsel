@@ -1,6 +1,6 @@
 //! Wire framing, SipHash-2-4 stateless cookies, 256-slot replay window, and AEAD packets.
 
-fn map_bp_err(e: bitpack.Error) -> types.WireError noalloc {
+pub fn map_bp_err(take e: bitpack.Error) -> types.WireError noalloc {
     match e {
         Truncated => Truncated,
         Overflow => Overflow,
@@ -14,16 +14,8 @@ fn map_bp_err(e: bitpack.Error) -> types.WireError noalloc {
     }
 }
 
-fn m_u1(id: u16) -> bitpack.Model noalloc {
-    bitpack.model(int.widen(id), 1u64)
-}
-
 fn m_u2(id: u16) -> bitpack.Model noalloc {
     bitpack.model(int.widen(id), 3u64)
-}
-
-fn m_u3(id: u16) -> bitpack.Model noalloc {
-    bitpack.model(int.widen(id), 7u64)
 }
 
 fn m_u4(id: u16) -> bitpack.Model noalloc {
@@ -34,16 +26,8 @@ fn m_u5(id: u16) -> bitpack.Model noalloc {
     bitpack.model(int.widen(id), 31u64)
 }
 
-fn m_u7(id: u16) -> bitpack.Model noalloc {
-    bitpack.model(int.widen(id), 127u64)
-}
-
 fn m_u8(id: u16) -> bitpack.Model noalloc {
     bitpack.model(int.widen(id), 255u64)
-}
-
-fn m_u10(id: u16) -> bitpack.Model noalloc {
-    bitpack.model(int.widen(id), 1023u64)
 }
 
 fn m_u16(id: u16) -> bitpack.Model noalloc {
@@ -52,10 +36,6 @@ fn m_u16(id: u16) -> bitpack.Model noalloc {
 
 fn m_u32(id: u16) -> bitpack.Model noalloc {
     bitpack.model(int.widen(id), 4294967295u64)
-}
-
-fn m_u6(id: u16) -> bitpack.Model noalloc {
-    bitpack.model(int.widen(id), 63u64)
 }
 
 fn m_entity_id(max_entities: u64) -> bitpack.Model noalloc {
@@ -555,10 +535,11 @@ pub fn read_ack_header(
     Ok(types.AckHeader(ack: ack_seq, ack_bits, ack_hold_32us: hold))
 }
 
-pub fn write_input_bundle(
+pub fn write_input_bundle[I: plain + send + cross](
     mut w: bitpack.Writer,
     max_entities: u64,
-    b: types.InputBundle,
+    b: types.InputBundle[I],
+    encode: fn(mut bitpack.Writer, I, Option[I]) -> Result[(), types.WireError],
 ) -> Result[(), types.WireError] {
     let count: u64 = int.widen(b.cmd_count)
     let nacks: u64 = int.widen(b.nack_count)
@@ -578,127 +559,22 @@ pub fn write_input_bundle(
         }
         write_sym(mut w, nid, eid_m)?
     }
-    let c0 = b.cmds[0]
-    write_sym(mut w, int.widen(c0.yaw_q16), m_u16(types.MODEL_YAW_U16))?
-    write_sym_i32(mut w, int.widen(c0.pitch_q16), 16u32, m_u16(types.MODEL_PITCH_I16))?
-    write_sym_i32(
-        mut w,
-        int.widen(types.clamp_move_axis(c0.move_x)),
-        8u32,
-        m_u8(types.MODEL_MOVE_AXIS),
-    )?
-    write_sym_i32(
-        mut w,
-        int.widen(types.clamp_move_axis(c0.move_y)),
-        8u32,
-        m_u8(types.MODEL_MOVE_AXIS),
-    )?
-    write_sym(mut w, int.widen(c0.buttons), m_u16(types.MODEL_BUTTONS_U16))?
-    write_sym(mut w, int.widen(c0.weapon_slot), m_u8(types.MODEL_WEAPON_SLOT))?
-    let has_sub0 = c0.subtick_fire != 0u8
-    write_sym(
-        mut w,
-        if has_sub0 {
-            1u64
-        } else {
-            0u64
-        },
-        m_u1(types.MODEL_BOOL_FLAG),
-    )?
-    if has_sub0 {
-        write_sym(mut w, int.widen(c0.subtick_fire), m_u8(types.MODEL_SUBTICK_FIRE))?
-    }
-    let mut prev = c0
-    for i in 1u64 .. count {
-        let cur = b.cmds[i]
-        let same_all = cur.yaw_q16 == prev.yaw_q16
-            && cur.pitch_q16 == prev.pitch_q16
-            && cur.move_x == prev.move_x
-            && cur.move_y == prev.move_y
-            && cur.buttons == prev.buttons
-            && cur.weapon_slot == prev.weapon_slot
-            && cur.subtick_fire == prev.subtick_fire
-        if same_all {
-            write_sym(mut w, 1u64, m_u1(types.MODEL_BOOL_FLAG))?
-        } else {
-            write_sym(mut w, 0u64, m_u1(types.MODEL_BOOL_FLAG))?
-            let dyaw_u: u32 = int.widen(int.wrapping_sub(cur.yaw_q16, prev.yaw_q16))
-            let dyaw: i32 = int.truncate(dyaw_u)
-            let dyaw_signed: i32 = if dyaw > 32767i32 {
-                dyaw - 65536i32
-            } else {
-                dyaw
-            }
-            let cp: i32 = int.widen(cur.pitch_q16)
-            let pp: i32 = int.widen(prev.pitch_q16)
-            let dpitch: i32 = cp - pp
-            let mut m: u64 = 0u64
-            if dyaw_signed != 0i32 {
-                if dyaw_signed >= -127i32 && dyaw_signed <= 127i32 {
-                    m = m | 1u64
-                } else {
-                    m = m | 2u64
-                }
-            }
-            if dpitch != 0i32 {
-                if dpitch >= -127i32 && dpitch <= 127i32 {
-                    m = m | 4u64
-                } else {
-                    m = m | 8u64
-                }
-            }
-            if cur.move_x != prev.move_x || cur.move_y != prev.move_y {
-                m = m | 16u64
-            }
-            if cur.buttons != prev.buttons {
-                m = m | 32u64
-            }
-            if cur.weapon_slot != prev.weapon_slot || cur.subtick_fire != prev.subtick_fire {
-                m = m | 64u64
-            }
-            write_sym(mut w, m, m_u7(types.MODEL_CHANGE_MASK))?
-            if (m & 1u64) != 0u64 {
-                write_sym_i32(mut w, dyaw_signed, 8u32, m_u8(types.MODEL_YAW_DELTA_I8))?
-            } else if (m & 2u64) != 0u64 {
-                write_sym(mut w, int.widen(cur.yaw_q16), m_u16(types.MODEL_YAW_U16))?
-            }
-            if (m & 4u64) != 0u64 {
-                write_sym_i32(mut w, dpitch, 8u32, m_u8(types.MODEL_PITCH_DELTA_I8))?
-            } else if (m & 8u64) != 0u64 {
-                write_sym_i32(mut w, int.widen(cur.pitch_q16), 16u32, m_u16(types.MODEL_PITCH_I16))?
-            }
-            if (m & 16u64) != 0u64 {
-                write_sym_i32(
-                    mut w,
-                    int.widen(types.clamp_move_axis(cur.move_x)),
-                    8u32,
-                    m_u8(types.MODEL_MOVE_AXIS),
-                )?
-                write_sym_i32(
-                    mut w,
-                    int.widen(types.clamp_move_axis(cur.move_y)),
-                    8u32,
-                    m_u8(types.MODEL_MOVE_AXIS),
-                )?
-            }
-            if (m & 32u64) != 0u64 {
-                write_sym(mut w, int.widen(cur.buttons), m_u16(types.MODEL_BUTTONS_U16))?
-            }
-            if (m & 64u64) != 0u64 {
-                write_sym(mut w, int.widen(cur.weapon_slot), m_u8(types.MODEL_WEAPON_SLOT))?
-                write_sym(mut w, int.widen(cur.subtick_fire), m_u8(types.MODEL_SUBTICK_FIRE))?
-            }
-        }
-        prev = cur
+    let mut previous: Option[I] = None
+    for i in 0 .. count {
+        let value = b.cmds[i].payload
+        encode(mut w, value, previous)?
+        previous = Some(value)
     }
     Ok(())
 }
 
-pub fn read_input_bundle(
+pub fn read_input_bundle[I: plain + send + cross](
     mut r: bitpack.Reader,
     max_entities: u64,
-) -> Result[types.InputBundle, types.WireError] noalloc {
-    let mut b = types.empty_input_bundle()
+    empty: I,
+    decode: fn(mut bitpack.Reader, Option[I]) -> Result[I, types.WireError],
+) -> Result[types.InputBundle[I], types.WireError] {
+    let mut b = types.empty_input_bundle(empty)
     b.end_tick = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
     b.interp_tick_offset = int.truncate(read_sym(mut r, m_u8(types.MODEL_INTERP_OFFSET))?)
     b.interp_frac = int.truncate(read_sym(mut r, m_u8(types.MODEL_INTERP_FRAC))?)
@@ -717,471 +593,130 @@ pub fn read_input_bundle(
         }
         b.nack_ids[ni] = int.truncate(nid)
     }
-    let mut c0 = types.empty_input_cmd(b.end_tick)
-    c0.yaw_q16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_U16))?)
-    c0.pitch_q16 = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_PITCH_I16))?)
-    c0
-        .move_x = types
-        .clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
-    c0
-        .move_y = types
-        .clamp_move_axis(int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?))
-    c0.buttons = int.truncate(read_sym(mut r, m_u16(types.MODEL_BUTTONS_U16))?)
-    c0.weapon_slot = int.truncate(read_sym(mut r, m_u8(types.MODEL_WEAPON_SLOT))?)
-    if read_sym(mut r, m_u1(types.MODEL_BOOL_FLAG))? != 0u64 {
-        c0.subtick_fire = int.truncate(read_sym(mut r, m_u8(types.MODEL_SUBTICK_FIRE))?)
-    }
-    b.cmds[0] = c0
-    let count: u64 = int.widen(b.cmd_count)
-    let mut prev = c0
-    for i in 1u64 .. count {
-        let mut cur = prev
-        let off: u32 = int.truncate(i)
-        cur.tick = int.wrapping_sub(b.end_tick, off)
-        let same_flag = read_sym(mut r, m_u1(types.MODEL_BOOL_FLAG))?
-        if same_flag == 0u64 {
-            let m = read_sym(mut r, m_u7(types.MODEL_CHANGE_MASK))?
-            if (m & 1u64) != 0u64 {
-                let d = read_sym_i32(mut r, 8u32, m_u8(types.MODEL_YAW_DELTA_I8))?
-                cur.yaw_q16 = int.wrapping_add(prev.yaw_q16, int.truncate(d))
-            } else if (m & 2u64) != 0u64 {
-                cur.yaw_q16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_U16))?)
-            }
-            if (m & 4u64) != 0u64 {
-                let d = read_sym_i32(mut r, 8u32, m_u8(types.MODEL_PITCH_DELTA_I8))?
-                let pp: i32 = int.widen(prev.pitch_q16)
-                cur.pitch_q16 = int.truncate(pp + d)
-            } else if (m & 8u64) != 0u64 {
-                cur
-                    .pitch_q16 = int.truncate(
-                    read_sym_i32(mut r, 16u32, m_u16(types.MODEL_PITCH_I16))?,
-                )
-            }
-            if (m & 16u64) != 0u64 {
-                cur
-                    .move_x = types
-                    .clamp_move_axis(int.truncate(
-                    read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?,
-                ))
-                cur
-                    .move_y = types
-                    .clamp_move_axis(int.truncate(
-                    read_sym_i32(mut r, 8u32, m_u8(types.MODEL_MOVE_AXIS))?,
-                ))
-            }
-            if (m & 32u64) != 0u64 {
-                cur.buttons = int.truncate(read_sym(mut r, m_u16(types.MODEL_BUTTONS_U16))?)
-            }
-            if (m & 64u64) != 0u64 {
-                cur.weapon_slot = int.truncate(read_sym(mut r, m_u8(types.MODEL_WEAPON_SLOT))?)
-                cur.subtick_fire = int.truncate(read_sym(mut r, m_u8(types.MODEL_SUBTICK_FIRE))?)
-            }
-        }
-        b.cmds[i] = cur
-        prev = cur
+    let mut previous: Option[I] = None
+    for i in 0 .. count_m1 + 1 {
+        let value = decode(mut r, previous)?
+        b.cmds[i] = generic.game_input(int.wrapping_sub(b.end_tick, int.truncate(i)), value)
+        previous = Some(value)
     }
     Ok(b)
 }
 
-pub fn write_own_player_state(
-    mut w: bitpack.Writer,
-    own: types.OwnPlayerState,
-) -> Result[(), types.WireError] {
-    write_sym(mut w, int.widen(own.ack_input_tick), m_u32(types.MODEL_TICK_U32))?
-    write_sym_i32(mut w, own.pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-    write_sym_i32(mut w, own.pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-    write_sym_i32(mut w, own.pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-    write_sym_i32(mut w, int.widen(own.vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-    write_sym_i32(mut w, int.widen(own.vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-    write_sym_i32(mut w, int.widen(own.vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-    write_sym(mut w, int.widen(own.stance_flags), m_u16(types.MODEL_OWN_FLAGS))?
-    let veh_id = own.vehicle_id & 1023u16
-    write_sym(mut w, int.widen(veh_id), m_u10(types.MODEL_VEHICLE_SEAT))?
-    write_sym(mut w, int.widen(own.seat_idx & 15u8), m_u4(types.MODEL_VEHICLE_SEAT))?
-    write_sym(mut w, int.widen(own.health), m_u8(types.MODEL_ANIM_STANCE_HEALTH))?
-    write_sym(mut w, int.widen(own.ammo & 1023u16), m_u10(types.MODEL_AMMO_COOLDOWN))?
-    write_sym(mut w, int.widen(own.fire_cooldown_ticks & 63u8), m_u6(types.MODEL_AMMO_COOLDOWN))?
-    write_sym(mut w, int.widen(own.teleport_seq), m_u8(types.MODEL_OWN_FLAGS))?
-    if veh_id != 0u16 {
-        write_sym_i32(mut w, own.veh_pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        write_sym_i32(mut w, own.veh_pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        write_sym_i32(mut w, own.veh_pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        write_sym_i32(mut w, int.widen(own.veh_vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-        write_sym_i32(mut w, int.widen(own.veh_vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-        write_sym_i32(mut w, int.widen(own.veh_vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-        write_sym(mut w, int.widen(own.veh_yaw_q16), m_u16(types.MODEL_YAW_U16))?
-    }
-    Ok(())
+pub fn removal_record_bits(max_entities: u64) -> u64 noalloc {
+    int.widen(bitpack.model_width(m_entity_id(max_entities))) + 2u64
 }
 
-pub fn read_own_player_state(
-    mut r: bitpack.Reader,
-) -> Result[types.OwnPlayerState, types.WireError] noalloc {
-    let mut own = types.empty_own_player_state()
-    own.ack_input_tick = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
-    own.pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-    own.pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-    own.pos_z_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-    own.vel_x_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-    own.vel_y_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-    own.vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-    own.stance_flags = int.truncate(read_sym(mut r, m_u16(types.MODEL_OWN_FLAGS))?)
-    own.vehicle_id = int.truncate(read_sym(mut r, m_u10(types.MODEL_VEHICLE_SEAT))?)
-    own.seat_idx = int.truncate(read_sym(mut r, m_u4(types.MODEL_VEHICLE_SEAT))?)
-    own.health = int.truncate(read_sym(mut r, m_u8(types.MODEL_ANIM_STANCE_HEALTH))?)
-    own.ammo = int.truncate(read_sym(mut r, m_u10(types.MODEL_AMMO_COOLDOWN))?)
-    own.fire_cooldown_ticks = int.truncate(read_sym(mut r, m_u6(types.MODEL_AMMO_COOLDOWN))?)
-    own.teleport_seq = int.truncate(read_sym(mut r, m_u8(types.MODEL_OWN_FLAGS))?)
-    if own.vehicle_id != 0u16 {
-        own.veh_pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        own.veh_pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        own.veh_pos_z_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        own.veh_vel_x_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-        own.veh_vel_y_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-        own.veh_vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-        own.veh_yaw_q16 = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_U16))?)
-    }
-    Ok(own)
-}
-
-/// Write one entity record. `life` is written only for `DELTA_FULL_STATE`, as one wrapping
-/// byte: the client misreads a new lifetime as the same one only after missing a multiple of
-/// 256 consecutive lifetimes of one id, and a full record already spends over 100 bits.
-pub fn write_entity_record(
+pub fn write_removal(
     mut w: bitpack.Writer,
     max_entities: u64,
     entity_id: u16,
-    delta_mode: u8,
-    base_tick_tag: u8,
-    life: u8,
-    cur: types.NetEntityState,
-    base: types.NetEntityState,
 ) -> Result[(), types.WireError] {
-    let _ = write_entity_record_if_fits(
-        mut w,
-        max_entities,
-        entity_id,
-        delta_mode,
-        base_tick_tag,
-        life,
-        cur,
-        base,
-        int.U64_MAX,
-    )?
-    Ok(())
-}
-
-/// Count the fixed-width fields while selecting them. A skipped record leaves the writer untouched.
-pkg fn write_entity_record_if_fits(
-    mut w: bitpack.Writer,
-    max_entities: u64,
-    entity_id: u16,
-    delta_mode: u8,
-    base_tick_tag: u8,
-    life: u8,
-    cur: types.NetEntityState,
-    base: types.NetEntityState,
-    remaining_bits: u64,
-) -> Result[bool, types.WireError] {
-    let eid64: u64 = int.widen(entity_id)
-    if eid64 >= max_entities || delta_mode > 3u8 {
+    if int.widen(entity_id) >= max_entities {
         return Error(InvalidValue)
     }
-    let id_model = m_entity_id(max_entities)
-    let id_bits: u64 = int.widen(bitpack.model_width(id_model))
-    let header_bits = id_bits + 2u64
-    if delta_mode == types.DELTA_REMOVE {
-        if header_bits > remaining_bits {
-            return Ok(false)
-        }
-        write_sym(mut w, eid64, id_model)?
-        write_sym(mut w, int.widen(delta_mode), m_u2(types.MODEL_DELTA_MODE))?
-        return Ok(true)
+    write_sym(mut w, int.widen(entity_id), m_entity_id(max_entities))?
+    write_sym(mut w, int.widen(types.DELTA_REMOVE), m_u2(types.MODEL_DELTA_MODE))
+}
+
+/// Delta lengths allow a receiver missing one baseline to skip exactly that payload.
+pub fn write_entity_record[E: plain + send + cross](
+    mut w: bitpack.Writer,
+    max_entities: u64,
+    entity_id: u16,
+    mode: u8,
+    tag: u8,
+    state: E,
+    base: Option[E],
+    remaining: u64,
+    measure: fn(E, Option[E]) -> u64,
+    encode: fn(mut bitpack.Writer, E, Option[E]) -> Result[(), types.WireError],
+) -> Result[bool, types.WireError] {
+    let full = mode == types.DELTA_FULL_STATE
+    if mode > types.DELTA_FOCUS_FROM_ACKED
+        || mode == types.DELTA_REMOVE
+        || full != option.is_none(base)
+        || int.widen(entity_id) >= max_entities {
+        return Error(InvalidValue)
     }
-    if delta_mode == types.DELTA_FULL_STATE {
-        let mut bits = header_bits + 8u64 + 96u64 + 3u64 + 32u64
-        let mut flags = 0u64
-        if cur.vel_x_cms != 0i16 || cur.vel_y_cms != 0i16 || cur.vel_z_cms != 0i16 {
-            flags = flags | 1u64
-            bits += 48u64
-        }
-        if cur.vehicle_seat != 0u16 {
-            flags = flags | 2u64
-            bits += 16u64
-        }
-        if cur.event_seq_type != 0u16 {
-            flags = flags | 4u64
-            bits += 16u64
-        }
-        if bits > remaining_bits {
-            return Ok(false)
-        }
-        write_sym(mut w, eid64, id_model)?
-        write_sym(mut w, int.widen(delta_mode), m_u2(types.MODEL_DELTA_MODE))?
-        write_sym(mut w, int.widen(life), m_u8(types.MODEL_LIFE_GEN))?
-        write_sym_i32(mut w, cur.pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        write_sym_i32(mut w, cur.pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        write_sym_i32(mut w, cur.pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        write_sym(mut w, flags, m_u3(types.MODEL_ENTITY_MASK))?
-        if (flags & 1u64) != 0u64 {
-            write_sym_i32(mut w, int.widen(cur.vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-            write_sym_i32(mut w, int.widen(cur.vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-            write_sym_i32(mut w, int.widen(cur.vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-        }
-        write_sym(mut w, int.widen(cur.yaw_pitch), m_u16(types.MODEL_YAW_PITCH_PACKED))?
-        write_sym(mut w, int.widen(cur.anim_stance_health), m_u16(types.MODEL_ANIM_STANCE_HEALTH))?
-        if (flags & 2u64) != 0u64 {
-            write_sym(mut w, int.widen(cur.vehicle_seat), m_u16(types.MODEL_VEHICLE_SEAT))?
-        }
-        if (flags & 4u64) != 0u64 {
-            write_sym(mut w, int.widen(cur.event_seq_type), m_u16(types.MODEL_EVENT_SEQ_TYPE))?
-        }
-        return Ok(true)
+    let bits = measure(state, base)
+    let extra: u64 = if full {
+        0
+    } else if bits < 127 {
+        7
+    } else {
+        23
     }
-    let mut bits = header_bits + 8u64 + 7u64
-    let cx64: i64 = int.widen(cur.pos_x_mm)
-    let bx64: i64 = int.widen(base.pos_x_mm)
-    let cy64: i64 = int.widen(cur.pos_y_mm)
-    let by64: i64 = int.widen(base.pos_y_mm)
-    let cz64: i64 = int.widen(cur.pos_z_mm)
-    let bz64: i64 = int.widen(base.pos_z_mm)
-    let dx: i64 = cx64 - bx64
-    let dy: i64 = cy64 - by64
-    let dz: i64 = cz64 - bz64
-    let pos_changed = dx != 0i64 || dy != 0i64 || dz != 0i64
-    let pos_small = dx >= -32767i64
-        && dx <= 32767i64
-        && dy >= -32767i64
-        && dy <= 32767i64
-        && dz >= -32767i64
-        && dz <= 32767i64
-    let mut mask: u64 = 0u64
-    if pos_changed {
-        if bits + 48u64 > remaining_bits {
-            return Ok(false)
-        }
-        if pos_small {
-            mask = mask | 1u64
-            bits += 48u64
-        } else {
-            mask = mask | 2u64
-            bits += 96u64
-        }
-    }
-    if cur.vel_x_cms != base.vel_x_cms
-        || cur.vel_y_cms != base.vel_y_cms
-        || cur.vel_z_cms != base.vel_z_cms {
-        mask = mask | 4u64
-        bits += 48u64
-    }
-    if cur.yaw_pitch != base.yaw_pitch {
-        mask = mask | 8u64
-        bits += 16u64
-    }
-    if cur.anim_stance_health != base.anim_stance_health {
-        mask = mask | 16u64
-        bits += 16u64
-    }
-    if cur.vehicle_seat != base.vehicle_seat {
-        mask = mask | 32u64
-        bits += 16u64
-    }
-    if cur.event_seq_type != base.event_seq_type {
-        mask = mask | 64u64
-        bits += 16u64
-    }
-    if bits > remaining_bits {
+    let prefix = removal_record_bits(max_entities) + 8 + extra
+    if prefix > remaining || bits > remaining - prefix || (!full && bits > 65535) {
         return Ok(false)
     }
-    write_sym(mut w, eid64, id_model)?
-    write_sym(mut w, int.widen(delta_mode), m_u2(types.MODEL_DELTA_MODE))?
-    write_sym(mut w, int.widen(base_tick_tag), m_u8(types.MODEL_BASE_TICK_TAG))?
-    write_sym(mut w, mask, m_u7(types.MODEL_ENTITY_MASK))?
-    if (mask & 1u64) != 0u64 {
-        write_sym_i32(mut w, int.truncate(dx), 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
-        write_sym_i32(mut w, int.truncate(dy), 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
-        write_sym_i32(mut w, int.truncate(dz), 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
-    } else if (mask & 2u64) != 0u64 {
-        write_sym_i32(mut w, cur.pos_x_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        write_sym_i32(mut w, cur.pos_y_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        write_sym_i32(mut w, cur.pos_z_mm, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    write_sym(mut w, int.widen(entity_id), m_entity_id(max_entities))?
+    write_sym(mut w, int.widen(mode), m_u2(types.MODEL_DELTA_MODE))?
+    bitpack.write_u8(mut w, tag)
+    if !full {
+        bitpack.write_bits(mut w, int.narrow(order.min(127u64, bits)), 7) ?=> map_bp_err
+        if bits >= 127 {
+            bitpack.write_u16(mut w, int.narrow(bits))
+        }
     }
-    if (mask & 4u64) != 0u64 {
-        write_sym_i32(mut w, int.widen(cur.vel_x_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-        write_sym_i32(mut w, int.widen(cur.vel_y_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-        write_sym_i32(mut w, int.widen(cur.vel_z_cms), 16u32, m_u16(types.MODEL_VEL_I16))?
-    }
-    if (mask & 8u64) != 0u64 {
-        write_sym(mut w, int.widen(cur.yaw_pitch), m_u16(types.MODEL_YAW_PITCH_PACKED))?
-    }
-    if (mask & 16u64) != 0u64 {
-        write_sym(mut w, int.widen(cur.anim_stance_health), m_u16(types.MODEL_ANIM_STANCE_HEALTH))?
-    }
-    if (mask & 32u64) != 0u64 {
-        write_sym(mut w, int.widen(cur.vehicle_seat), m_u16(types.MODEL_VEHICLE_SEAT))?
-    }
-    if (mask & 64u64) != 0u64 {
-        write_sym(mut w, int.widen(cur.event_seq_type), m_u16(types.MODEL_EVENT_SEQ_TYPE))?
+    let start = bitpack.bits_written(w)
+    encode(mut w, state, base)?
+    if bitpack.bits_written(w) != start + bits {
+        return Error(InvalidValue)
     }
     Ok(true)
 }
 
-/// Fewest bits any non-removal entity record takes: id, mode, base tag, and an empty change
-/// mask (an unchanged delta).
-pub fn min_entity_record_bits(max_entities: u64) -> u64 noalloc {
-    let id_bits: u64 = int.widen(bitpack.model_width(m_entity_id(max_entities)))
-    let mode_bits: u64 = int.widen(bitpack.model_width(m_u2(types.MODEL_DELTA_MODE)))
-    let tag_bits: u64 = int.widen(bitpack.model_width(m_u8(types.MODEL_BASE_TICK_TAG)))
-    let mask_bits: u64 = int.widen(bitpack.model_width(m_u7(types.MODEL_ENTITY_MASK)))
-    id_bits + mode_bits + tag_bits + mask_bits
-}
-
-/// Bits a `DELTA_REMOVE` record takes: id and mode.
-pub fn removal_record_bits(max_entities: u64) -> u64 noalloc {
-    let id_bits: u64 = int.widen(bitpack.model_width(m_entity_id(max_entities)))
-    let mode_bits: u64 = int.widen(bitpack.model_width(m_u2(types.MODEL_DELTA_MODE)))
-    id_bits + mode_bits
-}
-
-/// Read the transmitted fields only. For a relative position the three coordinates still
-/// hold signed offsets until all records have passed validation.
-pkg fn read_entity_fields(
+pub fn read_entity_record[E: plain + send + cross](
     mut r: bitpack.Reader,
-    max_entities: u64,
-) -> Result[(types.SnapshotEntityRecord, u64), types.WireError] noalloc {
-    let eid64 = read_sym(mut r, m_entity_id(max_entities))?
-    if eid64 >= max_entities {
+    baselines: baseline.ClientBaselines[E],
+    new_checkpoint: bool,
+    decode: fn(mut bitpack.Reader, Option[E]) -> Result[E, types.WireError],
+) -> Result[types.SnapshotEntityRecord[E], types.WireError] {
+    let id = read_sym(mut r, m_entity_id(baselines.max_entities))?
+    if id >= baselines.max_entities || id > 65535 {
         return Error(InvalidValue)
     }
-    let entity_id: u16 = int.truncate(eid64)
+    let entity_id: u16 = int.narrow(id)
     let delta_mode: u8 = int.truncate(read_sym(mut r, m_u2(types.MODEL_DELTA_MODE))?)
     if delta_mode == types.DELTA_REMOVE {
-        return Ok((
-            types.SnapshotEntityRecord(
-                entity_id,
-                delta_mode,
-                base_tick_tag: 0u8,
-                life: 0u8,
-                state: types.empty_entity_state(),
-            ),
-            0u64,
-        ))
+        return Ok(types.SnapshotEntityRecord(entity_id, delta_mode, life: 0, state: None))
     }
+    let tag = bitpack.read_u8(mut r) ?=> map_bp_err
     if delta_mode == types.DELTA_FULL_STATE {
-        let life: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_LIFE_GEN))?)
-        let mut st = types.empty_entity_state()
-        st.pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        st.pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        st.pos_z_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        let flags = read_sym(mut r, m_u3(types.MODEL_ENTITY_MASK))?
-        if (flags & 1u64) != 0u64 {
-            st.vel_x_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-            st.vel_y_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-            st.vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
+        let value = decode(mut r, None)?
+        return Ok(types.SnapshotEntityRecord(entity_id, delta_mode, life: tag, state: Some(value)))
+    }
+    let small = bitpack.read_bits(mut r, 7) ?=> map_bp_err
+    let bits: u64 = if small == 127 {
+        int.widen(bitpack.read_u16(mut r) ?=> map_bp_err)
+    } else {
+        int.widen(small)
+    }
+    let start = bitpack.bits_read(r)
+    if bits > bitpack.bits_remaining(r) {
+        return Error(Truncated)
+    }
+    let base = if new_checkpoint {
+        None
+    } else {
+        baseline.find_client_baseline(baselines, entity_id, tag)
+    }
+    let state = if option.is_some(base) {
+        Some(decode(mut r, base)?)
+    } else {
+        let mut left = bits
+        while left > 0 {
+            let width = order.min(left, 64u64)
+            let _ = bitpack.read_bits64(mut r, int.narrow(width)) ?=> map_bp_err
+            left -= width
         }
-        st.yaw_pitch = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_PITCH_PACKED))?)
-        st
-            .anim_stance_health = int.truncate(
-            read_sym(mut r, m_u16(types.MODEL_ANIM_STANCE_HEALTH))?,
-        )
-        if (flags & 2u64) != 0u64 {
-            st.vehicle_seat = int.truncate(read_sym(mut r, m_u16(types.MODEL_VEHICLE_SEAT))?)
-        }
-        if (flags & 4u64) != 0u64 {
-            st.event_seq_type = int.truncate(read_sym(mut r, m_u16(types.MODEL_EVENT_SEQ_TYPE))?)
-        }
-        return Ok((
-            types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag: 0u8, life, state: st),
-            0u64,
-        ))
+        None
     }
-    let base_tick_tag: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_BASE_TICK_TAG))?)
-    let mut st = types.empty_entity_state()
-    let mask = read_sym(mut r, m_u7(types.MODEL_ENTITY_MASK))?
-    if (mask & 1u64) != 0u64 {
-        st.pos_x_mm = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
-        st.pos_y_mm = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
-        st.pos_z_mm = read_sym_i32(mut r, 16u32, m_u16(types.MODEL_POS_DELTA_I16))?
-    } else if (mask & 2u64) != 0u64 {
-        st.pos_x_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        st.pos_y_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
-        st.pos_z_mm = read_sym_i32(mut r, 32u32, m_u32(types.MODEL_POS_ABS_I32))?
+    if bitpack.bits_read(r) != start + bits {
+        return Error(InvalidValue)
     }
-    if (mask & 4u64) != 0u64 {
-        st.vel_x_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-        st.vel_y_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-        st.vel_z_cms = int.truncate(read_sym_i32(mut r, 16u32, m_u16(types.MODEL_VEL_I16))?)
-    }
-    if (mask & 8u64) != 0u64 {
-        st.yaw_pitch = int.truncate(read_sym(mut r, m_u16(types.MODEL_YAW_PITCH_PACKED))?)
-    }
-    if (mask & 16u64) != 0u64 {
-        st
-            .anim_stance_health = int.truncate(
-            read_sym(mut r, m_u16(types.MODEL_ANIM_STANCE_HEALTH))?,
-        )
-    }
-    if (mask & 32u64) != 0u64 {
-        st.vehicle_seat = int.truncate(read_sym(mut r, m_u16(types.MODEL_VEHICLE_SEAT))?)
-    }
-    if (mask & 64u64) != 0u64 {
-        st.event_seq_type = int.truncate(read_sym(mut r, m_u16(types.MODEL_EVENT_SEQ_TYPE))?)
-    }
-    Ok((
-        types.SnapshotEntityRecord(entity_id, delta_mode, base_tick_tag, life: 0u8, state: st),
-        mask,
-    ))
-}
-
-pkg fn resolve_entity_record(
-    fields: types.SnapshotEntityRecord,
-    mask: u64,
-    baselines: baseline.ClientBaselines,
-) -> (types.SnapshotEntityRecord, bool) noalloc {
-    if fields.delta_mode == types.DELTA_REMOVE || fields.delta_mode == types.DELTA_FULL_STATE {
-        return (fields, true)
-    }
-    let Some(
-        base,
-    ) = baseline.find_client_baseline(baselines, fields.entity_id, fields.base_tick_tag) else {
-        return (fields, false)
-    }
-    let mut rec = fields
-    if (mask & 1u64) != 0u64 {
-        rec.state.pos_x_mm = int.wrapping_add(base.pos_x_mm, fields.state.pos_x_mm)
-        rec.state.pos_y_mm = int.wrapping_add(base.pos_y_mm, fields.state.pos_y_mm)
-        rec.state.pos_z_mm = int.wrapping_add(base.pos_z_mm, fields.state.pos_z_mm)
-    } else if (mask & 2u64) == 0u64 {
-        rec.state.pos_x_mm = base.pos_x_mm
-        rec.state.pos_y_mm = base.pos_y_mm
-        rec.state.pos_z_mm = base.pos_z_mm
-    }
-    if (mask & 4u64) == 0u64 {
-        rec.state.vel_x_cms = base.vel_x_cms
-        rec.state.vel_y_cms = base.vel_y_cms
-        rec.state.vel_z_cms = base.vel_z_cms
-    }
-    if (mask & 8u64) == 0u64 {
-        rec.state.yaw_pitch = base.yaw_pitch
-    }
-    if (mask & 16u64) == 0u64 {
-        rec.state.anim_stance_health = base.anim_stance_health
-    }
-    if (mask & 32u64) == 0u64 {
-        rec.state.vehicle_seat = base.vehicle_seat
-    }
-    if (mask & 64u64) == 0u64 {
-        rec.state.event_seq_type = base.event_seq_type
-    }
-    (rec, true)
-}
-
-pub fn read_entity_record(
-    mut r: bitpack.Reader,
-    baselines: baseline.ClientBaselines,
-) -> Result[(types.SnapshotEntityRecord, bool), types.WireError] noalloc {
-    let (fields, mask) = read_entity_fields(mut r, baselines.max_entities)?
-    Ok(resolve_entity_record(fields, mask, baselines))
+    Ok(types.SnapshotEntityRecord(entity_id, delta_mode, life: 0, state))
 }
 
 pub fn write_control_event(
@@ -1253,9 +788,10 @@ pub fn write_snapshot_header(
     hdr: types.SnapshotHeader,
 ) -> Result[(), types.WireError] {
     write_sym(mut w, int.widen(hdr.server_tick), m_u32(types.MODEL_TICK_U32))?
+    bitpack.write_u32(mut w, hdr.checkpoint)
     write_sym_i32(mut w, int.widen(hdr.input_queue_q4), 8u32, m_u8(types.MODEL_QUEUE_Q4))?
     write_sym(mut w, int.widen(hdr.input_starved_bits & 31u8), m_u5(types.MODEL_STARVED_BITS))?
-    write_sym(mut w, int.widen(hdr.duel_count), m_u8(types.MODEL_DUEL_RANK))?
+    write_sym(mut w, int.widen(hdr.focus_count), m_u8(types.MODEL_FOCUS_RANK))?
     write_sym(mut w, int.widen(hdr.entity_count), m_u8(types.MODEL_CH_COUNT))
 }
 
@@ -1282,15 +818,17 @@ pub fn read_snapshot_header(
     mut r: bitpack.Reader,
 ) -> Result[types.SnapshotHeader, types.WireError] noalloc {
     let server_tick: u32 = int.truncate(read_sym(mut r, m_u32(types.MODEL_TICK_U32))?)
+    let checkpoint = bitpack.read_u32(mut r) ?=> map_bp_err
     let input_queue_q4: i8 = int.truncate(read_sym_i32(mut r, 8u32, m_u8(types.MODEL_QUEUE_Q4))?)
     let input_starved_bits: u8 = int.truncate(read_sym(mut r, m_u5(types.MODEL_STARVED_BITS))?)
-    let duel_count: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_DUEL_RANK))?)
+    let focus_count: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_FOCUS_RANK))?)
     let entity_count: u8 = int.truncate(read_sym(mut r, m_u8(types.MODEL_CH_COUNT))?)
     Ok(types.SnapshotHeader(
         server_tick,
+        checkpoint,
         input_queue_q4,
         input_starved_bits,
-        duel_count,
+        focus_count,
         entity_count,
     ))
 }

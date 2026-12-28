@@ -47,7 +47,7 @@ fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
     for i in 0u64 .. n {
         let mut e = netcode.fow.empty_fow_entity()
         e.entity_id = int.truncate(i)
-        e.team = int.truncate(i % 3u64)
+        e.shared_visibility = Some(int.truncate(i % 3u64))
         e.active = std.rand.below(mut pcg, 8u64) != 0u64
         let px: i64 = int.truncate(std.rand.below(mut pcg, 200u64))
         let pz: i64 = int.truncate(std.rand.below(mut pcg, 200u64))

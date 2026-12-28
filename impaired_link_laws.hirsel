@@ -67,45 +67,27 @@ fn link_present(e: u64, age: u32) -> bool {
     e != 5u64 || age % 240u32 < 180u32
 }
 
-/// The state of entity `e` at `age` ticks after the session's first tick. Every field moves,
-/// and every third entity jumps 500 m each 64 ticks, past the range of a position delta.
-fn link_state(e: u64, age: u32) -> types.NetEntityState {
+/// Every third entity periodically exceeds the short delta range.
+fn link_state(e: u64, age: u32) -> i32 {
     let id: i32 = int.truncate(e)
     let t: i32 = int.truncate(age)
-    let mut st = types.empty_entity_state()
-    st.pos_x_mm = id * 9000i32 + t * 37i32
-    if e % 3u64 == 0u64 {
-        st.pos_x_mm += ((t >> 6i32) & 3i32) * 500000i32
+    let jump = if e % 3 == 0 {
+        ((t >> 6) & 3) * 500000
+    } else {
+        0i32
     }
-    st.pos_y_mm = t * 3i32 - id
-    st.pos_z_mm = id * 700i32 - t * 11i32
-    st.vel_x_cms = int.truncate(t & 1023i32)
-    st.yaw_pitch = int.truncate(age * 97u32)
-    st.anim_stance_health = int.truncate(age >> 3u32)
-    st.event_seq_type = int.truncate(age >> 5u32)
-    st
+    id * 9000 + t * 37 + jump
 }
 
-/// The command the player gives on `tick`.
-fn link_cmd(tick: u32) -> types.InputCmd {
-    let mix = int.wrapping_mul(tick, 2654435761u32)
-    let mut cmd = types.empty_input_cmd(tick)
-    cmd.yaw_q16 = int.truncate(mix >> 16u32)
-    cmd.move_x = if (mix & 256u32) != 0u32 {
-        1i8
-    } else {
-        -1i8
-    }
-    cmd.buttons = int.truncate(mix & 4095u32)
-    cmd.weapon_slot = int.truncate((mix >> 12u32) & 3u32)
-    cmd
+fn link_cmd(tick: u32) -> u16 {
+    int.truncate(int.wrapping_mul(tick, 2654435761u32) >> 16u32)
 }
 
 fn link_run(base: u32, drift_ppm: i64, seed: u64) {
     let cfg = removal_config()
     let mut srv = full_server(cfg, 51u64, 52u64)
     transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
-    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16, test_codec())
     let (
         take c_seal_r,
         take c_open,
@@ -117,7 +99,6 @@ fn link_run(base: u32, drift_ppm: i64, seed: u64) {
     let mut down = link_path(seed)
     let mut up = link_path(seed + 1u64)
     let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
-    let no_vis: List[u64] = list.new()
     let ms_scaled: i64 = 1000000i64 + drift_ppm
     let cli_ms_ns: u64 = int.truncate(ms_scaled)
     let mut cli_ns = 777000000u64
@@ -149,43 +130,33 @@ fn link_run(base: u32, drift_ppm: i64, seed: u64) {
             age += 1u32
             let tick = int.wrapping_add(base, age)
             srv.server_tick = tick
-            let mut ks = make_bot_kinematics(cfg.max_entities, LINK_ENTITIES, age)
-            baseline.begin_world_tick(mut srv.world_ring, tick)
-            for e in 0u64 .. LINK_ENTITIES {
-                ks[e].active = link_present(e, age)
-                if ks[e].active {
-                    baseline.set_world_entity(
-                        mut srv.world_ring,
-                        tick,
-                        int.truncate(e),
-                        link_state(e, age),
-                    )
-                }
-            }
-            let used = input.consume_server_tick(mut srv.peers[0].input_ring, tick)
+            let used = input.consume_server_tick(mut srv.peers[0].input_ring, tick, fallback)
             clock.record_queue_depth(mut srv.peers[0].queue_mon, used.queue_depth_ticks)
             if used.starved {
                 assert(!settled)
             } else {
-                assert(used.cmd == link_cmd(tick))
+                assert(used.cmd.tick == tick && used.cmd.payload == link_cmd(tick))
                 answered += 1u64
             }
-            let mut own = types.empty_own_player_state()
+            let mut own = generic.owner_state(0u32, 0u8)
             own.ack_input_tick = tick
             let (
                 seq,
                 _,
                 _,
-            ) = result
-                .unwrap(transport.server_build_snapshot_plain(
+            ) = result.unwrap(transport.server_build_snapshot_plain(
                 mut srv,
                 0u16,
                 srv_ns,
                 own,
-                ks,
-                no_vis,
-                false,
-                LINK_ENTITIES,
+
+                scoped fn(v: u16, id: u16) -> Option[generic.Projection[i32]] {
+                    let e: u64 = int.widen(id)
+                    if e >= LINK_ENTITIES || v == id || !link_present(e, age) {
+                        return None
+                    }
+                    Some(generic.Projection(payload: link_state(e, age), priority: 1, focus: None))
+                },
             ))
             let (
                 _,
@@ -360,11 +331,11 @@ fn check_client_tag_history(origin: u32, seed: u64) {
         list.push(mut edits, (age + 1u32, std.rand.below(mut rng, 8u64) == 0u64))
     }
 
-    let mut c = baseline.new_client_baselines(2u64)
+    let mut c = baseline.new_client_baselines(2u64, 0i32)
     let mut fifo: List[(u32, u32)] = list.with_capacity(32u64)
     list.fill(mut fifo, 32u64, (0u32, 0u32))
     let mut latest = 0u32
-    let mut visible = types.empty_entity_state()
+    let mut visible = 0i32
     let mut revision = 0u32
     for (age, remove) in edits {
         revision += 1u32
@@ -380,7 +351,7 @@ fn check_client_tag_history(origin: u32, seed: u64) {
             }
             if latest <= age {
                 latest = 0u32
-                visible = types.empty_entity_state()
+                visible = 0i32
             }
         } else {
             let state = link_state(1u64, revision)
@@ -414,7 +385,7 @@ fn check_client_tag_history(origin: u32, seed: u64) {
         assert((c.nack_pending[1] != 0u8) == (remove && latest > age))
         for tag in 0u32 .. 256u32 {
             let mut newest = 0u32
-            let mut want: Option[types.NetEntityState] = None
+            let mut want: Option[i32] = None
             for (held, write) in fifo {
                 if held > newest && int.wrapping_add(origin, held) % 256u32 == tag {
                     newest = held
@@ -437,7 +408,7 @@ fn law_stale_baseline_tag_is_never_reused() -> Result[(), ()] {
     let cfg = removal_config()
     let mut srv = full_server(cfg, 53u64, 54u64)
     transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
-    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16, test_codec())
     let (
         take c_seal_r,
         take c_open,
@@ -451,11 +422,11 @@ fn law_stale_baseline_tag_is_never_reused() -> Result[(), ()] {
     for tick in 1u32 ..= 266u32 {
         let now_ns = removal_now(tick)
         removal_input(mut cli, mut c_seal, mut srv, s_open, now_ns, tick <= 10u32)
-        let ks = removal_world(mut srv, tick, true, 0i32)
+        let states = removal_world(mut srv, tick, true, 0i32)
         let (
             sealed,
             _,
-        ) = removal_snapshot(mut srv, mut s_seal, now_ns, ks, no_vis, false, cli.baselines)
+        ) = removal_snapshot(mut srv, mut s_seal, now_ns, states, no_vis, false, cli.baselines)
         if tick == 265u32 {
             let cut = list.slice(srv.scratch.plain, 0u64, list.len(srv.scratch.plain) - 1u64)
             let hdr = result.unwrap(wire.read_outer_header(sealed))
@@ -499,13 +470,14 @@ fn snapshot_prefix(tick: u32, records: u8, has_fragment: bool) -> bitpack.Writer
         mut w,
         types.SnapshotHeader(
             server_tick: tick,
+            checkpoint: 0,
             input_queue_q4: 0i8,
             input_starved_bits: 0u8,
-            duel_count: 0u8,
+            focus_count: 0u8,
             entity_count: records,
         ),
     ))
-    result.unwrap(wire.write_own_player_state(mut w, types.empty_own_player_state()))
+    result.unwrap(generic.encode_owner_state(mut w, generic.owner_state(0u32, 0u8), write_owner))
     put(mut w, 0u64, 15u64)
     put(
         mut w,
@@ -519,7 +491,7 @@ fn snapshot_prefix(tick: u32, records: u8, has_fragment: bool) -> bitpack.Writer
     take w
 }
 
-fn accept_snapshot(mut cli: transport.NetClient, seq: u32, plain: Bytes) {
+fn accept_snapshot(mut cli: transport.NetClient[u16, u8, i32], seq: u32, plain: Bytes) {
     let mut calls = 0u64
     let decoded = bound bytes 0 {
         transport.client_handle_snapshot_payload(
@@ -527,7 +499,7 @@ fn accept_snapshot(mut cli: transport.NetClient, seq: u32, plain: Bytes) {
             seq,
             10000000u64,
             plain,
-            scoped fn(_own: types.OwnPlayerState, _inputs: input.ClientInputRing) {
+            scoped fn(_own: generic.OwnerState[u8], _inputs: input.ClientInputRing[u16]) {
                 calls += 1u64
             },
         )
@@ -535,162 +507,65 @@ fn accept_snapshot(mut cli: transport.NetClient, seq: u32, plain: Bytes) {
     assert(is_ok(result.unwrap(decoded)) && calls == 1u64)
 }
 
-/// Duplicate ticks keep the first interpolation sample but replace the baseline. Every delta
-/// must therefore see the preceding commit, even for repeated ids separated by missing bases.
 @test
 fn law_snapshot_decode_atomicity() -> Result[(), ()] {
-    let cfg = fuzz_small_cfg()
-    let n = cfg.max_entities
-    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
-    let full = types.DELTA_FULL_STATE
-    let delta = types.DELTA_FROM_ACKED
-    let duel = types.DELTA_DUEL_FROM_ACKED
-    let remove = types.DELTA_REMOVE
-    let blank = types.empty_entity_state()
-    let mut first = link_state(3u64, 63u32)
-    first.vehicle_seat = 17u16
-    first.vel_y_cms = -19i16
-    first.vel_z_cms = 23i16
-    let mut second = first
-    second.pos_x_mm += 9i32
-    second.pos_y_mm -= 4i32
-    second.pos_z_mm += 3i32
-
-    // All combinations of the five optional fields and the three position encodings.
-    for i in 0u32 .. 96u32 {
-        let tick = int.wrapping_add(0xffff_fffeu32, i)
-        let tag: u8 = int.truncate(tick)
-        let mut want = second
-        if i >= 64u32 {
-            want.pos_x_mm = -500000i32
-        } else if i >= 32u32 {
-            want.pos_y_mm += 22i32
-        }
-        if (i & 1u32) != 0u32 {
-            want.vel_z_cms = -300i16
-        }
-        if (i & 2u32) != 0u32 {
-            want.yaw_pitch = 5u16
-        }
-        if (i & 4u32) != 0u32 {
-            want.anim_stance_health = 0u16
-        }
-        if (i & 8u32) != 0u32 {
-            want.vehicle_seat = 0u16
-        }
-        if (i & 16u32) != 0u32 {
-            want.event_seq_type = 42u16
-        }
-        let misses = if i == 0u32 {
-            252u8
+    let cfg = removal_config()
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16, test_codec())
+    for duplicate in [true, false] {
+        let mut w = snapshot_prefix(9, 2, false)
+        assert(result
+            .unwrap(wire.write_entity_record(
+            mut w,
+            cfg.max_entities,
+            1,
+            types.DELTA_FROM_ACKED,
+            5,
+            20i32,
+            Some(12i32),
+            1024,
+            entity_bits,
+            write_entity,
+        )))
+        let id: u16 = if duplicate {
+            1
         } else {
-            1u8
+            2
         }
-        let mut w = snapshot_prefix(tick, 3u8 + misses, false)
-        result.unwrap(wire.write_entity_record(mut w, n, 1u16, full, 0u8, 255u8, first, blank))
-        result.unwrap(wire.write_entity_record(mut w, n, 1u16, delta, tag, 0u8, second, first))
-        for _ in 0u8 .. misses {
-            result.unwrap(wire.write_entity_record(mut w, n, 2u16, delta, tag, 0u8, blank, blank))
-        }
-        result.unwrap(wire.write_entity_record(mut w, n, 1u16, duel, tag, 0u8, want, second))
+        assert(result
+            .unwrap(wire.write_entity_record(
+            mut w,
+            cfg.max_entities,
+            id,
+            types.DELTA_FULL_STATE,
+            1,
+            42i32,
+            None,
+            1024,
+            entity_bits,
+            write_entity,
+        )))
         let plain = bitpack.finish(take w)
-        let prior = cli.nack_triggers
-        accept_snapshot(mut cli, tick, plain)
-        assert(cli.nack_triggers == prior + int.widen(misses))
-        assert(cli.baselines.nack_pending[2] == 1u8 && !cli.baselines.entities[2].in_scope)
-        assert(cli.baselines.entities[1].latest_tick == tick && cli.last_server_tick == tick)
-        assert(cli.baselines.entities[1].latest_state == want)
-        assert(baseline.find_client_baseline(cli.baselines, 1u16, tag) == Some(want))
-        assert(predict.remote_sample_at_tick(cli.remotes[1], tick) == Some(first))
-    }
-
-    // Same-tick removal wins in either order. The retired delta must not trigger a NACK.
-    let triggers = cli.nack_triggers
-    let mut w = snapshot_prefix(94u32, 5u8, false)
-    for (id, mode) in [(1u16, full), (1u16, remove), (1u16, delta), (2u16, remove), (2u16, full)] {
-        result.unwrap(wire.write_entity_record(mut w, n, id, mode, 94u8, 255u8, first, blank))
-    }
-    accept_snapshot(mut cli, 94u32, bitpack.finish(take w))
-    for e in 1u64 ..= 2u64 {
-        assert(!cli.baselines.entities[e].in_scope && cli.remotes[e].count == 0u8)
-        assert(cli.baselines.nack_pending[e] == 0u8)
-    }
-    for (
-        tick,
-        mode,
-        life,
-    ) in [
-        (95u32, full, 255u8),
-        (98u32, full, 0u8),
-        (96u32, remove, 0u8),
-        (97u32, full, 255u8),
-        (97u32, delta, 0u8),
-        (98u32, full, 0u8),
-    ] {
-        let mut one = snapshot_prefix(tick, 1u8, false)
-        result.unwrap(wire.write_entity_record(mut one, n, 1u16, mode, 5u8, life, second, blank))
-        accept_snapshot(mut cli, tick, bitpack.finish(take one))
-        if tick == 98u32 {
-            assert(cli.remotes[1].count == 1u8 && cli.remotes[1].life == Some(0u8))
-        }
-    }
-    assert(cli.nack_triggers == triggers && cli.baselines.entities[1].latest_tick == 98u32)
-    assert(baseline.find_client_baseline(cli.baselines, 1u16, 97u8) == None)
-    assert(predict.remote_sample_at_tick(cli.remotes[1], 98u32) == Some(second))
-
-    // Reject a bad final id or any byte truncation after controls, fragment and mixed records.
-    let rich = fuzz_write_rich_snapshot_plain(n, 99u32, 99u32, 15u64, true, 4u8, false)
-    let bad = fuzz_write_rich_snapshot_plain(n, 99u32, 99u32, 15u64, true, 4u8, true)
-    let before = fuzz_digest_client(cli)
-    let samples = cli.remotes[2]
-    let saved = cli.baselines.entities[1]
-    let mut calls = 0u64
-    for cut in 0u64 ..= list.len(rich) {
-        let invalid = cut == list.len(rich)
-        let want: types.WireError = if invalid {
-            InvalidValue
+        let cut = list.slice(plain, 0, list.len(plain) - 1)
+        refuse_snapshot(mut cli, cut, Truncated)
+        if duplicate {
+            refuse_snapshot(mut cli, plain, InvalidValue)
         } else {
-            Truncated
+            assert(cli.nack_triggers == 0 && option.is_none(cli.checkpoint))
+            accept_snapshot(mut cli, 9, plain)
+            assert(cli.nack_triggers == 1 && !cli.baselines.entities[1].in_scope)
+            assert(
+                cli.baselines.entities[2].latest_state == 42 && cli.baselines.entities[2].in_scope,
+            )
         }
-        let payload = if invalid {
-            list.slice(bad, 0u64, list.len(bad))
-        } else {
-            list.slice(rich, 0u64, cut)
-        }
-        let got = transport.client_handle_snapshot_payload(
-            mut cli,
-            99u32,
-            20000000u64,
-            payload,
-            scoped fn(_own: types.OwnPlayerState, _inputs: input.ClientInputRing) {
-                calls += 1u64
-            },
-        )
-        assert(got == Error(want) && calls == 0u64)
-        assert(fuzz_digest_client(cli) == before)
-        assert(cli.remotes[2].retired_through == samples.retired_through)
-        assert(cli.baselines.entities[1].cursor == saved.cursor)
-        assert(cli.baselines.entities[1].valid == saved.valid)
-        assert(cli.baselines.entities[1].states == saved.states)
     }
-    accept_snapshot(mut cli, 99u32, rich)
-    assert(cli.ch1_completed == 1u64 && cli.reassembler.complete)
-    assert(cli.nack_triggers == triggers + 1u64 && cli.baselines.nack_pending[1] == 1u8)
-    let full_ring = fuzz_digest_client(cli)
-    assert(
-        transport.client_handle_snapshot_payload(mut cli, 99u32, 20000000u64, rich, no_reconcile)
-            == Error(CapacityRefused),
-    )
-    assert(fuzz_digest_client(cli) == full_ring)
-    for seq in 1u16 ..= 15u16 {
-        let ev = option.unwrap(transport.client_next_control_event(mut cli))
-        assert(ev.seq == seq && ev.param_a == 99u32)
-    }
-    assert(cli.control_len == 0u64)
     Ok(())
 }
 
-fn refuse_snapshot(mut cli: transport.NetClient, plain: Bytes, want: types.WireError) {
+fn refuse_snapshot(
+    mut cli: transport.NetClient[u16, u8, i32],
+    plain: Bytes,
+    want: types.WireError,
+) {
     let got = transport.client_handle_snapshot_payload(mut cli, 9u32, 1u64, plain, no_reconcile)
     match got {
         Ok(_) => assert(false),
@@ -711,7 +586,7 @@ fn law_malformed_packets_are_refused_and_not_acknowledged() -> Result[(), ()] {
     cfg.max_entities = 10u64
     let mut srv = full_server(cfg, 55u64, 56u64)
     transport.activate_peer(mut srv, 0u16, 1u16, removal_addr())
-    let mut cli = transport.new_net_client(cfg, 0u16, 1u16)
+    let mut cli = transport.new_net_client(cfg, 0u16, 1u16, test_codec())
     let (
         take c_seal_r,
         take c_open,
@@ -833,11 +708,6 @@ fn law_malformed_packets_are_refused_and_not_acknowledged() -> Result[(), ()] {
     }
 
     srv.server_tick = 1u32
-    baseline.begin_world_tick(mut srv.world_ring, 1u32)
-    for e in 0u64 .. 10u64 {
-        baseline.set_world_entity(mut srv.world_ring, 1u32, int.truncate(e), link_state(e, 1u32))
-    }
-    let no_vis: List[u64] = list.new()
     let (
         sseq,
         _,
@@ -847,11 +717,8 @@ fn law_malformed_packets_are_refused_and_not_acknowledged() -> Result[(), ()] {
         mut srv,
         0u16,
         5u64,
-        types.empty_own_player_state(),
-        make_bot_kinematics(10u64, 10u64, 1u32),
-        no_vis,
-        false,
-        10u64,
+        generic.owner_state(0u32, 0u8),
+        sample_projection,
     ))
     assert(written > 0u64)
     for n in 0u64 .. list.len(srv.scratch.plain) {

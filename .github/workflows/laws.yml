@@ -64,7 +64,8 @@ jobs:
         hirsel.ai/netcode@2/laws/law_malformed_packets_are_refused_and_not_acknowledged
         hirsel.ai/netcode@2/laws/law_mtu_and_bandwidth_ceiling
         hirsel.ai/netcode@2/laws/law_nack_resync_keeps_interpolating
-        hirsel.ai/netcode@2/laws/law_pitch_q16_roundtrip_and_clamping
+        hirsel.ai/netcode@2/laws/law_recipient_projection_noninterference
+        hirsel.ai/netcode@2/laws/law_record_length_and_budget_boundaries
         hirsel.ai/netcode@2/laws/law_remote_pose_one_bracket
         hirsel.ai/netcode@2/laws/law_remote_pose_wire_removal
         hirsel.ai/netcode@2/laws/law_remote_pose_wrap
@@ -86,7 +87,7 @@ jobs:
         hirsel.ai/netcode@2/laws/law_yojimbo_authenticated_block
         hirsel.ai/netcode@2/laws/law_yojimbo_authenticated_wrap
         hirsel.ai/netcode@2/laws/law_zero_alloc_hot_loop
-        hirsel.ai/netcode@2/laws/law_zero_starvation_and_duel_set_rewind
+        hirsel.ai/netcode@2/laws/law_zero_starvation_and_focus_set_rewind
         hirsel.ai/netcode_io@2/laws/law_fow_unit_matches_inline_engine
         hirsel.ai/netcode_io@2/laws/law_fuzz_udp_batch_refusals_and_peer_isolation
         hirsel.ai/netcode_io@2/laws/law_udp_batch_moves_whole_datagrams_from_the_peer

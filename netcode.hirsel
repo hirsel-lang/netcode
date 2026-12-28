@@ -6,15 +6,21 @@ pub fn version() -> String {
 
 /// Builds a server that owns the viewers in `viewers` (`0..max_entities` for one server that
 /// serves every viewer). Refuses a slice outside `0..max_entities` with `InvalidValue`.
-pub fn server(
+pub fn server[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross](
     cfg: types.NetConfig,
     viewers: types.ViewerSlice,
     cookie_k0: u64,
     cookie_k1: u64,
-) -> Result[transport.NetServer, types.WireError] {
-    transport.new_net_server(cfg, viewers, cookie_k0, cookie_k1)
+    codec: generic.Codec[I, O, E],
+) -> Result[transport.NetServer[I, O, E], types.WireError] {
+    transport.new_net_server(cfg, viewers, cookie_k0, cookie_k1, codec)
 }
 
-pub fn client(cfg: types.NetConfig, client_id: u16, conn_id: u16) -> transport.NetClient {
-    transport.new_net_client(cfg, client_id, conn_id)
+pub fn client[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross](
+    cfg: types.NetConfig,
+    client_id: u16,
+    conn_id: u16,
+    codec: generic.Codec[I, O, E],
+) -> transport.NetClient[I, O, E] {
+    transport.new_net_client(cfg, client_id, conn_id, codec)
 }

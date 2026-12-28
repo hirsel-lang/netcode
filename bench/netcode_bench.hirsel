@@ -26,53 +26,190 @@ fn config() -> netcode.types.NetConfig {
         burst_cap_bytes: 2400u64,
         ch0_budget_bytes: 192u64,
         ch1_budget_bytes: 256u64,
-        duel_set_max: 16u64,
+        focus_set_max: 16u64,
         max_rewind_ms: 180u64,
-        fow_hz: 30u32,
-        fow_persist_ms: 200u64,
         max_age_ticks: 30u32,
         ch1_queue_capacity: 8u64,
         control_ring_capacity: 16u64,
     )
 }
 
-/// Entity `e` walks along x at 3 m/s from its place on a 12 m grid and turns as it goes.
-fn state_at(e: u64, tick: u32) -> netcode.types.NetEntityState {
+type Motion: key + send + cross {
+    x: i32,
+    z: i32,
+    speed: i16,
+    phase: u16
+}
+
+type Owner = Inline[u32, 7]
+
+type Command = (u64, u16)
+
+fn state_at(e: u64, tick: u32) -> Motion {
     let id: i32 = int.narrow(e)
     let t: i32 = int.narrow(tick)
-    let mut st = netcode.types.empty_entity_state()
-    st.pos_x_mm = (id % 12) * 12000 + t * 50
-    st.pos_z_mm = (id / 12) * 12000
-    st.vel_x_cms = 300i16
-    st
-        .yaw_pitch = netcode.types.pack_yaw_pitch(
-        int.truncate((tick * 97u32 + int.truncate(e) * 512u32) & 65535u32),
-        0i16,
+    Motion(
+        x: (id % 12) * 12000 + t * 50,
+        z: (id / 12) * 12000,
+        speed: 300,
+        phase: int.truncate((tick * 97u32 + int.truncate(e) * 512u32) & 65280u32),
     )
-    st
 }
 
-fn kinematics_at(tick: u32) -> List[netcode.priority.EntityKinematics] {
-    let mut ks: List[netcode.priority.EntityKinematics] = list.with_capacity(PLAYERS)
-    for e in 0u64 .. PLAYERS {
-        let st = state_at(e, tick)
-        let mut k = netcode.priority.empty_kinematics()
-        k.active = true
-        k.team = int.truncate(e & 1u64)
-        let x: f32 = float.from_int(st.pos_x_mm)
-        let z: f32 = float.from_int(st.pos_z_mm)
-        k.pos_x = x * 0.001f32
-        k.pos_z = z * 0.001f32
-        k.vel_x = 3.0f32
-        k.look_x = 1.0f32
-        list.push(mut ks, k)
+fn write_command(
+    mut w: bitpack.Writer,
+    value: Command,
+    base: Option[Command],
+) -> Result[(), netcode.types.WireError] {
+    if let Some(b) = base {
+        bitpack.write_changed(mut w, b != value)
+        if b == value {
+            return Ok(())
+        }
     }
-    take ks
+    let (a, b) = value
+    bitpack.write_u64(mut w, a)
+    bitpack.write_u16(mut w, b)
+    Ok(())
 }
 
-fn no_predict(cmd: netcode.types.InputCmd) {}
+fn read_command(
+    mut r: bitpack.Reader,
+    base: Option[Command],
+) -> Result[Command, netcode.types.WireError] {
+    if let Some(b) = base {
+        let changed = bitpack.read_changed(mut r) ?=> netcode.wire.map_bp_err
+        if !changed {
+            return Ok(b)
+        }
+    }
+    let a = bitpack.read_u64(mut r) ?=> netcode.wire.map_bp_err
+    let b = bitpack.read_u16(mut r) ?=> netcode.wire.map_bp_err
+    Ok((a, b))
+}
 
-fn no_reconcile(own: netcode.types.OwnPlayerState, inputs: netcode.input.ClientInputRing) {}
+fn write_owner(mut w: bitpack.Writer, value: Owner) -> Result[(), netcode.types.WireError] {
+    for i in 0u64 .. 7 {
+        bitpack.write_u32(mut w, value[i])
+    }
+    Ok(())
+}
+
+fn read_owner(mut r: bitpack.Reader) -> Result[Owner, netcode.types.WireError] {
+    let mut value = [0u32; 7]
+    for i in 0u64 .. 7 {
+        value[i] = bitpack.read_u32(mut r) ?=> netcode.wire.map_bp_err
+    }
+    Ok(value)
+}
+
+fn delta_bits(value: i64, base: i64, width: u64, small: u64) -> u64 {
+    if value == base {
+        1
+    } else if int.unsigned_abs(value - base) <= (1u64 << (small - 1)) {
+        small + 2
+    } else {
+        width + 2
+    }
+}
+
+fn measure(value: Motion, base: Option[Motion]) -> u64 {
+    let Some(b) = base else {
+        return 96
+    }
+    delta_bits(int.widen(value.x), int.widen(b.x), 32, 10)
+        + delta_bits(int.widen(value.z), int.widen(b.z), 32, 10)
+        + delta_bits(int.widen(value.speed), int.widen(b.speed), 16, 8)
+        + delta_bits(int.widen(value.phase), int.widen(b.phase), 16, 10)
+}
+
+fn write_motion(
+    mut w: bitpack.Writer,
+    v: Motion,
+    base: Option[Motion],
+) -> Result[(), netcode.types.WireError] {
+    if let Some(b) = base {
+        bitpack.write_delta_int(mut w, int.widen(v.x), int.widen(b.x), -2147483648, 2147483647, 10)
+            ?=> netcode.wire.map_bp_err
+        bitpack.write_delta_int(mut w, int.widen(v.z), int.widen(b.z), -2147483648, 2147483647, 10)
+            ?=> netcode.wire.map_bp_err
+        bitpack.write_delta_int(mut w, int.widen(v.speed), int.widen(b.speed), -32768, 32767, 8)
+            ?=> netcode.wire.map_bp_err
+        bitpack.write_delta_uint(mut w, int.widen(v.phase), int.widen(b.phase), 0, 65535, 10)
+            ?=> netcode.wire.map_bp_err
+    } else {
+        bitpack.write_u32(mut w, int.truncate(v.x))
+        bitpack.write_u32(mut w, int.truncate(v.z))
+        bitpack.write_u16(mut w, int.truncate(v.speed))
+        bitpack.write_u16(mut w, v.phase)
+    }
+    Ok(())
+}
+
+fn read_motion(
+    mut r: bitpack.Reader,
+    base: Option[Motion],
+) -> Result[Motion, netcode.types.WireError] {
+    if let Some(b) = base {
+        let x = bitpack.read_delta_int(mut r, int.widen(b.x), -2147483648, 2147483647, 10)
+            ?=> netcode.wire.map_bp_err
+        let z = bitpack.read_delta_int(mut r, int.widen(b.z), -2147483648, 2147483647, 10)
+            ?=> netcode.wire.map_bp_err
+        let speed = bitpack.read_delta_int(mut r, int.widen(b.speed), -32768, 32767, 8)
+            ?=> netcode.wire.map_bp_err
+        let phase = bitpack.read_delta_uint(mut r, int.widen(b.phase), 0, 65535, 10)
+            ?=> netcode.wire.map_bp_err
+        return Ok(Motion(
+            x: int.narrow(x),
+            z: int.narrow(z),
+            speed: int.narrow(speed),
+            phase: int.narrow(phase),
+        ))
+    }
+    let x = bitpack.read_u32(mut r) ?=> netcode.wire.map_bp_err
+    let z = bitpack.read_u32(mut r) ?=> netcode.wire.map_bp_err
+    let speed = bitpack.read_u16(mut r) ?=> netcode.wire.map_bp_err
+    let phase = bitpack.read_u16(mut r) ?=> netcode.wire.map_bp_err
+    Ok(Motion(x: int.truncate(x), z: int.truncate(z), speed: int.truncate(speed), phase))
+}
+
+fn schema() -> netcode.generic.Codec[Command, Owner, Motion] {
+    netcode.generic.Codec(
+        empty_input: (0u64, 0u16),
+        empty_entity: state_at(0, 0),
+        write_input: write_command,
+        read_input: read_command,
+        write_owner,
+        read_owner,
+        entity_bits: measure,
+        write_entity: write_motion,
+        read_entity: read_motion,
+    )
+}
+
+fn project(viewer: u16, entity: u16, tick: u32) -> Option[netcode.generic.Projection[Motion]] {
+    if viewer == entity {
+        return None
+    }
+    let e: u64 = int.widen(entity)
+    let v: u64 = int.widen(viewer)
+    let distance = int.abs(int.truncate::[u64, i64](v % 12) - int.truncate::[u64, i64](e % 12))
+        + int.abs(int.truncate::[u64, i64](v / 12) - int.truncate::[u64, i64](e / 12))
+    let score: u32 = int.narrow(65536i64 / (1 + distance))
+    let focus = if (v & 1) != (e & 1) {
+        Some(score)
+    } else {
+        None
+    }
+    Some(netcode.generic.Projection(payload: state_at(e, tick), priority: score, focus))
+}
+
+fn no_predict(cmd: netcode.generic.GameInput[Command]) {}
+
+fn no_reconcile(
+    own: netcode.generic.OwnerState[Owner],
+    inputs: netcode.input.ClientInputRing[Command],
+) {}
 
 fn write_line(out: Stdout, s: String) waits {
     let _ = result.unwrap(stdout.write(out, s))
@@ -86,7 +223,7 @@ fn report(out: Stdout, label: String, mut times: List[u64]) waits {
     write_line(out, "\(label): ticks=\(n) median=\(median)us p99=\(p99)us\n")
 }
 
-/// Two opposing teams, 16 duel slots and a 30-tick age bound. Consume the entire
+/// Two opposing teams, 16 focus slots and a 30-tick age bound. Consume the entire
 /// requested order, then model 32 successful sends per viewer for next-tick feedback.
 fn bench_schedule(out: Stdout, capacity: u64, ticks: u32) waits {
     let mut cfg = config()
@@ -99,61 +236,24 @@ fn bench_schedule(out: Stdout, capacity: u64, ticks: u32) waits {
         netcode.types.ViewerSlice(start: 0u64, end: cfg.max_entities),
     ))
     sched.max_per_pkt = capacity
-    let mut rng = std.rand.new(254u64, 1u64)
-    let mut ks: List[netcode.priority.EntityKinematics] = list.with_capacity(cfg.max_entities)
-    for i in 0u64 .. cfg.max_entities {
-        let mut k = netcode.priority.empty_kinematics()
-        k.active = true
-        k.team = int.truncate(i & 1u64)
-        k.squad = int.truncate((i >> 2u64) & 7u64)
-        let x: f32 = float.from_int(std.rand.below(mut rng, 2000u64))
-        let z: f32 = float.from_int(std.rand.below(mut rng, 5200u64))
-        let angle: f32 = float.from_int(std.rand.below(mut rng, 1200u64))
-        let (s, c) = std.float.sin_cos_f32(angle * 0.001f32 - 0.6f32)
-        k.pos_x = (
-            if k.team == 0u8 {
-                6.0f32
-            } else {
-                38.0f32
-            }
-        )
-            + x * 0.01f32
-        k.pos_z = 6.0f32 + z * 0.01f32
-        k.look_x = if k.team == 0u8 {
-            c
-        } else {
-            -c
-        }
-        k.look_z = s
-        k.vel_x = 4.0f32 * k.look_x
-        k.vel_z = 4.0f32 * k.look_z
-        list.push(mut ks, k)
-    }
-    let vis: List[u64] = list.new()
+    let mut projected: List[
+        Option[netcode.generic.Projection[Motion]],
+    ] = list.with_capacity(cfg.max_entities)
+    list.fill(mut projected, cfg.max_entities, None)
+    let held: List[u8] = list.new()
     let mut digest = 0u64
     let mut aged = 0u64
     for tick in 1u32 ..= ticks {
-        let t: u64 = int.widen(tick)
-        for i in 0u64 .. cfg.max_entities {
-            ks[i].pos_x += ks[i].vel_x / 120.0f32
-            ks[i].pos_z += ks[i].vel_z / 120.0f32
-            ks[i].fired_or_damaged = (t + i) % 5u64 == 0u64
-        }
         for i in 0u64 .. cfg.max_entities {
             let viewer: u16 = int.narrow(i)
+            for e in 0 .. cfg.max_entities {
+                projected[e] = project(viewer, int.narrow(e), tick)
+            }
             let (
                 n,
-                duel,
-            ) = netcode.priority.schedule_viewer_tick(
-                mut sched,
-                viewer,
-                tick,
-                ks,
-                vis,
-                false,
-                cfg.max_entities,
-            )
-            assert(n == capacity && duel == cfg.duel_set_max)
+                focus,
+            ) = netcode.priority.schedule_viewer_tick(mut sched, viewer, tick, projected, held)
+            assert(n == capacity && focus == cfg.focus_set_max)
             aged += sched.aged_selected
             for j in 0u64 .. n {
                 let rank = sched.scratch_selected[j]
@@ -197,14 +297,17 @@ pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
         netcode.types.ViewerSlice(start: 0u64, end: PLAYERS),
         11u64,
         12u64,
+        schema(),
     ))
     let addr = Addr(ip: net.LOCALHOST_V4, port: 40000u16)
-    let mut clients: List[netcode.transport.NetClient] = list.with_capacity(PLAYERS)
+    let mut clients: List[
+        netcode.transport.NetClient[Command, Owner, Motion],
+    ] = list.with_capacity(PLAYERS)
     let mut keys: List[Keys] = list.with_capacity(PLAYERS)
     for p in 0u64 .. PLAYERS {
         let id: u16 = int.narrow(p)
         netcode.transport.activate_peer(mut srv, id, id, addr)
-        list.push(mut clients, netcode.transport.new_net_client(cfg, id, id))
+        list.push(mut clients, netcode.transport.new_net_client(cfg, id, id, schema()))
         let token = "bench-player-\(p)"
         let (
             take c_seal,
@@ -222,7 +325,6 @@ pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
             ),
         )
     }
-    let no_vis: List[u64] = list.new()
     let mut plain: Bytes = list.with_capacity(cfg.max_datagram_bytes)
     let mut input_ns: List[u64] = list.with_capacity(int.widen(TICKS))
     let mut snapshot_ns: List[u64] = list.with_capacity(int.widen(TICKS))
@@ -233,20 +335,10 @@ pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
         let now_ns = tick64 * TICK_NS
         let timed = tick > WARM_TICKS
         srv.server_tick = tick
-        let ks = kinematics_at(tick)
-        netcode.baseline.begin_world_tick(mut srv.world_ring, tick)
-        for e in 0u64 .. PLAYERS {
-            netcode.baseline.set_world_entity(
-                mut srv.world_ring,
-                tick,
-                int.narrow(e),
-                state_at(e, tick),
-            )
-        }
         let mut spent: u64 = 0
         for p in 0u64 .. PLAYERS {
             let id: u16 = int.narrow(p)
-            let next = netcode.types.empty_input_cmd(int.wrapping_add(clients[p].client_tick, 1u32))
+            let next: Command = (0u64, 0u16)
             let (
                 seq,
                 _,
@@ -278,14 +370,15 @@ pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
                 b"",
                 mut plain,
             ))
-            let _ = netcode.transport.server_handle_input_payload(
+            let _ = result
+                .unwrap(netcode.transport.server_handle_input_payload(
                 mut srv,
                 id,
                 hdr,
                 addr,
                 now_ns,
                 plain,
-            )
+            ))
             spent += host.mono_ns(clock) - t0
         }
         if timed {
@@ -304,11 +397,10 @@ pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
                 mut srv,
                 id,
                 now_ns,
-                netcode.types.empty_own_player_state(),
-                ks,
-                no_vis,
-                false,
-                PLAYERS,
+                netcode.generic.owner_state(0, [0u32; 7]),
+                scoped fn(v: u16, e: u16) -> Option[netcode.generic.Projection[Motion]] {
+                    project(v, e, tick)
+                },
             ))
             let (
                 _,

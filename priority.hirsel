@@ -1,4 +1,4 @@
-//! Entity priority accumulator, duel-set scheduler, and per-entity interest filtering.
+//! Entity priority accumulator, focus-set scheduler, and per-entity interest filtering.
 
 const BASE_FLOOR: u32 = 16
 
@@ -8,16 +8,10 @@ const AGE_ESCALATION_START: u32 = 15
 
 const AGE_ESCALATION_COEFF: u32 = 64
 
-const BOOST_COMBAT: u32 = 65536
-
-const BOOST_VEHICLE: u32 = 131072
-
 const BOOST_ENTER_SCOPE: u32 = 32768
 
-const BOOST_SQUAD: u32 = 512
-
 // Schedule-derived interpolation delay targets (fixed-point Q8 ticks; 256 = 1.0 tick).
-pub const DELAY_Q8_DUEL: u16 = 512
+pub const DELAY_Q8_FOCUS: u16 = 512
 
 pub const DELAY_Q8_MIN: u16 = 512
 
@@ -43,8 +37,8 @@ pub fn empty_viewer_entity_slot() -> ViewerEntitySlot noalloc {
         last_sent_tick: 0,
         last_sent_valid: 0,
         flags: 0,
-        interp_delay_q8: DELAY_Q8_DUEL,
-        target_delay_q8: DELAY_Q8_DUEL,
+        interp_delay_q8: DELAY_Q8_FOCUS,
+        target_delay_q8: DELAY_Q8_FOCUS,
         cadence_q8: 256u16,
     )
 }
@@ -96,68 +90,29 @@ pub fn spend_bucket(mut tb: TokenBucket, bytes_sent: u64) noalloc {
     }
 }
 
-/// Entity spatial & combat kinematics used for priority and duel-set ranking.
-pub type EntityKinematics: send + cross {
-    pos_x: f32,
-    pos_y: f32,
-    pos_z: f32,
-    vel_x: f32,
-    vel_y: f32,
-    vel_z: f32,
-    look_x: f32,
-    look_y: f32,
-    look_z: f32,
-    team: u8,
-    squad: u8,
-    vehicle_id: u16,
-    active: bool,
-    fired_or_damaged: bool,
-    vehicle_changed: bool
-}
-
-pub fn empty_kinematics() -> EntityKinematics noalloc {
-    EntityKinematics(
-        pos_x: 0.0f32,
-        pos_y: 0.0f32,
-        pos_z: 0.0f32,
-        vel_x: 0.0f32,
-        vel_y: 0.0f32,
-        vel_z: 0.0f32,
-        look_x: 1.0f32,
-        look_y: 0.0f32,
-        look_z: 0.0f32,
-        team: 0,
-        squad: 0,
-        vehicle_id: 0,
-        active: false,
-        fired_or_damaged: false,
-        vehicle_changed: false,
-    )
-}
-
 pub type RankedEntity: key + send + cross {
     score: u32,
     entity_id: u16,
-    is_duel: bool
+    is_focus: bool
 }
 
-/// Priority accumulators, duel sets, and token buckets for the viewers in `viewers`, sized from
+/// Priority accumulators, focus sets, and token buckets for the viewers in `viewers`, sized from
 /// caller NetConfig.
 pub type PriorityScheduler: send {
     max_entities: u64,
-    duel_set_max: u64,
+    focus_set_max: u64,
     max_per_pkt: u64,
     max_age_ticks: u32,
     viewers: types.ViewerSlice,
     slots: Columns[ViewerEntitySlot],
     buckets: List[TokenBucket],
-    duel_sets: List[u16],
-    duel_counts: List[u16],
-    scratch_duel: List[RankedEntity],
+    focus_sets: List[u16],
+    focus_counts: List[u16],
+    scratch_focus: List[RankedEntity],
     scratch_accum: List[u64],
     scratch_selected: List[RankedEntity],
     scratch_aged: List[u64],
-    scratch_duel_marks: List[u8],
+    scratch_focus_marks: List[u8],
     scratch_removals: List[u16],
     removal_count: u64,
     /// How many leading `scratch_selected` entries the last `schedule_viewer_tick` took from
@@ -175,7 +130,7 @@ pub fn new_priority_scheduler(
     types.check_slice(cfg, viewers)?
     let n = cfg.max_entities
     let nv = types.slice_len(viewers)
-    let dmax = cfg.duel_set_max
+    let dmax = cfg.focus_set_max
     let per_pkt = types.max_entities_per_packet(cfg)
     let pairs = nv * n
     let mut slots: Columns[ViewerEntitySlot] = columns.with_capacity(pairs)
@@ -184,7 +139,7 @@ pub fn new_priority_scheduler(
     for _ in 0u64 .. nv {
         list.push(mut buckets, new_token_bucket(cfg.downlink_bps, cfg.burst_cap_bytes))
     }
-    let duel_total = nv
+    let focus_total = nv
         * (
             if dmax == 0u64 {
                 1u64
@@ -192,188 +147,47 @@ pub fn new_priority_scheduler(
                 dmax
             }
         )
-    let mut duel_sets: List[u16] = list.with_capacity(duel_total)
-    list.fill(mut duel_sets, duel_total, 0u16)
-    let mut duel_counts: List[u16] = list.with_capacity(nv)
-    list.fill(mut duel_counts, nv, 0u16)
-    let zero_rank = RankedEntity(score: 0, entity_id: 0, is_duel: false)
+    let mut focus_sets: List[u16] = list.with_capacity(focus_total)
+    list.fill(mut focus_sets, focus_total, 0u16)
+    let mut focus_counts: List[u16] = list.with_capacity(nv)
+    list.fill(mut focus_counts, nv, 0u16)
+    let zero_rank = RankedEntity(score: 0, entity_id: 0, is_focus: false)
     let dcap = if dmax == 0u64 {
         1u64
     } else {
         dmax
     }
-    let mut scratch_duel: List[RankedEntity] = list.with_capacity(dcap)
-    list.fill(mut scratch_duel, dcap, zero_rank)
+    let mut scratch_focus: List[RankedEntity] = list.with_capacity(dcap)
+    list.fill(mut scratch_focus, dcap, zero_rank)
     let mut scratch_accum: List[u64] = list.with_capacity(n)
     list.fill(mut scratch_accum, n, 0u64)
     let mut scratch_selected: List[RankedEntity] = list.with_capacity(per_pkt)
     list.fill(mut scratch_selected, per_pkt, zero_rank)
     let mut scratch_aged: List[u64] = list.with_capacity(n)
     list.fill(mut scratch_aged, n, 0u64)
-    let mut scratch_duel_marks: List[u8] = list.with_capacity(n)
-    list.fill(mut scratch_duel_marks, n, 0u8)
+    let mut scratch_focus_marks: List[u8] = list.with_capacity(n)
+    list.fill(mut scratch_focus_marks, n, 0u8)
     let mut scratch_removals: List[u16] = list.with_capacity(n)
     list.fill(mut scratch_removals, n, 0u16)
     Ok(PriorityScheduler(
         max_entities: n,
-        duel_set_max: dmax,
+        focus_set_max: dmax,
         max_per_pkt: per_pkt,
         max_age_ticks: cfg.max_age_ticks,
         viewers,
         slots: take slots,
         buckets: take buckets,
-        duel_sets: take duel_sets,
-        duel_counts: take duel_counts,
-        scratch_duel: take scratch_duel,
+        focus_sets: take focus_sets,
+        focus_counts: take focus_counts,
+        scratch_focus: take scratch_focus,
         scratch_accum: take scratch_accum,
         scratch_selected: take scratch_selected,
         scratch_aged: take scratch_aged,
-        scratch_duel_marks: take scratch_duel_marks,
+        scratch_focus_marks: take scratch_focus_marks,
         scratch_removals: take scratch_removals,
         removal_count: 0u64,
         aged_selected: 0u64,
     ))
-}
-
-fn to_u32_or(x: f64, fallback: u32) -> u32 noalloc {
-    let r: Result[u32, FloatError] = float.to_int(x)
-    match r {
-        Ok(v) => v,
-        Error(_) => fallback
-    }
-}
-
-/// Piecewise-linear distance weight W_dist(d) in Q8 (4096 at <=15m down to 128 at >350m).
-pub fn distance_weight_q8(dist_m: f32) -> u32 noalloc {
-    let d = float.widen(dist_m)
-    if float.le(d, 15.0) {
-        return 4096u32
-    }
-    if float.le(d, 60.0) {
-        let t = (d - 15.0) / 45.0
-        return to_u32_or(4096.0 - t * 2048.0, 2048u32)
-    }
-    if float.le(d, 150.0) {
-        let t = (d - 60.0) / 90.0
-        return to_u32_or(2048.0 - t * 1024.0, 1024u32)
-    }
-    if float.le(d, 350.0) {
-        let t = (d - 150.0) / 200.0
-        return to_u32_or(1024.0 - t * 640.0, 384u32)
-    }
-    128u32
-}
-
-/// FOV / aim-cone multiplier M_fov in Q8 (256 = 1.0x).
-pub fn fov_mult_q8(cos_theta: f32, dist_m: f32) -> u32 noalloc {
-    let c = float.widen(cos_theta)
-    if float.ge(c, 0.966) {
-        768u32
-    } else if float.ge(c, 0.50) {
-        384u32
-    } else if float.ge(c, 0.0) {
-        192u32
-    } else if float.le(float.widen(dist_m), 12.0) {
-        256u32
-    } else {
-        64u32
-    }
-}
-
-/// Relative velocity multiplier M_vel in Q8 (256 = 1.0x).
-pub fn vel_mult_q8(speed_mps: f32) -> u32 noalloc {
-    let s = float.widen(speed_mps)
-    if float.lt(s, 0.1) {
-        64u32
-    } else if float.gt(s, 10.0) {
-        384u32
-    } else {
-        256u32
-    }
-}
-
-pub fn viewer_to_entity_geom(v: EntityKinematics, e: EntityKinematics) -> (f32, f32, f32) noalloc {
-    let dx = e.pos_x - v.pos_x
-    let dy = e.pos_y - v.pos_y
-    let dz = e.pos_z - v.pos_z
-    let dist = float.sqrt(dx * dx + dy * dy + dz * dz)
-    let cos_theta = if float.gt(dist, 0.0001f32) {
-        (dx * v.look_x + dy * v.look_y + dz * v.look_z) / dist
-    } else {
-        1.0f32
-    }
-    let speed = float.sqrt(e.vel_x * e.vel_x + e.vel_y * e.vel_y + e.vel_z * e.vel_z)
-    (dist, cos_theta, speed)
-}
-
-fn aim_weight_q16(dist_m: f32, cos_theta: f32) -> u32 noalloc {
-    distance_weight_q8(dist_m) * fov_mult_q8(cos_theta, dist_m)
-}
-
-/// Compute duel-set rank score for an enemy entity (distance + aim cone + mutual visibility).
-pub fn duel_rank_score(dist_m: f32, cos_theta: f32, mutual_vis: bool, fired: bool) -> u32 noalloc {
-    duel_score(aim_weight_q16(dist_m, cos_theta), mutual_vis, fired)
-}
-
-fn duel_score(weight_q16: u32, mutual_vis: bool, fired: bool) -> u32 noalloc {
-    let base = weight_q16 >> 8u32
-    let mut score = base
-    if mutual_vis {
-        score = int.saturating_add(score, base >> 1u32)
-        score = int.saturating_add(score, 2048u32)
-    }
-    if fired {
-        score = int.saturating_add(score, 4096u32)
-    }
-    if score == 0u32 {
-        1u32
-    } else {
-        score
-    }
-}
-
-/// Compute per-tick priority increment DeltaP(v, e) with quadratic anti-starvation floor.
-pub fn compute_delta_priority(
-    dist_m: f32,
-    cos_theta: f32,
-    speed_mps: f32,
-    age_ticks: u32,
-    same_squad: bool,
-    same_vehicle: bool,
-    fired_or_damaged: bool,
-    vehicle_changed: bool,
-    entering_scope: bool,
-) -> u32 {
-    let base = motion_priority(
-        aim_weight_q16(dist_m, cos_theta),
-        speed_mps,
-        same_squad,
-        same_vehicle || vehicle_changed,
-        fired_or_damaged,
-    )
-    delta_at_age(base, age_ticks, entering_scope)
-}
-
-fn motion_priority(
-    weight_q16: u32,
-    speed_mps: f32,
-    same_squad: bool,
-    vehicle_boost: bool,
-    fired_or_damaged: bool,
-) -> u64 noalloc {
-    let weight: u64 = int.widen(weight_q16)
-    let m_vel: u64 = int.widen(vel_mult_q8(speed_mps))
-    let mut dp = (weight * m_vel) >> 16u64
-    if fired_or_damaged {
-        dp += int.widen(BOOST_COMBAT)
-    }
-    if vehicle_boost {
-        dp += int.widen(BOOST_VEHICLE)
-    }
-    if same_squad {
-        dp += int.widen(BOOST_SQUAD)
-    }
-    dp
 }
 
 fn delta_at_age(base: u64, age_ticks: u32, entering_scope: bool) -> u32 noalloc {
@@ -416,14 +230,14 @@ fn rank_better(a: RankedEntity, b: RankedEntity) -> bool noalloc {
     a.score > b.score || (a.score == b.score && a.entity_id < b.entity_id)
 }
 
-/// A larger key wins. The inverted ID orders ties, and only the low bit carries duel membership.
-fn rank_key(score: u32, entity: u16, duel: bool) -> u64 noalloc {
+/// A larger key wins. The inverted ID orders ties, and only the low bit carries focus membership.
+fn rank_key(score: u32, entity: u16, focus: bool) -> u64 noalloc {
     let score64: u64 = int.widen(score)
     let id: u64 = int.widen(~entity)
     (score64 << 17u64)
         | (id << 1u64)
         | (
-            if duel {
+            if focus {
                 1u64
             } else {
                 0u64
@@ -433,7 +247,7 @@ fn rank_key(score: u32, entity: u16, duel: bool) -> u64 noalloc {
 
 fn ranked(key: u64) -> RankedEntity noalloc {
     let id: u16 = int.truncate(key >> 1u64)
-    RankedEntity(score: int.truncate(key >> 17u64), entity_id: ~id, is_duel: (key & 1u64) != 0u64)
+    RankedEntity(score: int.truncate(key >> 17u64), entity_id: ~id, is_focus: (key & 1u64) != 0u64)
 }
 
 fn sift_ranked(mut items: List[u64], root: u64, len: u64, value: u64) noalloc {
@@ -498,12 +312,12 @@ pub fn vis_matrix_get(
     let words_per_row: u64 = (max_entities + 63u64) >> 6u64
     let idx = v * words_per_row + (t >> 6u64)
     if idx >= list.len(matrix) {
-        return true
+        return false
     }
     ((matrix[idx] >> (t & 63u64)) & 1u64) != 0u64
 }
 
-/// Take pair `pi` out of scope: it leaves the duel set and its accumulator restarts.
+/// Take pair `pi` out of scope: it leaves the focus set and its accumulator restarts.
 fn leave_scope(mut sched: PriorityScheduler, held: List[u8], base: u64, e: u64) noalloc {
     let pi = base + e
     if pi < list.len(held) && held[pi] != 0u8 {
@@ -512,128 +326,73 @@ fn leave_scope(mut sched: PriorityScheduler, held: List[u8], base: u64, e: u64) 
     }
     if let Some(found) = columns.get(sched.slots, pi) {
         let mut slot = found
-        if (slot.flags & (types.SLOT_IN_SCOPE | types.SLOT_IN_DUEL)) != 0u8
+        if (slot.flags & (types.SLOT_IN_SCOPE | types.SLOT_IN_FOCUS)) != 0u8
             || slot.accum_prio != 0u32 {
-            slot.flags = slot.flags & ~(types.SLOT_IN_SCOPE | types.SLOT_IN_DUEL)
-            slot.accum_prio = 0u32
+            slot = empty_viewer_entity_slot()
             let _ = columns.set(mut sched.slots, pi, slot)
         }
     }
 }
 
-/// Advance priority accumulators, recompute the duel set, and select ordered candidates
-/// for `viewer` on `server_tick`: first every in-scope entity whose send age reached
-/// `max_age_ticks` (oldest first), then the duel set, then the top accumulators.
-/// Afterwards `entity_in_scope` reports this tick's scope for every entity: an entity is in
-/// scope when it is below `entity_count`, active, visible to the viewer (or exempt from Fog
-/// of War) and not the viewer itself. `aged_selected` counts the aged-tier prefix.
-/// Returns `(0, 0)` for a viewer outside the slice, and leaves every entity out of scope for
-/// a viewer without kinematics. Zero heap allocation under `bound bytes 0`.
-pub fn schedule_viewer_tick(
-    mut sched: PriorityScheduler,
-    viewer: u16,
-    server_tick: u32,
-    kinematics: List[EntityKinematics],
-    vis_matrix: List[u64],
-    use_fow: bool,
-    entity_count: u64,
-) -> (u64, u64) {
-    schedule_viewer_tick_with_held(
-        mut sched,
-        viewer,
-        server_tick,
-        kinematics,
-        vis_matrix,
-        use_fow,
-        entity_count,
-        list.new(),
-    )
+pub fn reset_viewer(mut sched: PriorityScheduler, viewer: u16) noalloc {
+    if let Some(local) = types.slice_local(sched.viewers, viewer) {
+        sched.focus_counts[local] = 0
+        for e in 0 .. sched.max_entities {
+            let _ = columns.set(
+                mut sched.slots,
+                local * sched.max_entities + e,
+                empty_viewer_entity_slot(),
+            )
+        }
+    }
 }
 
-/// Collect this viewer's held, out-of-scope IDs in ascending order during the slot pass.
-/// A lost removal remains eligible until the baseline records its acknowledgment.
-pkg fn schedule_viewer_tick_with_held(
+/// Only the recipient's public projections participate. Ties use ascending entity id.
+pub fn schedule_viewer_tick[E: plain + send + cross](
     mut sched: PriorityScheduler,
     viewer: u16,
     server_tick: u32,
-    kinematics: List[EntityKinematics],
-    vis_matrix: List[u64],
-    use_fow: bool,
-    entity_count: u64,
+    projected: List[Option[generic.Projection[E]]],
     held: List[u8],
 ) -> (u64, u64) {
     sched.removal_count = 0u64
-    let v_idx: u64 = int.widen(viewer)
     sched.aged_selected = 0u64
     let local = match types.slice_local(sched.viewers, viewer) {
         Some(l) => l,
         None => return (0u64, 0u64)
     }
     let base = local * sched.max_entities
-    if v_idx >= list.len(kinematics) {
-        for e in 0u64 .. sched.max_entities {
-            leave_scope(mut sched, held, base, e)
-        }
-        return (0u64, 0u64)
-    }
-    let v_kin = kinematics[v_idx]
-    let n = order.min(entity_count, order.min(sched.max_entities, list.len(kinematics)))
-    // Stage each scoped entity's motion and boosts while finding the top enemies.
-    // The slot pass compacts ranks into this same list, never ahead of its read cursor.
-    let dmax = sched.duel_set_max
-    let mut duel_len: u64 = 0
+    let n = order.min(sched.max_entities, list.len(projected))
+    let dmax = sched.focus_set_max
+    let mut focus_len: u64 = 0
     for e in 0u64 .. n {
-        sched.scratch_duel_marks[e] = 0u8
-        if e == v_idx {
-            continue
-        }
-        let k = kinematics[e]
-        if !k.active {
+        sched.scratch_focus_marks[e] = 0u8
+        let Some(k) = projected[e] else {
             sched.scratch_accum[e] = 0u64
             continue
         }
         let e16: u16 = int.truncate(e)
-        let enemy = k.team != v_kin.team
-        let same_vehicle = k.vehicle_id != 0u16 && k.vehicle_id == v_kin.vehicle_id
-        let visible = !enemy
-            || !use_fow
-            || vis_matrix_get(vis_matrix, sched.max_entities, viewer, e16)
-        let eligible = visible || k.fired_or_damaged
-        if !eligible && !same_vehicle {
-            sched.scratch_accum[e] = 0u64
+        sched.scratch_accum[e] = int.widen(k.priority) + 1u64
+        let Some(score) = k.focus else {
             continue
         }
-        let (dist, cos_theta, speed) = viewer_to_entity_geom(v_kin, k)
-        let weight = aim_weight_q16(dist, cos_theta)
-        let same_squad = !enemy && k.squad != 0u8 && k.squad == v_kin.squad
-        let motion = motion_priority(
-            weight,
-            speed,
-            same_squad,
-            same_vehicle || k.vehicle_changed,
-            k.fired_or_damaged,
-        )
-        sched.scratch_accum[e] = motion + 1u64
-        if !enemy || !eligible || dmax == 0u64 {
+        if dmax == 0u64 {
             continue
         }
-        let mutual = visible
-            && (!use_fow || vis_matrix_get(vis_matrix, sched.max_entities, e16, viewer))
-        let score = duel_score(weight, mutual, k.fired_or_damaged)
-        let cand = RankedEntity(score, entity_id: e16, is_duel: true)
-        if duel_len == dmax {
-            if !rank_better(cand, sched.scratch_duel[dmax - 1u64]) {
+        let cand = RankedEntity(score, entity_id: e16, is_focus: true)
+        if focus_len == dmax {
+            if !rank_better(cand, sched.scratch_focus[dmax - 1u64]) {
                 continue
             }
         } else {
-            duel_len += 1u64
+            focus_len += 1u64
         }
-        let mut pos = duel_len - 1u64
-        while pos > 0u64 && rank_better(cand, sched.scratch_duel[pos - 1u64]) {
-            sched.scratch_duel[pos] = sched.scratch_duel[pos - 1u64]
+        let mut pos = focus_len - 1u64
+        while pos > 0u64 && rank_better(cand, sched.scratch_focus[pos - 1u64]) {
+            sched.scratch_focus[pos] = sched.scratch_focus[pos - 1u64]
             pos -= 1u64
         }
-        sched.scratch_duel[pos] = cand
+        sched.scratch_focus[pos] = cand
     }
     let stride = if dmax == 0u64 {
         1u64
@@ -641,19 +400,19 @@ pkg fn schedule_viewer_tick_with_held(
         dmax
     }
     let d_base = local * stride
-    for i in 0u64 .. duel_len {
-        let eid = sched.scratch_duel[i].entity_id
-        sched.duel_sets[d_base + i] = eid
+    for i in 0u64 .. focus_len {
+        let eid = sched.scratch_focus[i].entity_id
+        sched.focus_sets[d_base + i] = eid
         let e64: u64 = int.widen(eid)
-        sched.scratch_duel_marks[e64] = 1u8
+        sched.scratch_focus_marks[e64] = 1u8
     }
-    sched.duel_counts[local] = int.truncate(duel_len)
-    // At the age bound, the aged tier takes precedence over duel and accumulator ranks.
+    sched.focus_counts[local] = int.truncate(focus_len)
+    // At the age bound, the aged tier takes precedence over focus and accumulator ranks.
     let mut accum_len: u64 = 0
     let mut aged_len: u64 = 0
     for e in 0u64 .. n {
         let staged = sched.scratch_accum[e]
-        if e == v_idx || staged == 0u64 {
+        if staged == 0u64 {
             leave_scope(mut sched, held, base, e)
             continue
         }
@@ -663,19 +422,19 @@ pkg fn schedule_viewer_tick_with_held(
             Some(s) => s,
             None => empty_viewer_entity_slot()
         }
-        let in_duel = sched.scratch_duel_marks[e] != 0u8
+        let in_focus = sched.scratch_focus_marks[e] != 0u8
         let entering = (slot.flags & types.SLOT_IN_SCOPE) == 0u8
         slot.flags = types.SLOT_IN_SCOPE
             | types.SLOT_VISIBLE
             | (
-                if in_duel {
-                    types.SLOT_IN_DUEL
+                if in_focus {
+                    types.SLOT_IN_FOCUS
                 } else {
                     0u8
                 }
             )
-        if in_duel {
-            slot.target_delay_q8 = DELAY_Q8_DUEL
+        if in_focus {
+            slot.target_delay_q8 = DELAY_Q8_FOCUS
         } else {
             let cad64: u64 = int.widen(slot.cadence_q8)
             let dmin64: u64 = int.widen(DELAY_Q8_MIN)
@@ -684,7 +443,7 @@ pkg fn schedule_viewer_tick_with_held(
         }
         slot.interp_delay_q8 = slew_delay_q8(slot.interp_delay_q8, slot.target_delay_q8)
         // A never-sent entity ages from the tick it entered scope (stored in `last_sent_tick`
-        // until its first send), starting at 16 so a new entity ranks as overdue.
+        // until its first send).
         if entering && slot.last_sent_valid == 0u8 {
             slot.last_sent_tick = server_tick
         }
@@ -693,20 +452,16 @@ pkg fn schedule_viewer_tick_with_held(
         } else {
             0u32
         }
-        let age: u32 = if slot.last_sent_valid != 0u8 {
-            since
-        } else {
-            order.max(since, 16u32)
-        }
+        let age = since
         let aged = age >= sched.max_age_ticks
         if aged {
-            sched.scratch_aged[aged_len] = rank_key(age, e16, in_duel)
+            sched.scratch_aged[aged_len] = rank_key(age, e16, in_focus)
             aged_len += 1u64
-            if in_duel {
-                sched.scratch_duel_marks[e] = 2u8
+            if in_focus {
+                sched.scratch_focus_marks[e] = 2u8
             }
         }
-        if in_duel {
+        if in_focus {
             slot.accum_prio = MAX_DELTA_PRIO
             let _ = columns.set(mut sched.slots, pi, slot)
             continue
@@ -722,16 +477,16 @@ pkg fn schedule_viewer_tick_with_held(
     for e in n .. sched.max_entities {
         leave_scope(mut sched, held, base, e)
     }
-    // Aged tier (oldest first), then the duel set, then the
+    // Aged tier (oldest first), then the focus set, then the
     // top accumulator entities.
     let take_aged = order.min(sched.max_per_pkt, aged_len)
     select_ranked(mut sched.scratch_aged, aged_len, take_aged, mut sched.scratch_selected, 0u64)
     sched.aged_selected = take_aged
     let mut sel_len = take_aged
-    for i in 0u64 .. duel_len {
-        let d = sched.scratch_duel[i]
+    for i in 0u64 .. focus_len {
+        let d = sched.scratch_focus[i]
         let d64: u64 = int.widen(d.entity_id)
-        if sel_len < sched.max_per_pkt && sched.scratch_duel_marks[d64] == 1u8 {
+        if sel_len < sched.max_per_pkt && sched.scratch_focus_marks[d64] == 1u8 {
             sched.scratch_selected[sel_len] = d
             sel_len += 1u64
         }
@@ -745,7 +500,7 @@ pkg fn schedule_viewer_tick_with_held(
         mut sched.scratch_selected,
         sel_len,
     )
-    (sel_len + take_accum, duel_len)
+    (sel_len + take_accum, focus_len)
 }
 
 /// Slice-local pair index for `(viewer, entity)`, or `None` when either is out of range.
@@ -808,33 +563,32 @@ pub fn entity_in_scope(sched: PriorityScheduler, viewer: u16, target: u16) -> bo
     }
 }
 
-pub fn is_in_duel_set(sched: PriorityScheduler, viewer: u16, target: u16) -> bool {
+pub fn is_in_focus_set(sched: PriorityScheduler, viewer: u16, target: u16) -> bool {
     let pi = match sched_pair(sched, viewer, target) {
         Some(p) => p,
         None => return false
     }
     match columns.get(sched.slots, pi) {
-        Some(slot) => (slot.flags & types.SLOT_IN_DUEL) != 0u8,
+        Some(slot) => (slot.flags & types.SLOT_IN_FOCUS) != 0u8,
         None => false
     }
 }
 
-/// Number of entities in `viewer`'s current duel set (0 outside the slice).
-pub fn duel_set_len(sched: PriorityScheduler, viewer: u16) -> u64 noalloc {
+/// Number of entities in `viewer`'s current focus set (0 outside the slice).
+pub fn focus_set_len(sched: PriorityScheduler, viewer: u16) -> u64 noalloc {
     match types.slice_local(sched.viewers, viewer) {
-        Some(l) => int.widen(sched.duel_counts[l]),
+        Some(l) => int.widen(sched.focus_counts[l]),
         None => 0u64
     }
 }
 
-/// Read the `i`-th entity ID in `viewer`'s current duel set; `viewer` must lie in the slice.
-pub fn duel_set_entry(sched: PriorityScheduler, viewer: u16, i: u64) -> u16 noalloc {
-    let v_idx: u64 = int.widen(viewer)
-    let local = v_idx - sched.viewers.start
-    let stride = if sched.duel_set_max == 0u64 {
+/// Read the `i`-th entity ID in `viewer`'s current focus set; `viewer` must lie in the slice.
+pub fn focus_set_entry(sched: PriorityScheduler, viewer: u16, i: u64) -> u16 noalloc {
+    let local = int.widen(viewer) - sched.viewers.start
+    let stride = if sched.focus_set_max == 0u64 {
         1u64
     } else {
-        sched.duel_set_max
+        sched.focus_set_max
     }
-    sched.duel_sets[local * stride + i]
+    sched.focus_sets[local * stride + i]
 }

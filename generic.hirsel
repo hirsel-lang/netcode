@@ -1,0 +1,70 @@
+//! Game payloads, static bitstream codecs and recipient projections.
+
+/// Static payload codecs for this protocol. A missing base requests a full value.
+/// entity_bits counts payload bits exactly, excluding the transport record header.
+pub type Codec[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross]: send {
+    empty_input: I,
+    empty_entity: E,
+    write_input: fn(mut bitpack.Writer, I, Option[I]) -> Result[(), types.WireError],
+    read_input: fn(mut bitpack.Reader, Option[I]) -> Result[I, types.WireError],
+    write_owner: fn(mut bitpack.Writer, O) -> Result[(), types.WireError],
+    read_owner: fn(mut bitpack.Reader) -> Result[O, types.WireError],
+    entity_bits: fn(E, Option[E]) -> u64,
+    write_entity: fn(mut bitpack.Writer, E, Option[E]) -> Result[(), types.WireError],
+    read_entity: fn(mut bitpack.Reader, Option[E]) -> Result[E, types.WireError]
+}
+
+/// What one viewer may observe. Priority and focus must depend only on public data.
+pub type Projection[E: plain + send + cross]: send + cross {
+    payload: E,
+    priority: u32,
+    focus: Option[u32]
+}
+
+/// A game input with transport-owned tick metadata.
+pub type GameInput[I: plain + send + cross]: send + cross {
+    tick: u32,
+    payload: I
+}
+
+/// Authoritative owner state with transport-owned acknowledgement metadata.
+pub type OwnerState[O: plain + send + cross]: send + cross {
+    ack_input_tick: u32,
+    payload: O
+}
+
+/// Build a typed input envelope without imposing fields on the game payload.
+pub fn game_input[I: plain + send + cross](tick: u32, payload: I) -> GameInput[I] noalloc {
+    GameInput(tick, payload)
+}
+
+pub fn owner_state[O: plain + send + cross](
+    ack_input_tick: u32,
+    payload: O,
+) -> OwnerState[O] noalloc {
+    OwnerState(ack_input_tick, payload)
+}
+
+pub fn encode_owner_state[O: plain + send + cross](
+    mut w: bitpack.Writer,
+    value: OwnerState[O],
+    write_payload: fn(mut bitpack.Writer, O) -> Result[(), types.WireError],
+) -> Result[(), types.WireError] {
+    wire.write_sym(
+        mut w,
+        int.widen(value.ack_input_tick),
+        bitpack.model(int.widen(types.MODEL_TICK_U32), 4294967295u64),
+    )?
+    write_payload(mut w, value.payload)
+}
+
+pub fn decode_owner_state[O: plain + send + cross](
+    mut r: bitpack.Reader,
+    read_payload: fn(mut bitpack.Reader) -> Result[O, types.WireError],
+) -> Result[OwnerState[O], types.WireError] {
+    let tick: u32 = int.truncate(
+        wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_TICK_U32), 4294967295u64))?,
+    )
+    let payload = read_payload(mut r)?
+    Ok(OwnerState(ack_input_tick: tick, payload))
+}

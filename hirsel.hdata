@@ -5,12 +5,13 @@ pkg_v1.Workspace(
         version: "2.0.0",
         min_hirsel: "0.5.1",
         description: Some(
-            "Effect-free realtime multiplayer transport packets, priority-accumulated delta replication, duel-set scheduling, lag-compensation policy, and voxel Fog of War.",
+            "Effect-free realtime multiplayer transport packets, priority-accumulated delta replication, recipient projection, lag-compensation policy, and voxel Fog of War.",
         ),
         topics: Some(["netcode", "multiplayer", "gamedev", "udp", "replication"]),
         charge: ChargeV1,
         sources: [
             ("types.hirsel", "types"),
+            ("generic.hirsel", "generic"),
             ("clock.hirsel", "clock"),
             ("input.hirsel", "input"),
             ("baseline.hirsel", "baseline"),
@@ -46,10 +47,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/voxel",
                     major: 1,
-                    root: "sha256:7b05c0c8ed05a0e5ebf80d0427395d2fc6e14c96a463ad38f647ad19b7b43b00",
+                    root: "sha256:a770c4f145de421eb9e5dcc18eea8b38003b5c787ef4e4c1530b0bfa9ad19a44",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/voxel",
-                        rev: "3ae8b1718750132298f8b4be8e4051eddf57ffa8",
+                        rev: "f7ba38c657fef59ded89e94239de488e7f9923d6",
                     ),
                     authority: [],
                 ),

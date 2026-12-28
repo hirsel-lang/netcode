@@ -1,4 +1,4 @@
-//! Staggered-schedule enemy visibility (Fog of War) engine over voxel pyramids.
+//! Staggered-schedule pair visibility (Fog of War) engine over voxel pyramids.
 
 /// Caller-supplied Fog of War geometry and schedule configuration.
 pub type FowConfig: shareable + send + cross {
@@ -16,7 +16,8 @@ pub type FowConfig: shareable + send + cross {
 /// Entity pose & velocity input for Fog of War visibility testing.
 pub type FowEntity: shareable + send + cross {
     entity_id: u16,
-    team: u8,
+    // Equal Some(group) values bypass occlusion. None always uses geometry.
+    shared_visibility: Option[u16],
     active: bool,
     pos_x: f32,
     pos_y: f32,
@@ -29,7 +30,7 @@ pub type FowEntity: shareable + send + cross {
 pub fn empty_fow_entity() -> FowEntity noalloc {
     FowEntity(
         entity_id: 0,
-        team: 0,
+        shared_visibility: None,
         active: false,
         pos_x: 0.0f32,
         pos_y: 0.0f32,
@@ -1030,7 +1031,7 @@ pub fn test_pair_16_rays_boxes(
             }
         }
     }
-    // Velocity look-ahead probe: reveal peekers `look_ahead_s` before they cross a corner.
+    // Velocity look-ahead probe: test moving entities `look_ahead_s` before they cross a corner.
     let (fax, fay, faz) = fa
     let (fbx, fby, fbz) = fb
     if int.widen(fax) != ((int.widen(bsa.min_x) + int.widen(bsa.max_x)) >> 1i64)
@@ -1171,7 +1172,7 @@ pub fn new_fow_engine(cfg: FowConfig) -> FowEngine {
         current_slice: 0u64,
         last_vis_ms: take last_vis_ms,
         has_ever_vis: take has_ever_vis,
-        matrix: new_vis_matrix(n, true),
+        matrix: new_vis_matrix(n, false),
         pairs_tested_total: 0u64,
         boxes: take boxes,
         futs: take futs,
@@ -1182,9 +1183,9 @@ fn empty_voxel_box() -> VoxelBox noalloc {
     VoxelBox(min_x: 0i32, min_y: 0i32, min_z: 0i32, max_x: 0i32, max_y: 0i32, max_z: 0i32)
 }
 
-/// Run one staggered visibility slice (enemy-only, symmetric, with `cfg.persist_ms` hysteresis).
+/// Run one staggered visibility slice (symmetric, with `cfg.persist_ms` hysteresis).
 /// Precomputes air-safe velocity-expanded boxes once per entity (O(N)) and runs the 16-ray
-/// test on this slice's enemy pairs. Box scratch lives on `eng`, so a call allocates
+/// test on this slice's ungrouped pairs. Box scratch lives on `eng`, so a call allocates
 /// nothing.
 pub fn step_fow_slice(
     mut eng: FowEngine,
@@ -1197,6 +1198,20 @@ pub fn step_fow_slice(
     let sc = eng.slice_count
     let mut tested: u64 = 0u64
     let mut pair_seq: u64 = 0u64
+    // A diagonal bit marks an active slot from the preceding tick. Drop stale rows,
+    // columns and persistence on exit, including when the supplied range shrinks.
+    for i in 0u64 .. eng.cfg.max_entities {
+        let id: u16 = int.truncate(i)
+        if (i >= n || !entities[i].active) && vis_get(eng.matrix, id, id) {
+            for j in 0u64 .. eng.cfg.max_entities {
+                let other: u16 = int.truncate(j)
+                vis_set(mut eng.matrix, id, other, false)
+                vis_set(mut eng.matrix, other, id, false)
+                eng.has_ever_vis[i * eng.cfg.max_entities + j] = 0
+                eng.has_ever_vis[j * eng.cfg.max_entities + i] = 0
+            }
+        }
+    }
     for i in 0u64 .. n {
         if entities[i].active {
             eng.boxes[i] = entity_stationary_voxel_box(entities[i], eng.cfg)
@@ -1219,15 +1234,18 @@ pub fn step_fow_slice(
                 continue
             }
             let j16: u16 = int.truncate(j)
-            if ei.team == ej.team {
+            let p_ij = i * eng.cfg.max_entities + j
+            let p_ji = j * eng.cfg.max_entities + i
+            if option.is_some(ei.shared_visibility)
+                && ei.shared_visibility == ej.shared_visibility {
+                eng.has_ever_vis[p_ij] = 0
+                eng.has_ever_vis[p_ji] = 0
                 vis_set(mut eng.matrix, i16, j16, true)
                 vis_set(mut eng.matrix, j16, i16, true)
                 continue
             }
             let in_slice = (pair_seq % sc) == slice
             pair_seq += 1u64
-            let p_ij = i * eng.cfg.max_entities + j
-            let p_ji = j * eng.cfg.max_entities + i
             if in_slice {
                 let clear = test_pair_16_rays_boxes(
                     fw,
@@ -1251,8 +1269,8 @@ pub fn step_fow_slice(
                     vis_set(mut eng.matrix, i16, j16, persist)
                     vis_set(mut eng.matrix, j16, i16, persist)
                 }
-            } else if eng.has_ever_vis[p_ij] != 0u8
-                && now_ms > int.saturating_add(eng.last_vis_ms[p_ij], eng.cfg.persist_ms) {
+            } else if eng.has_ever_vis[p_ij] == 0u8
+                || now_ms > int.saturating_add(eng.last_vis_ms[p_ij], eng.cfg.persist_ms) {
                 if vis_get(eng.matrix, i16, j16) {
                     vis_set(mut eng.matrix, i16, j16, false)
                     vis_set(mut eng.matrix, j16, i16, false)
