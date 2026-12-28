@@ -47,10 +47,10 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/voxel",
                     major: 1,
-                    root: "sha256:a770c4f145de421eb9e5dcc18eea8b38003b5c787ef4e4c1530b0bfa9ad19a44",
+                    root: "sha256:2e46c4f189527a416a57a7697ad62184e5a58a23c882cc8a590a239e4c8616b4",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/voxel",
-                        rev: "f7ba38c657fef59ded89e94239de488e7f9923d6",
+                        rev: "def90155f2150799627e69630fac43916565833d",
                     ),
                     authority: [],
                 ),
