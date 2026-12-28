@@ -24,8 +24,8 @@ fn batch(tick: u64, a: u8, b: u8) -> rb.rollback.Batch[u8, u8] {
 
 fn simulate(
     run: rb.rollback.Run,
-    before: court.Court,
-    commands: rb.rollback.Batch[u8, u8],
+    before: View[court.Court],
+    commands: View[rb.rollback.Batch[u8, u8]],
 ) -> rb.rollback.Output[court.Court, u8] {
     assert(run.tick_hz == court.HZ)
     let state = court.step(before, commands.inputs[0], commands.inputs[1])
@@ -44,7 +44,7 @@ pub fn join(tick: u64, state: court.Court) -> History {
         content_revision: 1,
         tick_hz: court.HZ,
     )
-    result.unwrap(rb.rollback.start(run, 12, tick, state, simulate))
+    result.unwrap(rb.rollback.start(run, 12, 1, tick, state, simulate))
 }
 
 pub fn repair(mut h: History, tick: u64, state: court.Court, a: u8, b: u8) {
@@ -54,15 +54,23 @@ pub fn repair(mut h: History, tick: u64, state: court.Court, a: u8, b: u8) {
         )
     }
     assert(rb.rollback.state(h).winner == court.LEFT)
-    let observed = batch(tick, a, b)
-    let frame: rb.rollback.Output[court.Court, u8] = rb.rollback.Output(state, effects: list.new())
+    let frame: rb.rollback.Output[
+        court.Court,
+        u8,
+    ] = rb.rollback.Output(state: clone(state), effects: list.new())
     let tiny = rb.rollback.Budget(max_steps: 1, max_bytes: 67108864)
-    let Error(StepLimit) = rb.rollback.reconcile(mut h, observed, frame, tiny) else {
+    let Error(StepLimit) = rb.rollback.reconcile(mut h, batch(tick, a, b), take frame, tiny) else {
         fail("replay escaped its step limit")
     }
     assert(rb.rollback.tick(h) == HEAD && rb.rollback.state(h).winner == court.LEFT)
     let limit = rb.rollback.Budget(max_steps: 50000000, max_bytes: 67108864)
-    let changes = result.unwrap(rb.rollback.reconcile(mut h, observed, frame, limit))
+    let changes = result
+        .unwrap(rb.rollback.reconcile(
+        mut h,
+        batch(tick, a, b),
+        rb.rollback.Output(state, effects: list.new()),
+        limit,
+    ))
     let mut undone = false
     for change in changes {
         if change.phase == Reverted && change.effect.value == court.LEFT {

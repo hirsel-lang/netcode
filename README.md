@@ -91,13 +91,28 @@ it and can fill the remaining space with smaller later candidates. Only written
 records enter the sent manifest. A packet holds at most 255 records. Size the
 downlink and `max_age_ticks` for the number and maximum size of visible records.
 
-Each viewer retains 64 sent manifests with projected values. A 32-packet ACK
-window promotes those values to delta bases. The client keeps up to 32 tick
-references per entity. Delta payloads carry a bit length so a missing base
-can request a targeted full update and still decode later records. References
-expire before their low-byte tick tag can alias. A removal repeats until ACKed.
-Reentry starts a new lifetime even if the removal was lost. A full update for
-the same lifetime preserves interpolation samples.
+Each viewer retains 64 sent manifests. A manifest stores only its entity IDs,
+removal marks and 32-bit state-slot references. State values live in a bounded
+per-entity pool of 64 slots with reference counts. Equal values share the
+newest slot, while A-B-A values keep distinct referenced slots until their
+ACKs retire. If a malformed burst exhausts one entity's pool, the oldest
+unacknowledged manifest is evicted with the same loss semantics as ring
+overwrite. Normal packets cannot exhaust it because unchanged values share the newest slot. A stream with more than eight distinct unacknowledged values evicts its oldest packet and treats that packet as lost.
+
+For `V` viewers, `N = cfg.max_entities`, `K = 8` pool slots per entity, `R = 64`,
+`P = max_entities_per_packet` and `e = sizeof(E)`, the sent-history storage is
+`V*N*K*(e + 2) + V*N*4 + V*R*P*(2 + 1 + 4)` bytes, excluding list headers and
+the acknowledged per-entity arrays. The first term is state values and
+reference counts, the second is newest-slot indices, and the last is IDs,
+removal marks and packet slot references. `E` is required to implement `key` so
+sharing uses structural equality without a game-supplied equality callback.
+
+A 32-packet ACK window promotes acknowledged values to delta bases. The client
+keeps up to 32 tick references per entity. Delta payloads carry a bit length so
+a missing base can request a targeted full update and still decode later
+records. References expire before their low-byte tick tag can alias. A removal
+repeats until ACKed. Reentry starts a new lifetime even if the removal was lost.
+A full update for the same lifetime preserves interpolation samples.
 
 Late join starts with full records. For live resync call
 `transport.server_checkpoint(mut srv, viewer)`. This clears that viewer's

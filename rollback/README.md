@@ -2,15 +2,15 @@
 
 Use one `rollback.History[S, I, D, E]` per interacting group. Put all participants, shared mutable terrain, timers and random state that can affect one another in **one** `S`. Keep independent groups in separate histories. If groups start interacting, start a joint history at a common authoritative tick. Changing the rules, content, rate or seed also starts a new run.
 
-With dependency alias `rb`, the module is `rb.rollback`. The library needs no capabilities. It owns a bounded ring of whole-group snapshots and calls an ordinary function chosen at startup. The following example uses two coupled counters, accepted impulses, ordered transfer decisions and a numeric effect payload.
+With dependency alias `rb`, the module is `rb.rollback`. The library needs no capabilities. It owns a bounded ring of whole-group snapshots and calls an ordinary function chosen at startup. `start(run, window, max_effects_per_tick, tick, initial, step)` reserves the frame ring and effect-change scratch once. The configured effect limit is part of the history contract. The following example uses two coupled counters, accepted impulses, ordered transfer decisions and a numeric effect payload.
 
 ```hirsel
 type Group: key { left: u64, right: u64 }
 
 fn simulate(
     run: rb.rollback.Run,
-    before: Group,
-    batch: rb.rollback.Batch[u64, u64],
+    before: View[Group],
+    batch: View[rb.rollback.Batch[u64, u64]],
 ) -> rb.rollback.Output[Group, u64] {
     let mut left = before.left
     let mut right = before.right
@@ -30,17 +30,17 @@ fn simulate(
 
 fn example() -> Result[Group, rb.rollback.Refusal] {
     let run = rb.rollback.Run(group: 7, seed: 12, rules_revision: 4, content_revision: 8, tick_hz: 60)
-    let mut h = rb.rollback.start(run, 32, 0, Group(left: 2, right: 3), simulate)?
+    let mut h = rb.rollback.start(run, 32, 2, 0, Group(left: 2, right: 3), simulate)?
     let predicted = rb.rollback.advance(mut h, rb.rollback.Batch(tick: 1, inputs: [1], decisions: [4]))?
     let late = rb.rollback.Batch(tick: 1u64, inputs: [3u64], decisions: [4u64])
     let budget = rb.rollback.Budget(max_steps: 1000000, max_bytes: 4194304)
-    let revised = rb.rollback.correct(mut h, late, budget)?
+    let revised = rb.rollback.correct(mut h, take late, budget)?
     let final = rb.rollback.confirm(mut h, 1)?
     Ok(clone(rb.rollback.state(h)))
 }
 ```
 
-Here the first effect predicts 6, the correction reverts 6 and predicts 7, and confirmation commits 7. The final group has 1 on the left and 7 on the right. In a consumer, dispatch each returned list in order. Never perform presentation or external I/O inside the step.
+Here the first effect predicts 6, the correction reverts 6 and predicts 7, and confirmation commits 7. The final group has 1 on the left and 7 on the right. `advance`, `confirm`, `correct` and `reconcile` return a view of preallocated change scratch. Dispatch it before the next history operation. The step borrows the previous state and batch, so the library does not clone them during replay. The step owns its returned `Output` and may allocate state-owned lists. Never perform presentation or external I/O inside the step.
 
 ## Tick and effect rules
 
@@ -52,8 +52,8 @@ Here the first effect predicts 6, the correction reverts 6 and predicts 7, and c
 
 ## Budgets and recordings
 
-A replay stages only its replacement suffix and effect changes under Hirsel `bound steps` and `bound bytes`. These are logical step and allocation limits, independent of tick rate and game rules. `StepLimit`, `ByteLimit`, `StepFailed` and duplicate causes leave the original history and delivery frontier untouched. Retry with a larger allowance or resynchronize. Successful installation moves the staged frames into existing slots. The window bounds the number of retained frames plus one anchor. Size the caller’s state, batches, live steps and checkpoints separately.
+A replay stages only its replacement suffix and effect changes under Hirsel `bound steps` and `bound bytes`. The history reserves two rings of `window` batches and outputs, a replay-output scratch of `window` option slots, and change scratch for `2 * (window + 1) * max_effects_per_tick` entries at `start`. The formula covers up to `max_effects_per_tick` old and new effects for every retained tick plus one confirmation or eviction edge. The game step may allocate its returned `Output` and any state-owned lists. The library steady send, confirmation and callback paths use reserved storage. These are logical step and allocation limits, independent of tick rate and game rules. `StepLimit`, `ByteLimit`, `StepFailed` and duplicate causes leave the retained tape and delivery frontier untouched. Retry with a larger allowance or resynchronize. Successful installation overwrites existing ring slots. The window bounds the number of retained batches and outputs plus one anchor. Size the caller’s state, batches, live steps and checkpoints separately.
 
-`checkpoint(h)` copies the retained recording in memory, including the anchor and confirmation frontier. `resume(take saved, simulate)` consumes it with the same step and emits nothing. Read `run`, `tick`, `state`, `state_at` and `recorded` to inspect the trace. The anchor has a state only. Persist batches before eviction if a longer recording is needed.
+`checkpoint(h)` copies the retained recording in memory, including the anchor and confirmation frontier. `resume(take saved, simulate)` consumes it with the same step and emits nothing. Read `run`, `tick`, `state` and `recorded` to inspect the trace. Use `with_state_at(h, tick, scoped fn(View[S]) -> T)` for lag compensation. It lends a retained world only during the callback and returns `None` for expired or future ticks. There is no escaping state view and there is no separate `state_at` API. `correct` and `reconcile` take ownership of the replacement batch and, for reconciliation, the authoritative output. Persist batches before eviction if a longer recording is needed.
 
 `first_divergence(a, b, same_state)` compares retained runs, anchor states, ordered inputs and decisions, post-states and effect lists. It requires `key` on inputs and decisions and a caller-supplied state comparison, so states may contain floats. A metadata mismatch reports the anchor tick. Different ranges report the first missing tick. Confirmation timing is excluded. See [the differential law](laws.hirsel) for checkpoint, budget and replay examples.

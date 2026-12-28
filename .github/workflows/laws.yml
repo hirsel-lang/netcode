@@ -25,10 +25,12 @@ jobs:
       paths: |-
         .
         io
+        rollback
         session
       tests: |-
         . --fixture package=. --grant Tasks --grant Clock
         io --grant Tasks --grant Clock --grant 'Net=UdpBind 127.0.0.1/32 0-65535;UdpSend 127.0.0.1/32 0-65535'
+        rollback
         session
       required: |-
         hirsel.ai/netcode@2/laws/law_admission_check_does_not_spend_or_claim_slots
@@ -38,6 +40,7 @@ jobs:
         hirsel.ai/netcode@2/laws/law_burst_loss_delta_convergence
         hirsel.ai/netcode@2/laws/law_ch1_fifo_order_and_refusal
         hirsel.ai/netcode@2/laws/law_clock_pid_stability_under_drift_and_jitter
+        hirsel.ai/netcode@2/laws/law_compact_baseline_differential
         hirsel.ai/netcode@2/laws/law_codec_byte_exact_roundtrip
         hirsel.ai/netcode@2/laws/law_control_events_drained_once_in_order
         hirsel.ai/netcode@2/laws/law_datagram_full_size_edges
@@ -87,6 +90,7 @@ jobs:
         hirsel.ai/netcode@2/laws/law_yojimbo_authenticated_block
         hirsel.ai/netcode@2/laws/law_yojimbo_authenticated_wrap
         hirsel.ai/netcode@2/laws/law_zero_alloc_hot_loop
+        hirsel.ai/netcode_rollback@1/laws/bounded_history_edges_callback_and_atomic_refusal
         hirsel.ai/netcode@2/laws/law_zero_starvation_and_focus_set_rewind
         hirsel.ai/netcode_io@2/laws/law_fow_unit_matches_inline_engine
         hirsel.ai/netcode_io@2/laws/law_fuzz_udp_batch_refusals_and_peer_isolation

@@ -90,7 +90,7 @@ pub type SnapshotToSeal: send {
 pub type NetServer[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ]: send {
     config: types.NetConfig,
     codec: generic.Codec[I, O, E],
@@ -110,7 +110,11 @@ pub type NetServer[
 
 /// Allocate a server owning the viewers in `viewers` (`0..cfg.max_entities` for every viewer).
 /// Per-viewer state scales with the slice length. Refuses a reversed or out-of-range slice.
-pub fn new_net_server[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross](
+pub fn new_net_server[
+    I: plain + send + cross,
+    O: plain + send + cross,
+    E: plain + send + cross + key,
+](
     cfg: types.NetConfig,
     viewers: types.ViewerSlice,
     cookie_k0: u64,
@@ -149,12 +153,11 @@ pub fn new_net_server[I: plain + send + cross, O: plain + send + cross, E: plain
     ))
 }
 
-pub fn activate_peer[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross](
-    mut srv: NetServer[I, O, E],
-    client_id: u16,
-    conn_id: u16,
-    peer_addr: Addr,
-) noalloc {
+pub fn activate_peer[
+    I: plain + send + cross,
+    O: plain + send + cross,
+    E: plain + send + cross + key,
+](mut srv: NetServer[I, O, E], client_id: u16, conn_id: u16, peer_addr: Addr) noalloc {
     let local = match types.slice_local(srv.viewers, client_id) {
         Some(l) => l,
         None => return
@@ -176,10 +179,11 @@ pub fn activate_peer[I: plain + send + cross, O: plain + send + cross, E: plain 
 
 /// Invalidate references without resetting packet counters, keys or pacing. Every later
 /// snapshot carries the epoch so losing the first packet cannot lose the checkpoint.
-pub fn server_checkpoint[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross](
-    mut srv: NetServer[I, O, E],
-    viewer: u16,
-) -> bool {
+pub fn server_checkpoint[
+    I: plain + send + cross,
+    O: plain + send + cross,
+    E: plain + send + cross + key,
+](mut srv: NetServer[I, O, E], viewer: u16) -> bool {
     let Some(local) = types.slice_local(srv.viewers, viewer) else {
         return false
     }
@@ -202,7 +206,7 @@ pub fn server_checkpoint[I: plain + send + cross, O: plain + send + cross, E: pl
 pub fn server_rewind_rtt_ns[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ](srv: NetServer[I, O, E], client_id: u16) -> Option[u64] noalloc {
     let local = types.slice_local(srv.viewers, client_id)?
     if !srv.peers[local].active {
@@ -221,7 +225,7 @@ pub fn server_rewind_rtt_ns[
 pub fn server_note_snapshot_sent[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ](mut srv: NetServer[I, O, E], send: SnapshotSend, sent_ns: u64) -> bool noalloc {
     let Some(local) = types.slice_local(srv.viewers, send.viewer) else {
         return false
@@ -279,7 +283,7 @@ fn sample_peer_rtt[I: plain + send + cross](
 pub fn queue_control_event[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ](mut srv: NetServer[I, O, E], client_id: u16, ev: types.ControlEvent) -> bool noalloc {
     let local = match types.slice_local(srv.viewers, client_id) {
         Some(l) => l,
@@ -301,7 +305,7 @@ pub fn queue_control_event[
 pub fn queue_block_fragment[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ](
     mut srv: NetServer[I, O, E],
     client_id: u16,
@@ -334,7 +338,7 @@ pub fn queue_block_fragment[
 pub fn server_handle_input_payload[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ](
     mut srv: NetServer[I, O, E],
     client_id: u16,
@@ -382,7 +386,11 @@ pub fn server_handle_input_payload[
 }
 
 /// Greedily emit the selected range in order. Oversized records leave room for later candidates.
-fn emit_state_records[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross](
+fn emit_state_records[
+    I: plain + send + cross,
+    O: plain + send + cross,
+    E: plain + send + cross + key,
+](
     mut srv: NetServer[I, O, E],
     mut w: bitpack.Writer,
     mut chosen: u64,
@@ -443,7 +451,7 @@ fn emit_state_records[I: plain + send + cross, O: plain + send + cross, E: plain
 /// Write a `DELTA_REMOVE` for every entity the client may hold that is out of this tick's
 /// scope (despawned, hidden, or past the entity count), in ascending id order while it fits.
 /// A removal is resent in every snapshot until the client acknowledges one.
-fn emit_removals[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross](
+fn emit_removals[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross + key](
     mut srv: NetServer[I, O, E],
     mut w: bitpack.Writer,
     mut chosen: u64,
@@ -465,7 +473,7 @@ fn emit_removals[I: plain + send + cross, O: plain + send + cross, E: plain + se
 /// Write the snapshot body for slice-local viewer `local` into `w`: the aged tier of the
 /// scheduler's selection, then pending removals, then the rest of the selection.
 /// Returns `(record_count, header_end_bit)`.
-fn emit_snapshot[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross](
+fn emit_snapshot[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross + key](
     mut srv: NetServer[I, O, E],
     mut w: bitpack.Writer,
     local: u64,
@@ -540,7 +548,7 @@ fn emit_snapshot[I: plain + send + cross, O: plain + send + cross, E: plain + se
 pub fn server_build_snapshot_plain[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ](
     mut srv: NetServer[I, O, E],
     client_id: u16,
@@ -558,7 +566,7 @@ pub fn server_build_snapshot_plain[
 pub fn server_build_snapshot_plain_with_trailer[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ](
     mut srv: NetServer[I, O, E],
     client_id: u16,
@@ -654,7 +662,7 @@ pub fn server_build_snapshot_plain_with_trailer[
 pub fn server_seal_snapshot[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ](
     mut srv: NetServer[I, O, E],
     mut sealer: packet.Sealer,
@@ -671,7 +679,7 @@ pub fn server_seal_snapshot[
 pub fn server_seal_snapshot_with_trailer[
     I: plain + send + cross,
     O: plain + send + cross,
-    E: plain + send + cross,
+    E: plain + send + cross + key,
 ](
     mut srv: NetServer[I, O, E],
     mut sealer: packet.Sealer,

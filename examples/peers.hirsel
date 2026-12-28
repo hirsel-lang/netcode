@@ -205,8 +205,19 @@ fn projected(id: u16, frame: messages.Update, plan: u8) -> (Bytes, List[messages
     let mut srv = server()
     netcode.transport.activate_peer(mut srv, id, id + 1, address(id))
     srv.server_tick = int.narrow(rally.TURN)
-    let _ = build(mut srv, id, frame, plan)
-    (clone(srv.scratch.plain), clone(srv.baselines.manifest_states))
+    let seq = build(mut srv, id, frame, plan)
+    let mi = option.unwrap(netcode.baseline.manifest_index(srv.baselines, id, seq))
+    let count: u64 = int.widen(srv.baselines.manifests[mi].entity_count)
+    let mut states: List[messages.Player] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        if !netcode.baseline.manifest_entry_is_removal(srv.baselines, mi, i) {
+            let Some(state) = netcode.baseline.manifest_entry_state(srv.baselines, mi, i) else {
+                fail("missing manifest state")
+            }
+            list.push(mut states, state)
+        }
+    }
+    (clone(srv.scratch.plain), take states)
 }
 
 pub fn hidden(frame: messages.Update) {

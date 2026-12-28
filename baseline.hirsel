@@ -1,5 +1,11 @@
 //! Recipient-local sent projections and acknowledged delta baselines.
 
+const NO_STATE_SLOT: u32 = 4294967295u32
+
+// Eight historical values per entity cover ordinary ACK delay. Exhaustion evicts the oldest
+// unacknowledged packet, preserving loss semantics without an unbounded allocation.
+const STATE_POOL_SLOTS_PER_ENTITY: u64 = 8
+
 /// One sent packet manifest header (entity IDs live in flat `ServerBaselines[E].manifest_ids`).
 pub type SentManifestMeta: key + send + cross {
     seq: u32,
@@ -27,12 +33,14 @@ pub fn empty_sent_manifest_meta() -> SentManifestMeta noalloc {
 /// (wrapping), when the client cannot hold the entity (`held` is clear) or a removal was sent
 /// after the pair's newest state record, acknowledged or not. A NACK resync or a full state
 /// sent before the first ACK keeps the generation.
-pub type ServerBaselines[E: plain + send + cross]: send {
+pub type ServerBaselines[E: plain + send + cross + key]: send {
     max_entities: u64,
     max_per_pkt: u64,
     viewers: types.ViewerSlice,
     empty: E,
-    manifest_states: List[E],
+    state_pool: List[E],
+    state_refs: List[u16],
+    newest_slots: List[u32],
     acked_states: List[E],
     acked_ticks: List[u32],
     has_acked: List[u8],
@@ -43,13 +51,15 @@ pub type ServerBaselines[E: plain + send + cross]: send {
     removal_ticks: List[u32],
     lives: List[u8],
     manifests: List[SentManifestMeta],
+    evict_cursors: List[u8],
     manifest_ids: List[u16],
     // 1 where the matching `manifest_ids` entry is a removal rather than a state record.
-    manifest_removals: List[u8]
+    manifest_removals: List[u8],
+    manifest_slots: List[u32]
 }
 
 /// Allocate baselines for the viewers in `viewers` (`0..cfg.max_entities` for every viewer).
-pub fn new_server_baselines[E: plain + send + cross](
+pub fn new_server_baselines[E: plain + send + cross + key](
     cfg: types.NetConfig,
     viewers: types.ViewerSlice,
     empty: E,
@@ -58,6 +68,7 @@ pub fn new_server_baselines[E: plain + send + cross](
     let n = cfg.max_entities
     let per_pkt = types.max_entities_per_packet(cfg)
     let pairs = types.slice_len(viewers) * n
+    let pool_total = pairs * STATE_POOL_SLOTS_PER_ENTITY
     let mut acked_states: List[E] = list.with_capacity(pairs)
     list.fill(mut acked_states, pairs, empty)
     let mut acked_ticks: List[u32] = list.with_capacity(pairs)
@@ -76,22 +87,33 @@ pub fn new_server_baselines[E: plain + send + cross](
     list.fill(mut removal_ticks, pairs, 0u32)
     let mut lives: List[u8] = list.with_capacity(pairs)
     list.fill(mut lives, pairs, 0u8)
+    let mut state_pool: List[E] = list.with_capacity(pool_total)
+    list.fill(mut state_pool, pool_total, empty)
+    let mut state_refs: List[u16] = list.with_capacity(pool_total)
+    list.fill(mut state_refs, pool_total, 0u16)
+    let mut newest_slots: List[u32] = list.with_capacity(pairs)
+    list.fill(mut newest_slots, pairs, NO_STATE_SLOT)
     let man_total = types.slice_len(viewers) * types.RING_SIZE
     let mut manifests: List[SentManifestMeta] = list.with_capacity(man_total)
     list.fill(mut manifests, man_total, empty_sent_manifest_meta())
+    let viewer_count = types.slice_len(viewers)
+    let mut evict_cursors: List[u8] = list.with_capacity(viewer_count)
+    list.fill(mut evict_cursors, viewer_count, 0u8)
     let ids_total = man_total * per_pkt
-    let mut manifest_states: List[E] = list.with_capacity(ids_total)
-    list.fill(mut manifest_states, ids_total, empty)
     let mut manifest_ids: List[u16] = list.with_capacity(ids_total)
     list.fill(mut manifest_ids, ids_total, 0u16)
     let mut manifest_removals: List[u8] = list.with_capacity(ids_total)
     list.fill(mut manifest_removals, ids_total, 0u8)
+    let mut manifest_slots: List[u32] = list.with_capacity(ids_total)
+    list.fill(mut manifest_slots, ids_total, NO_STATE_SLOT)
     Ok(ServerBaselines(
         max_entities: n,
         max_per_pkt: per_pkt,
         viewers,
         empty,
-        manifest_states: take manifest_states,
+        state_pool: take state_pool,
+        state_refs: take state_refs,
+        newest_slots: take newest_slots,
         acked_states: take acked_states,
         acked_ticks: take acked_ticks,
         has_acked: take has_acked,
@@ -102,8 +124,10 @@ pub fn new_server_baselines[E: plain + send + cross](
         removal_ticks: take removal_ticks,
         lives: take lives,
         manifests: take manifests,
+        evict_cursors: take evict_cursors,
         manifest_ids: take manifest_ids,
         manifest_removals: take manifest_removals,
+        manifest_slots: take manifest_slots,
     ))
 }
 
@@ -114,7 +138,7 @@ pub fn pair_index(max_entities: u64, local: u64, entity: u16) -> u64 noalloc {
 }
 
 /// Manifest slot for `viewer`'s packet `seq`, or `None` when `viewer` lies outside the slice.
-pub fn manifest_index[E: plain + send + cross](
+pub fn manifest_index[E: plain + send + cross + key](
     b: ServerBaselines[E],
     viewer: u16,
     seq: u32,
@@ -126,7 +150,46 @@ pub fn manifest_index[E: plain + send + cross](
 
 /// Forget every pair of `viewer`. The life generations stay, so each entity's next state
 /// record starts a lifetime whose generation differs from the one before the reset.
-pub fn reset_viewer_baselines[E: plain + send + cross](
+fn release_manifest[E: plain + send + cross + key](mut b: ServerBaselines[E], mi: u64) noalloc {
+    if !b.manifests[mi].valid {
+        return
+    }
+    let count: u64 = int.widen(b.manifests[mi].entity_count)
+    let base = mi * b.max_per_pkt
+    for i in 0u64 .. count {
+        if b.manifest_removals[base + i] == 0u8 {
+            let slot = b.manifest_slots[base + i]
+            if slot != NO_STATE_SLOT && b.state_refs[slot] > 0u16 {
+                b.state_refs[slot] -= 1u16
+            }
+            b.manifest_slots[base + i] = NO_STATE_SLOT
+        }
+    }
+}
+
+fn evict_oldest_manifest[E: plain + send + cross + key](
+    mut b: ServerBaselines[E],
+    local: u64,
+) -> bool noalloc {
+    let base = local * types.RING_SIZE
+    let mut cursor: u64 = int.widen(b.evict_cursors[local])
+    for _ in 0u64 .. types.RING_SIZE {
+        let mi = base + cursor
+        let m = b.manifests[mi]
+        cursor = (cursor + 1u64) & types.RING_MASK
+        if m.valid && !m.acked {
+            release_manifest(mut b, mi)
+            b.manifests[mi] = empty_sent_manifest_meta()
+            b.evict_cursors[local] = int.truncate(cursor)
+            return true
+        }
+    }
+    false
+}
+
+/// Forget every pair of `viewer`. The life generations stay, so each entity's next state
+/// record starts a lifetime whose generation differs from the one before the reset.
+pub fn reset_viewer_baselines[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
     viewer: u16,
 ) noalloc {
@@ -135,6 +198,9 @@ pub fn reset_viewer_baselines[E: plain + send + cross](
         None => return
     }
     let base = local * b.max_entities
+    for s in 0u64 .. types.RING_SIZE {
+        release_manifest(mut b, local * types.RING_SIZE + s)
+    }
     for e in 0u64 .. b.max_entities {
         let idx = base + e
         b.acked_ticks[idx] = 0u32
@@ -144,6 +210,7 @@ pub fn reset_viewer_baselines[E: plain + send + cross](
         b.state_ticks[idx] = 0u32
         b.removal_sent[idx] = 0u8
         b.removal_ticks[idx] = 0u32
+        b.newest_slots[idx] = NO_STATE_SLOT
     }
     let mbase = local * types.RING_SIZE
     for s in 0u64 .. types.RING_SIZE {
@@ -151,7 +218,7 @@ pub fn reset_viewer_baselines[E: plain + send + cross](
     }
 }
 
-pub fn clear_viewer_entity_baseline[E: plain + send + cross](
+pub fn clear_viewer_entity_baseline[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
     viewer: u16,
     entity: u16,
@@ -171,7 +238,7 @@ pub fn clear_viewer_entity_baseline[E: plain + send + cross](
 }
 
 /// Apply targeted NACK entity IDs requesting FullState resyncs for specific entities.
-pub fn apply_nack_ids[E: plain + send + cross](
+pub fn apply_nack_ids[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
     viewer: u16,
     nack_count: u8,
@@ -196,13 +263,14 @@ pub fn apply_nack_ids[E: plain + send + cross](
     }
 }
 
-pub fn begin_sent_manifest[E: plain + send + cross](
+pub fn begin_sent_manifest[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
     viewer: u16,
     seq: u32,
     sent_tick: u32,
 ) noalloc {
     if let Some(mi) = manifest_index(b, viewer, seq) {
+        release_manifest(mut b, mi)
         b.manifests[
             mi
         ] = SentManifestMeta(seq, sent_tick, acked: false, valid: true, entity_count: 0)
@@ -211,7 +279,7 @@ pub fn begin_sent_manifest[E: plain + send + cross](
 
 /// Append `entity` to `viewer`'s manifest for packet `seq`. Returns the pair index, or `None`
 /// when the viewer, entity or manifest capacity is out of range and nothing was recorded.
-fn record_manifest_entry[E: plain + send + cross](
+fn record_manifest_entry[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
     viewer: u16,
     seq: u32,
@@ -234,11 +302,12 @@ fn record_manifest_entry[E: plain + send + cross](
     } else {
         0u8
     }
+    b.manifest_slots[mi * b.max_per_pkt + c] = NO_STATE_SLOT
     b.manifests[mi].entity_count = int.truncate(c + 1u64)
     Some(pair_index(b.max_entities, local, entity))
 }
 
-fn starts_life[E: plain + send + cross](b: ServerBaselines[E], pi: u64) -> bool noalloc {
+fn starts_life[E: plain + send + cross + key](b: ServerBaselines[E], pi: u64) -> bool noalloc {
     b.held[pi] == 0u8
         || (b.removal_sent[pi] != 0u8 && !types.tick_after(b.state_ticks[pi], b.removal_ticks[pi]))
 }
@@ -246,7 +315,7 @@ fn starts_life[E: plain + send + cross](b: ServerBaselines[E], pi: u64) -> bool 
 /// The life generation `viewer`'s next state record for `entity` carries: the current one, or
 /// the next (wrapping) when that record starts a new lifetime. Reads only; `record_sent_entity`
 /// commits it.
-pub fn record_life[E: plain + send + cross](
+pub fn record_life[E: plain + send + cross + key](
     b: ServerBaselines[E],
     viewer: u16,
     entity: u16,
@@ -266,9 +335,45 @@ pub fn record_life[E: plain + send + cross](
     }
 }
 
+fn find_state_slot[E: plain + send + cross + key](
+    mut b: ServerBaselines[E],
+    pi: u64,
+    state: E,
+    sent_tick: u32,
+) -> Option[u32] noalloc {
+    let newest = b.newest_slots[pi]
+    if newest != NO_STATE_SLOT {
+        if b.state_refs[newest] == 0u16 || b.state_pool[newest] == state {
+            return Some(newest)
+        }
+    }
+    let first = pi * STATE_POOL_SLOTS_PER_ENTITY
+    for i in 0u64 .. STATE_POOL_SLOTS_PER_ENTITY {
+        let slot = first + i
+        if b.state_refs[slot] == 0u16 {
+            return Some(int.truncate(slot))
+        }
+    }
+    let local = pi / b.max_entities
+    for _ in 0u64 .. STATE_POOL_SLOTS_PER_ENTITY {
+        if !evict_oldest_manifest(mut b, local) {
+            return None
+        }
+        for i in 0u64 .. STATE_POOL_SLOTS_PER_ENTITY {
+            let slot = first + i
+            if b.state_refs[slot] == 0u16 {
+                return Some(int.truncate(slot))
+            }
+        }
+    }
+    None
+}
+
 /// Record a state record for `entity` in packet `seq`: from now on the client may hold it.
-/// Commits the life generation `record_life` gave the record.
-pub fn record_sent_entity[E: plain + send + cross](
+/// A repeated value shares the entity's newest pool slot. The pool is bounded to eight slots per
+/// entity. If a stream exhausts it, the oldest unacknowledged packet is evicted using the same
+/// loss semantics as ring overwrite.
+pub fn record_sent_entity[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
     viewer: u16,
     seq: u32,
@@ -277,8 +382,15 @@ pub fn record_sent_entity[E: plain + send + cross](
 ) noalloc {
     if let Some(pi) = record_manifest_entry(mut b, viewer, seq, entity, false) {
         let mi = option.unwrap(manifest_index(b, viewer, seq))
+        let Some(slot) = find_state_slot(mut b, pi, state, b.manifests[mi].sent_tick) else {
+            b.manifests[mi].entity_count -= 1u16
+            return
+        }
+        b.state_pool[slot] = state
+        b.state_refs[slot] += 1u16
+        b.newest_slots[pi] = slot
         let count: u64 = int.widen(b.manifests[mi].entity_count)
-        b.manifest_states[mi * b.max_per_pkt + count - 1] = state
+        b.manifest_slots[mi * b.max_per_pkt + count - 1u64] = slot
         if starts_life(b, pi) {
             b.lives[pi] = int.wrapping_add(b.lives[pi], 1u8)
         }
@@ -289,7 +401,7 @@ pub fn record_sent_entity[E: plain + send + cross](
 
 /// Record a `DELTA_REMOVE` for `entity` in packet `seq` and delete the pair's acknowledged
 /// baseline, so the entity's next state record is a full state.
-pub fn record_sent_removal[E: plain + send + cross](
+pub fn record_sent_removal[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
     viewer: u16,
     seq: u32,
@@ -306,7 +418,7 @@ pub fn record_sent_removal[E: plain + send + cross](
 
 /// Whether the client may hold `entity` for `viewer`: a state record was sent and no later
 /// removal has been acknowledged.
-pub fn client_may_hold[E: plain + send + cross](
+pub fn client_may_hold[E: plain + send + cross + key](
     b: ServerBaselines[E],
     viewer: u16,
     entity: u16,
@@ -319,7 +431,7 @@ pub fn client_may_hold[E: plain + send + cross](
 }
 
 /// Read the `i`-th entity ID stored in manifest `mi`.
-pub fn manifest_entity_id[E: plain + send + cross](
+pub fn manifest_entity_id[E: plain + send + cross + key](
     b: ServerBaselines[E],
     mi: u64,
     i: u64,
@@ -328,7 +440,7 @@ pub fn manifest_entity_id[E: plain + send + cross](
 }
 
 /// Whether the `i`-th entry of manifest `mi` is a removal rather than a state record.
-pub fn manifest_entry_is_removal[E: plain + send + cross](
+pub fn manifest_entry_is_removal[E: plain + send + cross + key](
     b: ServerBaselines[E],
     mi: u64,
     i: u64,
@@ -336,8 +448,25 @@ pub fn manifest_entry_is_removal[E: plain + send + cross](
     b.manifest_removals[mi * b.max_per_pkt + i] != 0u8
 }
 
+/// Read the state carried by a manifest entry. Removal entries have no state.
+pub fn manifest_entry_state[E: plain + send + cross + key](
+    b: ServerBaselines[E],
+    mi: u64,
+    i: u64,
+) -> Option[E] noalloc {
+    if b.manifest_removals[mi * b.max_per_pkt + i] != 0u8 {
+        return None
+    }
+    let slot = b.manifest_slots[mi * b.max_per_pkt + i]
+    if slot == NO_STATE_SLOT {
+        None
+    } else {
+        Some(b.state_pool[slot])
+    }
+}
+
 /// Process an ACK for packet `seq` received from `viewer` (safe under burst-loss eviction).
-pub fn on_packet_acked[E: plain + send + cross](
+pub fn on_packet_acked[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
     viewer: u16,
     current_server_tick: u32,
@@ -355,6 +484,7 @@ pub fn on_packet_acked[E: plain + send + cross](
     b.manifests[mi].acked = true
     let sent_tick = b.manifests[mi].sent_tick
     if int.wrapping_sub(current_server_tick, sent_tick) >= 64u32 {
+        release_manifest(mut b, mi)
         return 0u64
     }
     let count: u64 = int.widen(b.manifests[mi].entity_count)
@@ -375,18 +505,23 @@ pub fn on_packet_acked[E: plain + send + cross](
             continue
         }
         if b.has_acked[pi] == 0u8 || types.tick_after(sent_tick, b.acked_ticks[pi]) {
-            b.acked_states[pi] = b.manifest_states[id_base + i]
+            let slot = b.manifest_slots[id_base + i]
+            if slot == NO_STATE_SLOT {
+                continue
+            }
+            b.acked_states[pi] = b.state_pool[slot]
             b.acked_ticks[pi] = sent_tick
             b.has_acked[pi] = 1u8
             b.force_full[pi] = 0u8
             updated += 1u64
         }
     }
+    release_manifest(mut b, mi)
     updated
 }
 
 /// Process a 32-bit ACK window `(ack, ack_bits)` covering `[ack - 31 .. ack]`.
-pub fn process_ack_window[E: plain + send + cross](
+pub fn process_ack_window[E: plain + send + cross + key](
     mut b: ServerBaselines[E],
     viewer: u16,
     current_server_tick: u32,
@@ -411,7 +546,7 @@ pub fn process_ack_window[E: plain + send + cross](
 
 /// Select baseline for `(viewer, entity)`. Returns `(is_full, base_tick_tag, baseline_state)`;
 /// a viewer outside the slice or an out-of-range entity always gets a full state.
-pub fn select_baseline[E: plain + send + cross](
+pub fn select_baseline[E: plain + send + cross + key](
     b: ServerBaselines[E],
     viewer: u16,
     entity: u16,
@@ -439,7 +574,7 @@ pub fn select_baseline[E: plain + send + cross](
 const MAX_BASELINE_AGE_TICKS: u32 = 192
 
 /// Whether the acknowledged baseline of `(viewer, entity)` is too old to name by its tag.
-pkg fn baseline_expired[E: plain + send + cross](
+pkg fn baseline_expired[E: plain + send + cross + key](
     b: ServerBaselines[E],
     viewer: u16,
     entity: u16,

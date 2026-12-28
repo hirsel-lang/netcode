@@ -5760,3 +5760,157 @@ fn law_remote_pose_one_bracket() -> Result[(), ()] {
     }
     Ok(())
 }
+
+type CompactRefState {
+    has_acked: bool,
+    ack_tick: u32,
+    ack_value: i32,
+    held: bool,
+    newest_tick: u32,
+    removal_sent: bool,
+    removal_tick: u32
+}
+
+type CompactRefEntry {
+    entity: u16,
+    removal: bool,
+    value: i32
+}
+
+type CompactRefPacket {
+    seq: u32,
+    tick: u32,
+    valid: bool,
+    acked: bool,
+    entries: List[CompactRefEntry]
+}
+
+type CompactRefModel {
+    packets: List[CompactRefPacket],
+    states: List[CompactRefState]
+}
+
+fn compact_ref_state() -> CompactRefState {
+    CompactRefState(
+        has_acked: false,
+        ack_tick: 0,
+        ack_value: 0,
+        held: false,
+        newest_tick: 0,
+        removal_sent: false,
+        removal_tick: 0,
+    )
+}
+
+fn compact_ref_packet() -> CompactRefPacket {
+    CompactRefPacket(seq: 0, tick: 0, valid: false, acked: false, entries: list.new())
+}
+
+fn compact_ref_begin(mut m: CompactRefModel, seq: u32, tick: u32) {
+    let i: u64 = int.widen(seq) & types.RING_MASK
+    m.packets[i] = CompactRefPacket(seq, tick, valid: true, acked: false, entries: list.new())
+}
+
+fn compact_ref_add(mut m: CompactRefModel, seq: u32, entity: u16, removal: bool, value: i32) {
+    let i: u64 = int.widen(seq) & types.RING_MASK
+    list.push(mut m.packets[i].entries, CompactRefEntry(entity, removal, value))
+    let e: u64 = int.widen(entity)
+    if removal {
+        m.states[e].has_acked = false
+        m.states[e].removal_sent = true
+        m.states[e].removal_tick = m.packets[i].tick
+    } else {
+        m.states[e].held = true
+        m.states[e].newest_tick = m.packets[i].tick
+    }
+}
+
+fn compact_ref_ack(mut m: CompactRefModel, current: u32, seq: u32) {
+    let i: u64 = int.widen(seq) & types.RING_MASK
+    if !m.packets[i].valid || m.packets[i].seq != seq || m.packets[i].acked {
+        return
+    }
+    m.packets[i].acked = true
+    let sent = m.packets[i].tick
+    if int.wrapping_sub(current, sent) >= 64u32 {
+        return
+    }
+    for entry in m.packets[i].entries {
+        let e: u64 = int.widen(entry.entity)
+        if entry.removal {
+            if types.tick_after(sent, m.states[e].newest_tick) {
+                m.states[e].held = false
+            }
+        } else if m.states[e].removal_sent && !types.tick_after(sent, m.states[e].removal_tick) {
+            continue
+        } else if !m.states[e].has_acked || types.tick_after(sent, m.states[e].ack_tick) {
+            m.states[e].has_acked = true
+            m.states[e].ack_tick = sent
+            m.states[e].ack_value = entry.value
+        }
+    }
+}
+
+@test
+fn law_compact_baseline_differential() -> Result[(), ()] {
+    let mut cfg = removal_config()
+    cfg.max_entities = 3u64
+    cfg.max_datagram_bytes = 1200u64
+    let slice = types.ViewerSlice(start: 0, end: 1)
+    let mut actual = result.unwrap(baseline.new_server_baselines(cfg, slice, 0i32))
+    let mut packets: List[CompactRefPacket] = list.with_capacity(types.RING_SIZE)
+    for _ in 0u64 .. types.RING_SIZE {
+        list.push(mut packets, compact_ref_packet())
+    }
+    let mut states: List[CompactRefState] = list.with_capacity(cfg.max_entities)
+    for _ in 0u64 .. cfg.max_entities {
+        list.push(mut states, compact_ref_state())
+    }
+    let mut model = CompactRefModel(packets: take packets, states: take states)
+    for tick in 1u32 ..= 88u32 {
+        let seq = tick
+        baseline.begin_sent_manifest(mut actual, 0, seq, tick)
+        compact_ref_begin(mut model, seq, tick)
+        let value0: i32 = if tick % 3u32 == 1u32 {
+            10
+        } else if tick % 3u32 == 2u32 {
+            20
+        } else {
+            10
+        }
+        baseline.record_sent_entity(mut actual, 0, seq, 0, value0)
+        compact_ref_add(mut model, seq, 0, false, value0)
+        if tick % 11u32 == 0u32 {
+            baseline.record_sent_removal(mut actual, 0, seq, 1)
+            compact_ref_add(mut model, seq, 1, true, 0)
+        } else {
+            let value1: i32 = int.truncate(int.wrapping_add(int.widen(tick * 7u32), 3u64) % 31u64)
+            baseline.record_sent_entity(mut actual, 0, seq, 1, value1)
+            compact_ref_add(mut model, seq, 1, false, value1)
+        }
+        if tick > 7u32 && tick % 4u32 != 0u32 {
+            let ack = tick - (tick % 7u32)
+            baseline.on_packet_acked(mut actual, 0, tick, ack)
+            compact_ref_ack(mut model, tick, ack)
+        }
+        if tick > 19u32 && tick % 9u32 == 0u32 {
+            let duplicate = tick - 9u32
+            baseline.on_packet_acked(mut actual, 0, tick, duplicate)
+            compact_ref_ack(mut model, tick, duplicate)
+        }
+        for e in 0u16 .. 3u16 {
+            let expected = model.states[int.widen(e)]
+            let selected = baseline.select_baseline(actual, 0, e)
+            let want = if expected.has_acked {
+                let tag: u8 = int.truncate(expected.ack_tick & 255u32)
+                (false, tag, expected.ack_value)
+            } else {
+                (true, 0u8, 0i32)
+            }
+            if selected != want || baseline.client_may_hold(actual, 0, e) != expected.held {
+                return Error(())
+            }
+        }
+    }
+    Ok(())
+}

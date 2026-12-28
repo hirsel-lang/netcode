@@ -73,10 +73,7 @@ fn match_point(tasks: Tasks) -> court.Court waits {
     }
     assert(left.client.last_server_tick == fresh_state.tick)
     for tick in rally.TURN .. rally.HEAD + 1 {
-        assert(
-            option.unwrap(rb.rollback.state_at(prediction, tick))
-                == option.unwrap(rb.rollback.state_at(late, tick)),
-        )
+        assert(court_at(prediction, tick) == court_at(late, tick))
     }
     rally.converged(prediction, rally.HEAD, frame.state)
     assert(frame.state.winner == court.RIGHT)
@@ -87,6 +84,16 @@ fn match_point(tasks: Tasks) -> court.Court waits {
             && committed[0].effect.value == court.RIGHT,
     )
     frame.state
+}
+
+fn court_at(h: rally.History, tick: u64) -> court.Court {
+    option.unwrap(rb.rollback.with_state_at(
+        h,
+        tick,
+        fn(state: View[court.Court]) -> court.Court {
+            clone(state)
+        },
+    ))
 }
 
 pub fn main(out: Stdout, tasks: Tasks) -> Result[(), WriteError] waits {

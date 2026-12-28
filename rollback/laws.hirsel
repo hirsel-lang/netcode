@@ -26,7 +26,7 @@ fn guessed(tick: u64) -> Batch {
     rollback.Batch(tick, inputs: [0, tick], decisions: [1, tick])
 }
 
-fn interact(run: rollback.Run, before: Pair, batch: Batch) -> Outcome {
+fn interact(run: rollback.Run, before: View[Pair], batch: View[Batch]) -> Outcome {
     let mut left = before.energy[0] + run.seed % 7
     let mut right = before.energy[1]
     for impulse in batch.inputs {
@@ -61,11 +61,15 @@ fn event(tick: u64, phase: rollback.Phase, cause: u64, value: u64) -> Change {
     rollback.Change(group: 17, tick, phase, effect: rollback.Effect(cause, value))
 }
 
-fn at(h: History, t: u64) -> View[Pair] in h {
-    let Some(pair) = rollback.state_at(h, t) else {
+fn copy_pair(pair: View[Pair]) -> Pair {
+    clone(pair)
+}
+
+fn at(h: History, t: u64) -> Pair {
+    let Some(pair) = rollback.with_state_at(h, t, copy_pair) else {
         fail("missing interacting pair")
     }
-    view pair
+    pair
 }
 
 fn energy(h: History, t: u64) -> u64 {
@@ -75,8 +79,8 @@ fn energy(h: History, t: u64) -> u64 {
 fn play(sample: (u64, u64)) -> Result[(), String] {
     let (late, seed) = sample
     let run = settings(seed)
-    let mut live: History = result.unwrap(rollback.start(run, 6, 0, initial(), interact))
-    let mut clean: History = result.unwrap(rollback.start(run, 6, 0, initial(), interact))
+    let mut live: History = result.unwrap(rollback.start(run, 6, 2, 0, initial(), interact))
+    let mut clean: History = result.unwrap(rollback.start(run, 6, 2, 0, initial(), interact))
     let mut uninterrupted: List[Pair] = [initial()]
     for t in 1u64 .. 10 {
         let batch = accepted(t)
@@ -119,7 +123,7 @@ fn play(sample: (u64, u64)) -> Result[(), String] {
     let mut resumed = rollback.resume(take saved, interact)
     if rollback.run(resumed) != run
         || rollback.tick(resumed) != 9
-        || option.is_some(rollback.state_at(resumed, 2))
+        || option.is_some(rollback.with_state_at(resumed, 2, fn(_pair: View[Pair]) {}))
         || option.is_some(rollback.recorded(resumed, 3))
         || rollback.correct(mut resumed, accepted(3), budget()) != Error(Expired)
         || rollback.correct(mut resumed, accepted(10), budget()) != Error(Future) {
@@ -183,7 +187,7 @@ fn play(sample: (u64, u64)) -> Result[(), String] {
 
 fn authoritative_group() {
     let run = settings(33)
-    let mut h: History = result.unwrap(rollback.start(run, 3, 0, initial(), interact))
+    let mut h: History = result.unwrap(rollback.start(run, 3, 2, 0, initial(), interact))
     result.unwrap(rollback.advance(mut h, accepted(1)))
     result.unwrap(rollback.advance(mut h, guessed(2)))
     result.unwrap(rollback.advance(mut h, accepted(3)))
@@ -204,9 +208,12 @@ fn authoritative_group() {
     ]
     let mut duplicate: Outcome = clone(snapshot)
     duplicate.effects[1].cause = 7
-    assert(rollback.reconcile(mut h, accepted(2), duplicate, budget()) == Error(DuplicateCause))
-    assert(rollback.reconcile(mut h, accepted(2), snapshot, budget()) == Ok(take expected))
-    assert(same(at(h, 2), snapshot.state) && same(rollback.state(h), following.state))
+    let expected_snapshot: Outcome = clone(snapshot)
+    assert(
+        rollback.reconcile(mut h, accepted(2), take duplicate, budget()) == Error(DuplicateCause),
+    )
+    assert(rollback.reconcile(mut h, accepted(2), take snapshot, budget()) == Ok(take expected))
+    assert(same(at(h, 2), expected_snapshot.state) && same(rollback.state(h), following.state))
     assert(rollback.confirm(mut h, 2) == Ok([]))
     assert(rollback.correct(mut h, guessed(1), budget()) == Error(Finalized))
     assert(rollback.advance(mut h, accepted(5)) == Error(OutOfSequence))
@@ -225,4 +232,35 @@ fn interacting_replay_matches_uninterrupted() -> Result[(), ()] {
     config.case_bytes = 8388608
     let cases = std.prop.pair(std.prop.u64_in(4, 9), std.prop.u64_in(0, 1000000))
     std.prop.check(config, cases, play)
+}
+
+fn callback_energy(pair: View[Pair]) -> u64 {
+    pair.energy[0]
+}
+
+@test
+fn bounded_history_edges_callback_and_atomic_refusal() -> Result[(), ()] {
+    let run = settings(99)
+    let mut h: History = result.unwrap(rollback.start(run, 3, 2, 0, initial(), interact))
+    for t in 1u64 ..= 5u64 {
+        let _ = result.unwrap(rollback.advance(mut h, accepted(t)))
+    }
+    let base = rollback.tick(h) - 3u64
+    if rollback.with_state_at(h, base, callback_energy) != Some(energy(h, base))
+        || option.is_some(rollback.with_state_at(h, base - 1u64, callback_energy))
+        || option.is_some(rollback.with_state_at(h, rollback.tick(h) + 1u64, callback_energy)) {
+        return Error(())
+    }
+    let before = rollback.checkpoint(h)
+    let mut tiny = budget()
+    tiny.max_steps = 1u64
+    if rollback.correct(mut h, accepted(3), tiny) != Error(StepLimit)
+        || rollback.first_divergence(h, rollback.resume(take before, interact), same) != None {
+        return Error(())
+    }
+    let mut capped: History = result.unwrap(rollback.start(run, 3, 1, 0, initial(), interact))
+    if rollback.advance(mut capped, accepted(1)) != Error(EffectLimit) {
+        return Error(())
+    }
+    Ok(())
 }

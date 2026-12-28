@@ -6,7 +6,7 @@ pub fn version() -> String {
 
 /// Builds a server that owns the viewers in `viewers` (`0..max_entities` for one server that
 /// serves every viewer). Refuses a slice outside `0..max_entities` with `InvalidValue`.
-pub fn server[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross](
+pub fn server[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross + key](
     cfg: types.NetConfig,
     viewers: types.ViewerSlice,
     cookie_k0: u64,
