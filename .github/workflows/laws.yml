@@ -91,6 +91,7 @@ jobs:
         hirsel.ai/netcode@2/laws/law_yojimbo_authenticated_wrap
         hirsel.ai/netcode@2/laws/law_zero_alloc_hot_loop
         hirsel.ai/netcode_rollback@1/laws/bounded_history_edges_callback_and_atomic_refusal
+        hirsel.ai/netcode_rollback@1/laws/interacting_replay_matches_uninterrupted
         hirsel.ai/netcode@2/laws/law_zero_starvation_and_focus_set_rewind
         hirsel.ai/netcode_io@2/laws/law_fow_unit_matches_inline_engine
         hirsel.ai/netcode_io@2/laws/law_fuzz_udp_batch_refusals_and_peer_isolation
