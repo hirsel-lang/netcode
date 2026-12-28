@@ -41,6 +41,7 @@ pub fn deliver(tasks: Tasks, lost: Bytes, slow: Bytes, fresh: Bytes) -> (Bytes, 
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
     )
     let (take s, _) = result.unwrap(host.udp_bind(n, server, options))
     let (take c, _) = result.unwrap(host.udp_bind(n, client, options))

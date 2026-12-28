@@ -4023,6 +4023,7 @@ fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
     )
     let (
         take srv_sock_r,
@@ -4318,6 +4319,7 @@ fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
     )
     let srv_ip = net.LOCALHOST_V4
     let (
