@@ -25,10 +25,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/physics",
                 major: 1,
-                root: "sha256:86704b994ccf3e04bbdedf31e6a7be0870f0fc6efebba42817b5555957d155bc",
+                root: "sha256:1191c61f77a5b0dbd7aa5e5182178caec377b52c044c09be0284239476046296",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/physics",
-                    rev: "562a361372848b3d8d54f8f8e2a861ea39b9bf67",
+                    rev: "3b6cc13d425d0601f48ec078c6bf630d0d644b44",
                 ),
                 authority: [],
             ),
