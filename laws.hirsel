@@ -988,7 +988,7 @@ fn law_fow_accuracy_and_gating() -> Result[(), ()] {
         max_air_chunk_radius: 6i32,
     )
     let city = make_city_voxel_world()
-    let flat = fow.flatten_voxel_world(city)
+    let flat = voxel.flatten_occupancy_snapshot(city)
     // Place 254 moving entities across streets, doorways, rooftops, and inside the sealed bunker.
     let mut pcg = std.rand.new(422509u64, 19u64)
     let mut entities: List[fow.FowEntity] = list.with_capacity(cfg.max_entities)
@@ -1385,7 +1385,7 @@ fn law_fow_step_zero_alloc() -> Result[(), ()] {
         height_m: 1.8f32,
         max_air_chunk_radius: 6i32,
     )
-    let flat = fow.flatten_voxel_world(make_city_voxel_world())
+    let flat = voxel.flatten_occupancy_snapshot(make_city_voxel_world())
     let mut entities: List[fow.FowEntity] = list.with_capacity(64u64)
     for i in 0u64 .. 64u64 {
         let mut e = fow.empty_fow_entity()

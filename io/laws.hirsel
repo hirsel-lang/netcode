@@ -1,7 +1,7 @@
 // Verification laws for hirsel.ai/netcode_io.
 // Each law names the bug it catches and checks against an independent oracle.
-fn empty_flat_world() -> netcode.fow.FlatVoxelWorld {
-    netcode.fow.FlatVoxelWorld(
+fn empty_flat_world() -> netcode.fow.voxel.OccupancySnapshot {
+    netcode.fow.voxel.OccupancySnapshot(
         min_cx: 0i32,
         min_cy: 0i32,
         min_cz: 0i32,

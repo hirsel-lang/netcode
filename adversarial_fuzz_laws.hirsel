@@ -1701,7 +1701,7 @@ fn law_fuzz_fow_visibility_and_persistence_boundaries() -> Result[(), ()] {
     voxel.recompute_chunk_mips(mut c)
     let _ = voxel.update_chunk_air_vis(mut c, mut air_scratch)
     let _ = voxel.world_set_chunk(mut w, voxel.ChunkCoord(x: 0i32, y: 0i32, z: 0i32), take c)
-    let fw = fow.flatten_voxel_world(w)
+    let fw = voxel.flatten_occupancy_snapshot(w)
 
     // 3. Extreme i32 coordinate checks on flat_has_air_path and test_pair_16_rays_boxes.
     let c_min = voxel.ChunkCoord(x: -2000000000i32, y: 0i32, z: 0i32)

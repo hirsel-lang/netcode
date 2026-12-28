@@ -1,4 +1,4 @@
-fn check_segment(fw: FlatVoxelWorld, a: (i32, i32, i32), b: (i32, i32, i32)) {
+fn check_segment(fw: voxel.OccupancySnapshot, a: (i32, i32, i32), b: (i32, i32, i32)) {
     let (x, y, z) = a
     let (u, v, w) = b
     assert(ray_segment_clear_a1(fw, x, y, z, u, v, w) == l0_segment_clear(fw, x, y, z, u, v, w))
@@ -31,7 +31,7 @@ fn law_ray_skips_match_l0_samples() -> Result[(), ()] {
             }
         }
     }
-    let fw = flatten_voxel_world(world)
+    let fw = voxel.flatten_occupancy_snapshot(world)
     for i in 0u64 .. 4096u64 {
         let x: i32 = int.narrow(std.rand.below(mut rng, 257u64))
         let y: i32 = int.narrow(std.rand.below(mut rng, 81u64))

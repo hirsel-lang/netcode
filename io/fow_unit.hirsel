@@ -2,13 +2,13 @@
 
 /// Snapshot published through `Latest[FowWorldSnapshot]` by the simulation unit.
 pub type FowWorldSnapshot: shareable + send + cross {
-    world: Shared[netcode.fow.FlatVoxelWorld],
+    world: Shared[netcode.fow.voxel.OccupancySnapshot],
     entities: List[netcode.fow.FowEntity],
     now_ms: u64
 }
 
 pub type FowUnitJob: cross {
-    world: Shared[netcode.fow.FlatVoxelWorld],
+    world: Shared[netcode.fow.voxel.OccupancySnapshot],
     entities: List[netcode.fow.FowEntity],
     now_ms: u64,
     reply: Client[netcode.fow.VisMatrix]
@@ -100,7 +100,7 @@ pub fn spawn_fow_unit(
 /// `Latest[netcode.fow.VisMatrix]`.
 pub fn pump_fow_unit_once(h: FowUnitHandle) -> Result[u64, Capacity] waits {
     let snap = latest.read(h.world_latest)
-    let shared_world: Shared[netcode.fow.FlatVoxelWorld] = clone(snap.world)
+    let shared_world: Shared[netcode.fow.voxel.OccupancySnapshot] = clone(snap.world)
     let rep_res: Result[
         (Client[netcode.fow.VisMatrix], Inbox[netcode.fow.VisMatrix]),
         Capacity,
