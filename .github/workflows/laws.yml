@@ -92,6 +92,9 @@ jobs:
         hirsel.ai/netcode@2/laws/law_zero_alloc_hot_loop
         hirsel.ai/netcode_rollback@1/laws/bounded_history_edges_callback_and_atomic_refusal
         hirsel.ai/netcode_rollback@1/laws/budget_covers_the_whole_replay
+        hirsel.ai/netcode_rollback@1/laws/checksum_dirty_update_is_noalloc
+        hirsel.ai/netcode_rollback@1/laws/checksum_incremental_digest_matches_full_rehash
+        hirsel.ai/netcode_rollback@1/laws/checksum_single_bit_flip_is_detected_and_localized
         hirsel.ai/netcode_rollback@1/laws/history_never_grows
         hirsel.ai/netcode_rollback@1/laws/interacting_replay_matches_uninterrupted
         hirsel.ai/netcode@2/laws/law_zero_starvation_and_focus_set_rewind
