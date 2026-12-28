@@ -857,9 +857,7 @@ pub fn client_step_and_build_input[
     predict_own(merged)
     for i in 0u64 .. cli.config.max_entities {
         if cli.remotes[i].count > 0u8 {
-            let mut rb = cli.remotes[i]
-            predict.step_remote_delay_slew(mut rb)
-            cli.remotes[i] = rb
+            predict.step_remote_delay_slew(mut cli.remotes[i])
         }
     }
     let counter = cli.next_send_seq
@@ -924,31 +922,27 @@ fn apply_decoded_entity[I: plain + send + cross, O: plain + send + cross, E: pla
     let ei: u64 = int.widen(rec.entity_id)
     if rec.delta_mode == types.DELTA_REMOVE {
         baseline.remove_client_entity(mut cli.baselines, rec.entity_id, server_tick)
-        let mut rb = cli.remotes[ei]
-        predict.retire_remote_samples(mut rb, server_tick)
-        cli.remotes[ei] = rb
+        predict.retire_remote_samples(mut cli.remotes[ei], server_tick)
     } else if predict.remote_tick_retired(cli.remotes[ei], server_tick) {
         return
     } else if let Some(state) = rec.state {
-        let mut rb = cli.remotes[ei]
         if rec.delta_mode == types.DELTA_FULL_STATE {
-            if rb.life != Some(rec.life) {
+            if cli.remotes[ei].life != Some(rec.life) {
                 baseline.remove_client_entity(
                     mut cli.baselines,
                     rec.entity_id,
                     int.wrapping_sub(server_tick, 1),
                 )
             }
-            predict.note_remote_life(mut rb, server_tick, rec.life)
+            predict.note_remote_life(mut cli.remotes[ei], server_tick, rec.life)
         }
         baseline.commit_client_entity(mut cli.baselines, server_tick, rec.entity_id, state)
         predict.push_remote_sample(
-            mut rb,
+            mut cli.remotes[ei],
             server_tick,
             state,
             rec.delta_mode == types.DELTA_FOCUS_FROM_ACKED,
         )
-        cli.remotes[ei] = rb
     } else {
         baseline.set_nack(mut cli.baselines, rec.entity_id)
         cli.nack_triggers += 1u64
