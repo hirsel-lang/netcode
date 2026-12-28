@@ -130,7 +130,12 @@ pub fn flat_is_solid(fw: voxel.OccupancySnapshot, wx: i32, wy: i32, wz: i32) -> 
 }
 
 /// Check the brick AND bit (true iff every voxel in the 4^3 brick is solid).
-fn flat_brick_all_solid(fw: voxel.OccupancySnapshot, bx_w: i32, by_w: i32, bz_w: i32) -> bool noalloc {
+fn flat_brick_all_solid(
+    fw: voxel.OccupancySnapshot,
+    bx_w: i32,
+    by_w: i32,
+    bz_w: i32,
+) -> bool noalloc {
     let slot = flat_chunk_slot(fw, bx_w >> 3i32, by_w >> 3i32, bz_w >> 3i32)
     if slot < 0i32 {
         return false
@@ -144,7 +149,12 @@ fn flat_brick_all_solid(fw: voxel.OccupancySnapshot, bx_w: i32, by_w: i32, bz_w:
 }
 
 /// Check brick OR bit (true iff any voxel in the 4^3 brick is solid).
-fn flat_brick_any_solid(fw: voxel.OccupancySnapshot, bx_w: i32, by_w: i32, bz_w: i32) -> bool noalloc {
+fn flat_brick_any_solid(
+    fw: voxel.OccupancySnapshot,
+    bx_w: i32,
+    by_w: i32,
+    bz_w: i32,
+) -> bool noalloc {
     let slot = flat_chunk_slot(fw, bx_w >> 3i32, by_w >> 3i32, bz_w >> 3i32)
     if slot < 0i32 {
         return false
@@ -911,7 +921,12 @@ pub fn test_pair_16_rays_boxes(
     false
 }
 
-pub fn test_pair_16_rays(fw: voxel.OccupancySnapshot, a: FowEntity, b: FowEntity, cfg: FowConfig) -> bool {
+pub fn test_pair_16_rays(
+    fw: voxel.OccupancySnapshot,
+    a: FowEntity,
+    b: FowEntity,
+    cfg: FowConfig,
+) -> bool {
     let ba = entity_stationary_voxel_box(a, cfg)
     let bb = entity_stationary_voxel_box(b, cfg)
     let fa = entity_future_head_air_safe(fw, a, cfg)
