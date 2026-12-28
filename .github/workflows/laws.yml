@@ -94,6 +94,7 @@ jobs:
         hirsel.ai/netcode_session@1/laws/law_fuzz_imported_packet_keys_policy_length_tamper_and_wrap
         hirsel.ai/netcode_session@1/laws/law_imported_packet_keys_match_independent_tls13_vectors
         hirsel.ai/netcode_session@1/laws/law_imported_packet_keys_refuse_policy_length_and_reissue
+        hirsel.ai/netcode_session@1/laws/law_session_consensus_relay_and_handoff
         hirsel.ai/netcode@2/fow/law_ray_skips_match_l0_samples
         hirsel.ai/netcode@2/laws/law_removal_candidates_match_held_outside_scope
         hirsel.ai/netcode@2/laws/law_snapshot_decode_atomicity
