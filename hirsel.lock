@@ -12,7 +12,7 @@ pkg_v1.Lock(
         ("hirsel.ai/math3d@1", LockRow(
             kind: Published(
                 version: "1.2.0",
-                root: "sha256:06d942a37e7bd3895966fb983f8897b78e85ed382dda345f6844524d0d75a2f3",
+                root: "sha256:26fe16634b7d0b8da217d287d95d135853515e545f850df9e474486726770e0d",
                 source: Via("hirsel.ai/physics@1"),
             ),
             edges: ["std@1"],
@@ -55,15 +55,15 @@ pkg_v1.Lock(
         ("hirsel.ai/physics@1", LockRow(
             kind: Published(
                 version: "1.13.0",
-                root: "sha256:44835df43b23f9993efb7f4bcd48109055f3f1d28322a6b05ed7216c6f3d9b09",
-                source: Git(url: "https://github.com/hirsel-lang/physics", rev: "ffce2f6369d677d7d9446b540daf8f73dd7b54d9"),
+                root: "sha256:cc57ceb68771f558a73f8d22ffb122e9e2529abbfdda7b6bcdb444e3e4055385",
+                source: Git(url: "https://github.com/hirsel-lang/physics", rev: "cdad513ed2ccff24d025781b0876a39fb7d3a64f"),
             ),
             edges: ["hirsel.ai/math3d@1", "hirsel.ai/spatial@1", "hirsel.ai/voxel@1", "std@1"],
         )),
         ("hirsel.ai/spatial@1", LockRow(
             kind: Published(
                 version: "1.0.0",
-                root: "sha256:275120595553be91be575421fde49a06b15d5f5a4a92dd085198e6484091ec25",
+                root: "sha256:4511da8b3183e42103fc365b066f5d7a8f99d331fb7df5fa29195fddfd41ac4d",
                 source: Via("hirsel.ai/physics@1"),
             ),
             edges: ["hirsel.ai/math3d@1", "std@1"],
@@ -71,8 +71,8 @@ pkg_v1.Lock(
         ("hirsel.ai/voxel@1", LockRow(
             kind: Published(
                 version: "1.3.5",
-                root: "sha256:fdb29512cd67fb528e844486dad6af8652198a3f0919caa566a0168803aa0782",
-                source: Git(url: "https://github.com/hirsel-lang/voxel", rev: "d7a8ffa8011c0c6320a86ebb89fc0c21a63e92d0"),
+                root: "sha256:587f09164b8c4bf0af61d1b97184e4c8eccad324c2c120510ac999ef18e64a47",
+                source: Git(url: "https://github.com/hirsel-lang/voxel", rev: "49686f92c6413b4e5972d996b3054aed125b2a69"),
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/math3d@1", "std@1"],
         )),
