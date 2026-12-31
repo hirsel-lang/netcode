@@ -19,7 +19,7 @@ type FowWorkerArg: cross {
     ready: Client[Client[FowUnitJob]]
 }
 
-fn fow_unit_main(take arg: FowWorkerArg) -> u64 waits {
+fn fow_unit_main(take arg: FowWorkerArg) -> u64 {
     let FowWorkerArg(cfg, ready: take ready_c) = take arg
     let made: Result[
         (Client[FowUnitJob], Inbox[FowUnitJob]),
