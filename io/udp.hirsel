@@ -10,7 +10,7 @@ pub fn udp_send_one(
     ecn: u8,
     dscp: u8,
     mut tx_scratch: List[UdpTx],
-) -> Result[u64, NetError] waits {
+) -> Result[u64, NetError] {
     let len = list.len(data)
     if len > max_datagram_bytes {
         let narrow: Option[u32] = int.try_narrow(max_datagram_bytes)
@@ -41,7 +41,7 @@ pub fn udp_send_batch(
     dscp: u8,
     mut tx_scratch: List[UdpTx],
     until: Until,
-) -> Result[netcode.datagram.Progress, NetError] waits {
+) -> Result[netcode.datagram.Progress, NetError] {
     let n = netcode.datagram.count(b)
     for i in 0u64 .. n {
         let netcode.datagram.Item(at, len, ..) = b.items[i]
@@ -90,7 +90,7 @@ pub fn udp_recv_batch(
     mut pkt_scratch: List[UdpPacket],
     clock: Clock,
     until: Until,
-) -> Result[netcode.datagram.Progress, NetError] waits {
+) -> Result[netcode.datagram.Progress, NetError] {
     list.clear(mut pkt_scratch)
     if list.capacity(pkt_scratch) > list.capacity(b.items) - list.len(b.items) {
         return Error(Exhausted)

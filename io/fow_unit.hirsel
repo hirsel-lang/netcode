@@ -73,7 +73,7 @@ pub fn spawn_fow_unit(
     cfg: netcode.fow.FowConfig,
     world_latest: Latest[FowWorldSnapshot],
     vis_latest: Latest[netcode.fow.VisMatrix],
-) -> Result[FowUnitHandle, Capacity] waits {
+) -> Result[FowUnitHandle, Capacity] {
     let ready_res: Result[
         (Client[Client[FowUnitJob]], Inbox[Client[FowUnitJob]]),
         Capacity,
@@ -98,7 +98,7 @@ pub fn spawn_fow_unit(
 /// Read the latest world snapshot from `Latest[FowWorldSnapshot]`, dispatch one staggered
 /// visibility slice to the separate FOW unit, and publish the resulting `netcode.fow.VisMatrix` to
 /// `Latest[netcode.fow.VisMatrix]`.
-pub fn pump_fow_unit_once(h: FowUnitHandle) -> Result[u64, Capacity] waits {
+pub fn pump_fow_unit_once(h: FowUnitHandle) -> Result[u64, Capacity] {
     let snap = latest.read(h.world_latest)
     let shared_world: Shared[voxel.OccupancySnapshot] = clone(snap.world)
     let rep_res: Result[
@@ -124,7 +124,7 @@ pub fn pump_fow_unit_once(h: FowUnitHandle) -> Result[u64, Capacity] waits {
     }
 }
 
-pub fn stop_fow_unit(take h: FowUnitHandle) -> u64 waits {
+pub fn stop_fow_unit(take h: FowUnitHandle) -> u64 {
     let FowUnitHandle(
         job_tx: take tx,
         unit_task: take ut,

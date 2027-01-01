@@ -28,7 +28,7 @@ fn empty_flat_world() -> voxel.OccupancySnapshot {
 /// Catches: a unit that drops or reorders jobs, steps with a stale `now_ms` or entity list,
 /// publishes a matrix from the wrong slice, or never publishes.
 @test
-fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
+fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] {
     let n = 64u64
     let fcfg = netcode.fow.FowConfig(
         max_entities: n,
@@ -102,7 +102,7 @@ fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] waits {
 fn law_udp_send_marks_and_refuses_before_sending(
     network: Net,
     clock: Clock,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let options = UdpOptions(
         slots: 4,
         slot_bytes: 1536,
@@ -167,7 +167,7 @@ fn pattern_frame(seed: u64, len: u64) -> Bytes {
 fn law_udp_batch_moves_whole_datagrams_from_the_peer(
     network: Net,
     clock: Clock,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let options = UdpOptions(
         slots: 16,
         slot_bytes: 2048,
@@ -319,7 +319,7 @@ fn big_slice(b: netcode.datagram.Batch) -> netcode.datagram.Batch {
 fn law_fuzz_udp_batch_refusals_and_peer_isolation(
     network: Net,
     clock: Clock,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let options = UdpOptions(
         slots: 32,
         slot_bytes: 2048,
