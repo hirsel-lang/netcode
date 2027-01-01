@@ -26,7 +26,7 @@ pub type Output[S, E]: key + codec + send {
 }
 
 /// The step borrows the previous state and batch. It owns only its new output.
-pub type Step[S, I, D, E] = fn(Run, View[S], View[Batch[I, D]]) -> Output[S, E]
+pub type Step[S, I, D, E] = fn(Run, View[S], View[Batch[I, D]]) -> Output[S, E] nowait
 
 pub type Budget {
     max_steps: u64,
@@ -765,7 +765,10 @@ fn failure(causes: Causes) -> Refusal {
 }
 
 /// One budget covers all of `work`.
-fn limited[T](budget: Budget, work: scoped[view] fn() -> Result[T, Refusal]) -> Result[T, Refusal] {
+fn limited[T](
+    budget: Budget,
+    work: scoped[view] fn() -> Result[T, Refusal] nowait,
+) -> Result[T, Refusal] {
     let attempt = bound bytes budget.max_bytes {
         isolate(
             scoped fn() -> Result[Result[T, Refusal], OutOfTime] {
