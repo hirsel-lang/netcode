@@ -99,10 +99,7 @@ fn law_fow_unit_matches_inline_engine(tasks: Tasks) -> Result[(), ()] {
 }
 
 @test
-fn law_udp_send_marks_and_refuses_before_sending(
-    network: Net,
-    clock: Clock,
-) -> Result[(), ()] {
+fn law_udp_send_marks_and_refuses_before_sending(network: Net, clock: Clock) -> Result[(), ()] {
     let options = UdpOptions(
         slots: 4,
         slot_bytes: 1536,
@@ -164,10 +161,7 @@ fn pattern_frame(seed: u64, len: u64) -> Bytes {
 /// marks, a stranger's or truncated datagram admitted as the peer's, an oversize datagram
 /// admitted because it fit the buffer, and a send that issues part of an over-long batch.
 @test
-fn law_udp_batch_moves_whole_datagrams_from_the_peer(
-    network: Net,
-    clock: Clock,
-) -> Result[(), ()] {
+fn law_udp_batch_moves_whole_datagrams_from_the_peer(network: Net, clock: Clock) -> Result[(), ()] {
     let options = UdpOptions(
         slots: 16,
         slot_bytes: 2048,
@@ -316,10 +310,7 @@ fn big_slice(b: netcode.datagram.Batch) -> netcode.datagram.Batch {
 /// Catches: u64 overflow in udp_send_batch bounds check (`at + len`), partial send on bad batch,
 /// stranger/oversize/truncated datagrams leaking into admitted items, or counter drift.
 @test
-fn law_fuzz_udp_batch_refusals_and_peer_isolation(
-    network: Net,
-    clock: Clock,
-) -> Result[(), ()] {
+fn law_fuzz_udp_batch_refusals_and_peer_isolation(network: Net, clock: Clock) -> Result[(), ()] {
     let options = UdpOptions(
         slots: 32,
         slot_bytes: 2048,

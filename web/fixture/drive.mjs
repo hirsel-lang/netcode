@@ -8,7 +8,8 @@ import {pathToFileURL} from 'node:url';
 
 const sdk = resolve(process.argv[2]);
 const {load} = await import(pathToFileURL(`${sdk}/index.js`));
-const binding = await load(await readFile(`${sdk}/compute.wasm`));
+const {digest} = await import(pathToFileURL(`${sdk}/artifact.js`));
+const binding = await load(await readFile(`${sdk}/compute.wasm`), {digest});
 const limits = {bytes: 8n << 20n, steps: 1n << 32n};
 const value = (outcome) => {
   assert.equal(outcome.tag, 'Returned', JSON.stringify(outcome, (_, v) => typeof v === 'bigint' ? `${v}` : v));

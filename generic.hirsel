@@ -5,13 +5,13 @@
 pub type Codec[I: plain + send + cross, O: plain + send + cross, E: plain + send + cross]: send {
     empty_input: I,
     empty_entity: E,
-    write_input: fn(mut bitpack.Writer, I, Option[I]) -> Result[(), types.WireError],
-    read_input: fn(mut bitpack.Reader, Option[I]) -> Result[I, types.WireError],
-    write_owner: fn(mut bitpack.Writer, O) -> Result[(), types.WireError],
-    read_owner: fn(mut bitpack.Reader) -> Result[O, types.WireError],
-    entity_bits: fn(E, Option[E]) -> u64,
-    write_entity: fn(mut bitpack.Writer, E, Option[E]) -> Result[(), types.WireError],
-    read_entity: fn(mut bitpack.Reader, Option[E]) -> Result[E, types.WireError]
+    write_input: fn(mut bitpack.Writer, I, Option[I]) -> Result[(), types.WireError] nowait,
+    read_input: fn(mut bitpack.Reader, Option[I]) -> Result[I, types.WireError] nowait,
+    write_owner: fn(mut bitpack.Writer, O) -> Result[(), types.WireError] nowait,
+    read_owner: fn(mut bitpack.Reader) -> Result[O, types.WireError] nowait,
+    entity_bits: fn(E, Option[E]) -> u64 nowait,
+    write_entity: fn(mut bitpack.Writer, E, Option[E]) -> Result[(), types.WireError] nowait,
+    read_entity: fn(mut bitpack.Reader, Option[E]) -> Result[E, types.WireError] nowait
 }
 
 /// What one viewer may observe. Priority and focus must depend only on public data.
@@ -48,7 +48,7 @@ pub fn owner_state[O: plain + send + cross](
 pub fn encode_owner_state[O: plain + send + cross](
     mut w: bitpack.Writer,
     value: OwnerState[O],
-    write_payload: fn(mut bitpack.Writer, O) -> Result[(), types.WireError],
+    write_payload: fn(mut bitpack.Writer, O) -> Result[(), types.WireError] nowait,
 ) -> Result[(), types.WireError] {
     wire.write_sym(
         mut w,
@@ -60,7 +60,7 @@ pub fn encode_owner_state[O: plain + send + cross](
 
 pub fn decode_owner_state[O: plain + send + cross](
     mut r: bitpack.Reader,
-    read_payload: fn(mut bitpack.Reader) -> Result[O, types.WireError],
+    read_payload: fn(mut bitpack.Reader) -> Result[O, types.WireError] nowait,
 ) -> Result[OwnerState[O], types.WireError] {
     let tick: u32 = int.truncate(
         wire.read_sym(mut r, bitpack.model(int.widen(types.MODEL_TICK_U32), 4294967295u64))?,

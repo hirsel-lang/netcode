@@ -27,7 +27,7 @@ fn submit_tick(
     messages.Update(state: court.step(before, local, remote), left: local, right: remote)
 }
 
-fn match_point(tasks: Tasks) -> court.Court waits {
+fn match_point(tasks: Tasks) -> court.Court {
     let mut server = peers.server()
     let mut left = peers.connect(mut server, 0)
     let mut right = peers.connect(mut server, 1)
@@ -96,7 +96,7 @@ fn court_at(h: rally.History, tick: u64) -> court.Court {
     ))
 }
 
-pub fn main(out: Stdout, tasks: Tasks) -> Result[(), WriteError] waits {
+pub fn main(out: Stdout, tasks: Tasks) -> Result[(), WriteError] {
     let final = match_point(tasks)
     stdout.write_line(
         out,

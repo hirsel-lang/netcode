@@ -558,7 +558,7 @@ pub fn server_build_snapshot_plain[
     client_id: u16,
     now_ns: u64,
     own_state: generic.OwnerState[O],
-    project: scoped fn(u16, u16) -> Option[generic.Projection[E]],
+    project: scoped fn(u16, u16) -> Option[generic.Projection[E]] nowait,
 ) -> Result[(u32, u64, u64), types.WireError] {
     server_build_snapshot_plain_with_trailer(mut srv, client_id, now_ns, own_state, project, 0u64)
 }
@@ -576,7 +576,7 @@ pub fn server_build_snapshot_plain_with_trailer[
     client_id: u16,
     now_ns: u64,
     own_state: generic.OwnerState[O],
-    project: scoped fn(u16, u16) -> Option[generic.Projection[E]],
+    project: scoped fn(u16, u16) -> Option[generic.Projection[E]] nowait,
     trailer_bytes: u64,
 ) -> Result[(u32, u64, u64), types.WireError] {
     srv.snapshot_to_seal = None

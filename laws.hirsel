@@ -39,7 +39,11 @@ fn all_viewers(cfg: types.NetConfig) -> types.ViewerSlice {
     types.ViewerSlice(start: 0u64, end: cfg.max_entities)
 }
 
-fn write_cmd(mut w: bitpack.Writer, value: u16, base: Option[u16]) -> Result[(), types.WireError] {
+fn write_cmd(
+    mut w: bitpack.Writer,
+    value: u16,
+    base: Option[u16],
+) -> Result[(), types.WireError] nowait {
     if let Some(b) = base {
         bitpack.write_delta_uint(mut w, int.widen(value), int.widen(b), 0, 65535, 8)
             ?=> wire.map_bp_err
@@ -49,7 +53,7 @@ fn write_cmd(mut w: bitpack.Writer, value: u16, base: Option[u16]) -> Result[(),
     Ok(())
 }
 
-fn read_cmd(mut r: bitpack.Reader, base: Option[u16]) -> Result[u16, types.WireError] {
+fn read_cmd(mut r: bitpack.Reader, base: Option[u16]) -> Result[u16, types.WireError] nowait {
     if let Some(b) = base {
         let v = bitpack.read_delta_uint(mut r, int.widen(b), 0, 65535, 8) ?=> wire.map_bp_err
         return Ok(int.narrow(v))
@@ -58,12 +62,12 @@ fn read_cmd(mut r: bitpack.Reader, base: Option[u16]) -> Result[u16, types.WireE
     Ok(v)
 }
 
-fn write_owner(mut w: bitpack.Writer, value: u8) -> Result[(), types.WireError] {
+fn write_owner(mut w: bitpack.Writer, value: u8) -> Result[(), types.WireError] nowait {
     bitpack.write_u8(mut w, value)
     Ok(())
 }
 
-fn read_owner(mut r: bitpack.Reader) -> Result[u8, types.WireError] {
+fn read_owner(mut r: bitpack.Reader) -> Result[u8, types.WireError] nowait {
     let v = bitpack.read_u8(mut r) ?=> wire.map_bp_err
     Ok(v)
 }
@@ -72,7 +76,7 @@ fn write_entity(
     mut w: bitpack.Writer,
     value: i32,
     base: Option[i32],
-) -> Result[(), types.WireError] {
+) -> Result[(), types.WireError] nowait {
     if let Some(b) = base {
         bitpack.write_delta_int(mut w, int.widen(value), int.widen(b), -2147483648, 2147483647, 10)
             ?=> wire.map_bp_err
@@ -82,7 +86,7 @@ fn write_entity(
     Ok(())
 }
 
-fn read_entity(mut r: bitpack.Reader, base: Option[i32]) -> Result[i32, types.WireError] {
+fn read_entity(mut r: bitpack.Reader, base: Option[i32]) -> Result[i32, types.WireError] nowait {
     if let Some(b) = base {
         let v = bitpack.read_delta_int(mut r, int.widen(b), -2147483648, 2147483647, 10)
             ?=> wire.map_bp_err
@@ -92,7 +96,7 @@ fn read_entity(mut r: bitpack.Reader, base: Option[i32]) -> Result[i32, types.Wi
     Ok(int.truncate(v))
 }
 
-fn entity_bits(value: i32, base: Option[i32]) -> u64 {
+fn entity_bits(value: i32, base: Option[i32]) -> u64 nowait {
     let Some(b) = base else {
         return 32
     }
@@ -148,7 +152,7 @@ type ClockDriveArgs: send {
     tasks: Tasks
 }
 
-fn drive_clocks_task(take a: ClockDriveArgs) waits {
+fn drive_clocks_task(take a: ClockDriveArgs) {
     let ClockDriveArgs(clocks: take c, tasks: t) = take a
     std.sim.world.drive(take c, t)
 }
@@ -175,7 +179,7 @@ type ClockSnapshot {
 /// Catches: a start that keeps the half-RTT error of an asymmetric link, a snap or runaway queue
 /// in steady drift, and a stopped client that slews 15 ticks back instead of snapping.
 @test
-fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()] waits {
+fn law_clock_pid_stability_under_drift_and_jitter(tasks: Tasks) -> Result[(), ()] {
     let (take world_r, srv_clock) = std.sim.world.new(422505u64, 0u64, 0u64)
     let mut world = take world_r
     let mut clocks = std.sim.world.clocks(mut world)
@@ -3283,7 +3287,7 @@ fn law_nack_resync_keeps_interpolating() -> Result[(), ()] {
 /// Read the version from the
 /// manifest through the read-only `package` fixture (`hirsel test . --fixture package=.`).
 @test
-fn law_version_matches_manifest(package: Dir) -> Result[(), String] waits {
+fn law_version_matches_manifest(package: Dir) -> Result[(), String] {
     let mut manifest = string.new()
     std.file.read_string(package, mut manifest, "hirsel.hdata") ?=> |_| "hirsel.hdata unreadable"
     let Some(root) = string.find(manifest, 0, "root_package: Some(Package(") else {
@@ -3973,7 +3977,7 @@ fn send_one(
     to: Addr,
     data: Bytes,
     mut tx_scratch: List[UdpTx],
-) -> Result[u64, NetError] waits {
+) -> Result[u64, NetError] {
     list.clear(mut tx_scratch)
     let _ = list.push_within(
         mut tx_scratch,
@@ -4002,7 +4006,7 @@ fn hostile_udp_config() -> std.sim.udp.Config {
 /// downlink cap across 254 entities under full Ch0/Ch1 + snapshot load over std.sim.udp.
 /// Catches: MTU overflow (Oversize/fragmentation) or token-bucket downlink overruns.
 @test
-fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] waits {
+fn law_mtu_and_bandwidth_ceiling(tasks: Tasks) -> Result[(), ()] {
     let cfg = test_config_254()
     let (network, take port) = provide.net(bytes 4194304)
     let (take world, clock) = std.sim.world.new(422502u64, 0u64, 0u64)
@@ -4297,7 +4301,7 @@ fn law_zero_starvation_and_focus_set_rewind() -> Result[(), ()] {
 /// Catches: keyframe storm MTU breaches, corrupted baselines after ring eviction, or dropped
 /// client inputs during <=12-packet bursts.
 @test
-fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] waits {
+fn law_burst_loss_delta_convergence(tasks: Tasks) -> Result[(), ()] {
     let cfg = test_config_254()
     let udp_cfg = hostile_udp_config()
     let (network, take port) = provide.net(bytes 4194304)

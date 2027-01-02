@@ -4,12 +4,12 @@ pub const FRESH_NS: u64 = 170000000
 
 pub const SLOW_NS: u64 = 200000000
 
-fn send(mut sock: UdpSocket, to: Addr, data: Bytes) waits {
+fn send(mut sock: UdpSocket, to: Addr, data: Bytes) {
     let mut tx: List[UdpTx] = list.with_capacity(1)
     assert(result.unwrap(io.udp.udp_send_one(mut sock, to, MTU, data, 0, 0, mut tx)) == 1)
 }
 
-fn receive(mut sock: UdpSocket, from: Addr, clock: Clock, deadline: u64) -> Bytes waits {
+fn receive(mut sock: UdpSocket, from: Addr, clock: Clock, deadline: u64) -> Bytes {
     let mut data: Bytes = list.with_capacity(MTU)
     let mut packets: List[UdpPacket] = list.with_capacity(1)
     assert(result.unwrap(host.udp_recv(mut sock, mut data, mut packets, At(clock, deadline))) == 1)
@@ -18,7 +18,7 @@ fn receive(mut sock: UdpSocket, from: Addr, clock: Clock, deadline: u64) -> Byte
     take data
 }
 
-pub fn deliver(tasks: Tasks, lost: Bytes, slow: Bytes, fresh: Bytes) -> (Bytes, Bytes) waits {
+pub fn deliver(tasks: Tasks, lost: Bytes, slow: Bytes, fresh: Bytes) -> (Bytes, Bytes) {
     let (take world, clock) = std.sim.world.new(7, peers.stamp(1), 0)
     let (
         n,

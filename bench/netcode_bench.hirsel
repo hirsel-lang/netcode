@@ -61,7 +61,7 @@ fn write_command(
     mut w: bitpack.Writer,
     value: Command,
     base: Option[Command],
-) -> Result[(), netcode.types.WireError] {
+) -> Result[(), netcode.types.WireError] nowait {
     if let Some(b) = base {
         bitpack.write_changed(mut w, b != value)
         if b == value {
@@ -77,7 +77,7 @@ fn write_command(
 fn read_command(
     mut r: bitpack.Reader,
     base: Option[Command],
-) -> Result[Command, netcode.types.WireError] {
+) -> Result[Command, netcode.types.WireError] nowait {
     if let Some(b) = base {
         let changed = bitpack.read_changed(mut r) ?=> netcode.wire.map_bp_err
         if !changed {
@@ -89,14 +89,14 @@ fn read_command(
     Ok((a, b))
 }
 
-fn write_owner(mut w: bitpack.Writer, value: Owner) -> Result[(), netcode.types.WireError] {
+fn write_owner(mut w: bitpack.Writer, value: Owner) -> Result[(), netcode.types.WireError] nowait {
     for i in 0u64 .. 7 {
         bitpack.write_u32(mut w, value[i])
     }
     Ok(())
 }
 
-fn read_owner(mut r: bitpack.Reader) -> Result[Owner, netcode.types.WireError] {
+fn read_owner(mut r: bitpack.Reader) -> Result[Owner, netcode.types.WireError] nowait {
     let mut value = [0u32; 7]
     for i in 0u64 .. 7 {
         value[i] = bitpack.read_u32(mut r) ?=> netcode.wire.map_bp_err
@@ -114,7 +114,7 @@ fn delta_bits(value: i64, base: i64, width: u64, small: u64) -> u64 {
     }
 }
 
-fn measure(value: Motion, base: Option[Motion]) -> u64 {
+fn measure(value: Motion, base: Option[Motion]) -> u64 nowait {
     let Some(b) = base else {
         return 96
     }
@@ -128,7 +128,7 @@ fn write_motion(
     mut w: bitpack.Writer,
     v: Motion,
     base: Option[Motion],
-) -> Result[(), netcode.types.WireError] {
+) -> Result[(), netcode.types.WireError] nowait {
     if let Some(b) = base {
         bitpack.write_delta_int(mut w, int.widen(v.x), int.widen(b.x), -2147483648, 2147483647, 10)
             ?=> netcode.wire.map_bp_err
@@ -150,7 +150,7 @@ fn write_motion(
 fn read_motion(
     mut r: bitpack.Reader,
     base: Option[Motion],
-) -> Result[Motion, netcode.types.WireError] {
+) -> Result[Motion, netcode.types.WireError] nowait {
     if let Some(b) = base {
         let x = bitpack.read_delta_int(mut r, int.widen(b.x), -2147483648, 2147483647, 10)
             ?=> netcode.wire.map_bp_err
@@ -212,11 +212,11 @@ fn no_reconcile(
     inputs: netcode.input.ClientInputRing[Command],
 ) {}
 
-fn write_line(out: Stdout, s: String) waits {
+fn write_line(out: Stdout, s: String) {
     let _ = result.unwrap(stdout.write(out, s))
 }
 
-fn report(out: Stdout, label: String, mut times: List[u64]) waits {
+fn report(out: Stdout, label: String, mut times: List[u64]) {
     list.sort_ordered(mut times)
     let n = list.len(times)
     let median = times[n / 2] / 1000
@@ -226,7 +226,7 @@ fn report(out: Stdout, label: String, mut times: List[u64]) waits {
 
 /// Two opposing teams, 16 focus slots and a 30-tick age bound. Consume the entire
 /// requested order, then model 32 successful sends per viewer for next-tick feedback.
-fn bench_schedule(out: Stdout, capacity: u64, ticks: u32) waits {
+fn bench_schedule(out: Stdout, capacity: u64, ticks: u32) {
     let mut cfg = config()
     cfg.max_entities = 254u64
     cfg.tick_hz = 120u32
@@ -282,7 +282,7 @@ fn schedule_args(argv: Args) -> Option[(u64, u32)] {
     Some((capacity, ticks))
 }
 
-pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), Exit] {
     if let Some((capacity, ticks)) = schedule_args(argv) {
         bench_schedule(out, capacity, ticks)
         return Ok(())

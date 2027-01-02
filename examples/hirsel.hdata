@@ -20,33 +20,7 @@ pkg_v1.Package(
         ("io", Path(package: "hirsel.ai/netcode_io", major: 2, path: "../io", authority: [Net, Clock, Tasks])),
         ("rooms", Path(package: "hirsel.ai/netcode_session", major: 1, path: "../session", authority: [Secret])),
         ("rb", Path(package: "hirsel.ai/netcode_rollback", major: 1, path: "../rollback", authority: [])),
-        (
-            "physics",
-            Published(
-                package: "hirsel.ai/physics",
-                major: 1,
-                root: "sha256:cc57ceb68771f558a73f8d22ffb122e9e2529abbfdda7b6bcdb444e3e4055385",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/physics",
-                    rev: "cdad513ed2ccff24d025781b0876a39fb7d3a64f",
-                ),
-                authority: [],
-            ),
-        ),
-        (
-            "bitpack",
-            Published(
-                package: "hirsel.ai/bitpack",
-                major: 1,
-                root: "sha256:e6b28211153315640fa2714d25e006781507a5a3558fdad70bd1ad792d6a1ef4",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/bitpack",
-                    rev: "1f33848e7f2552d5308958957f74b801f6893886",
-                    reference: None,
-                    dir: None,
-                ),
-                authority: [],
-            ),
-        ),
+        ("physics", Inherit),
+        ("bitpack", Inherit),
     ],
 )

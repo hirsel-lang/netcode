@@ -13,7 +13,7 @@ pkg_v1.Package(
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("netcode", Path(package: "hirsel.ai/netcode", major: 2, path: "..", authority: [])),
-        ("voxel", Published(package: "hirsel.ai/voxel", major: 1, root: "sha256:587f09164b8c4bf0af61d1b97184e4c8eccad324c2c120510ac999ef18e64a47", locator: Git(url: "https://github.com/hirsel-lang/voxel", rev: "49686f92c6413b4e5972d996b3054aed125b2a69"), authority: []))
+        ("voxel", Inherit),
     ],
     tests: Some(Tests(
         sources: [("laws.hirsel", "laws")],

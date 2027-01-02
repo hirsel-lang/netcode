@@ -1,5 +1,48 @@
 pkg_v1.Workspace(
     members: ["bench", "examples", "io", "rollback", "session", "web/fixture"],
+    dependencies: Some([
+        (
+            "bitpack",
+            Published(
+                package: "hirsel.ai/bitpack",
+                major: 1,
+                root: "sha256:e6b28211153315640fa2714d25e006781507a5a3558fdad70bd1ad792d6a1ef4",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/bitpack",
+                    rev: "1f33848e7f2552d5308958957f74b801f6893886",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [],
+            ),
+        ),
+        (
+            "voxel",
+            Published(
+                package: "hirsel.ai/voxel",
+                major: 1,
+                root: "sha256:587f09164b8c4bf0af61d1b97184e4c8eccad324c2c120510ac999ef18e64a47",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/voxel",
+                    rev: "49686f92c6413b4e5972d996b3054aed125b2a69",
+                ),
+                authority: [],
+            ),
+        ),
+        (
+            "physics",
+            Published(
+                package: "hirsel.ai/physics",
+                major: 1,
+                root: "sha256:d6d98d273f04d1bdc668eff214c9a2df038a35c380af751a49f4bbdf77b105ec",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/physics",
+                    rev: "5bdfdfe8a97b760d3c0898b206f4017809c3d918",
+                ),
+                authority: [],
+            ),
+        ),
+    ]),
     root_package: Some(Package(
         name: "hirsel.ai/netcode",
         version: "2.1.0",
@@ -27,34 +70,8 @@ pkg_v1.Workspace(
         ],
         dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
-            (
-                "bitpack",
-                Published(
-                    package: "hirsel.ai/bitpack",
-                    major: 1,
-                    root: "sha256:e6b28211153315640fa2714d25e006781507a5a3558fdad70bd1ad792d6a1ef4",
-                    locator: Git(
-                        url: "https://github.com/hirsel-lang/bitpack",
-                        rev: "1f33848e7f2552d5308958957f74b801f6893886",
-                        reference: None,
-                        dir: None,
-                    ),
-                    authority: [],
-                ),
-            ),
-            (
-                "voxel",
-                Published(
-                    package: "hirsel.ai/voxel",
-                    major: 1,
-                    root: "sha256:587f09164b8c4bf0af61d1b97184e4c8eccad324c2c120510ac999ef18e64a47",
-                    locator: Git(
-                        url: "https://github.com/hirsel-lang/voxel",
-                        rev: "49686f92c6413b4e5972d996b3054aed125b2a69",
-                    ),
-                    authority: [],
-                ),
-            ),
+            ("bitpack", Inherit),
+            ("voxel", Inherit),
         ],
         tests: Some(Tests(
             sources: [

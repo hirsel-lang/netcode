@@ -55,8 +55,8 @@ pkg_v1.Lock(
         ("hirsel.ai/physics@1", LockRow(
             kind: Published(
                 version: "1.13.0",
-                root: "sha256:cc57ceb68771f558a73f8d22ffb122e9e2529abbfdda7b6bcdb444e3e4055385",
-                source: Git(url: "https://github.com/hirsel-lang/physics", rev: "cdad513ed2ccff24d025781b0876a39fb7d3a64f"),
+                root: "sha256:d6d98d273f04d1bdc668eff214c9a2df038a35c380af751a49f4bbdf77b105ec",
+                source: Git(url: "https://github.com/hirsel-lang/physics", rev: "5bdfdfe8a97b760d3c0898b206f4017809c3d918"),
             ),
             edges: ["hirsel.ai/math3d@1", "hirsel.ai/spatial@1", "hirsel.ai/voxel@1", "std@1"],
         )),

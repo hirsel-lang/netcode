@@ -569,7 +569,7 @@ type LateAck {
     bits: u32
 }
 
-fn play_history(c: HistoryCase) -> Result[(), String] {
+fn play_history(c: HistoryCase) -> Result[(), String] nowait {
     let mut cfg = test_config_254()
     cfg.max_entities = c.entities
     cfg.max_datagram_bytes = c.datagram
